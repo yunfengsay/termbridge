@@ -134,6 +134,7 @@ class BrainActivity : AppCompatActivity(), TermbridgeClient.Listener {
     private var pendingText: String? = null
     private var pendingImageAttachment: BrainImageAttachment? = null
     private var pendingAccepted = false
+    private var pendingComposerCommitted = false
     private val entryContext = BrainEntryContext()
     private var voiceListening = false
     private var voiceModels: OnDeviceVoiceModels? = null
@@ -601,7 +602,10 @@ class BrainActivity : AppCompatActivity(), TermbridgeClient.Listener {
                 if (message.string("status") != "completed") {
                     Snackbar.make(binding.root, message.string("text").orEmpty(), Snackbar.LENGTH_LONG).show()
                 }
-                if (finishedRequestId == pendingRequestId) clearPendingRequest()
+                if (finishedRequestId == pendingRequestId) {
+                    commitPendingComposerDraft()
+                    clearPendingRequest()
+                }
                 client?.sendControl("t" to "brain_snapshot")
             }
             com.termbridge.android.protocol.BrainSilentProtocol.TEXT_DELTA -> {
@@ -640,10 +644,12 @@ class BrainActivity : AppCompatActivity(), TermbridgeClient.Listener {
                 if (message.string("requestId") == pendingRequestId) {
                     pendingAccepted = true
                     handler.removeCallbacks(confirmationTimeout)
+                    commitPendingComposerDraft()
                     binding.composerStatus.setText(
                         if (voiceConversation.active) R.string.brain_voice_waiting
                         else if (pendingWorkflow == "silent") R.string.silent_running else R.string.brain_planning,
                     )
+                    updateComposerState()
                 }
             }
             "host_list_result" -> {
@@ -727,17 +733,12 @@ class BrainActivity : AppCompatActivity(), TermbridgeClient.Listener {
 
         val requestId = pendingRequestId
         if (requestId != null) {
-            val confirmed = snapshotCompletesPendingRequest(requestId, messages, tasks)
-            if (confirmed && binding.composerInput.text?.toString() == pendingText) {
-                binding.composerInput.text?.clear()
+            if (snapshotAcceptsPendingRequest(requestId, messages, tasks)) {
+                pendingAccepted = true
+                handler.removeCallbacks(confirmationTimeout)
+                commitPendingComposerDraft()
             }
-            if (confirmed) {
-                pendingImageAttachment?.let { attachment ->
-                    imageAttachmentStore.consume(attachment.actionId)
-                    if (imageAttachment?.actionId == attachment.actionId) imageAttachment = null
-                    updateImageAttachmentUi()
-                }
-                entryContext.consume()
+            if (snapshotCompletesPendingRequest(requestId, messages, tasks)) {
                 clearPendingRequest()
             }
         }
@@ -820,6 +821,7 @@ class BrainActivity : AppCompatActivity(), TermbridgeClient.Listener {
         pendingText = text
         pendingImageAttachment = imageAttachment
         pendingAccepted = false
+        pendingComposerCommitted = false
         val sent = sendBrainRequest(requestId, text, pendingImageAttachment)
         if (!sent) {
             clearPendingRequest()
@@ -874,6 +876,20 @@ class BrainActivity : AppCompatActivity(), TermbridgeClient.Listener {
         }
     }
 
+    private fun commitPendingComposerDraft() {
+        if (pendingComposerCommitted) return
+        pendingComposerCommitted = true
+        if (shouldClearComposerDraft(binding.composerInput.text?.toString(), pendingText, alreadyCommitted = false)) {
+            binding.composerInput.text?.clear()
+        }
+        pendingImageAttachment?.let { attachment ->
+            imageAttachmentStore.consume(attachment.actionId)
+            if (imageAttachment?.actionId == attachment.actionId) imageAttachment = null
+            updateImageAttachmentUi()
+        }
+        entryContext.consume()
+    }
+
     private fun clearPendingRequest() {
         handler.removeCallbacks(confirmationTimeout)
         awaitingSilentCapability = false
@@ -881,6 +897,7 @@ class BrainActivity : AppCompatActivity(), TermbridgeClient.Listener {
         pendingText = null
         pendingImageAttachment = null
         pendingAccepted = false
+        pendingComposerCommitted = false
         if (!voiceConversation.active) binding.composerStatus.text = ""
         updateComposerState()
     }

@@ -11,6 +11,7 @@ import com.termbridge.android.brain.VoiceAppVisibility
 import com.termbridge.android.brain.VoiceCallUiState
 import com.termbridge.android.brain.VoiceCallOwnership
 import com.termbridge.android.brain.VoiceOverlayPolicy
+import com.termbridge.android.data.ThemeStore
 
 /** Tracks whether any TermBridge Activity is visible without coupling the call to one screen. */
 class TermbridgeApplication : Application(), Application.ActivityLifecycleCallbacks {
@@ -35,6 +36,7 @@ class TermbridgeApplication : Application(), Application.ActivityLifecycleCallba
 
     override fun onCreate() {
         super.onCreate()
+        ThemeStore.applySaved(this)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
             val processName = Application.getProcessName().orEmpty()
             if (processName.endsWith(":browser")) {

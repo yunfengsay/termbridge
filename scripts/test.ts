@@ -43,6 +43,7 @@ import {
   FrameType,
   encodeControl,
   framePtyIn,
+  framePtyResize,
   type ControlMessage,
   type BrainImageAttachment,
 } from '@termbridge/protocol';
@@ -106,6 +107,14 @@ let herdrAgentStatus = 'idle';
 // Opt-in pane identity for the conversation-repository scenario only.
 let herdrPaneCwd: string | undefined;
 let herdrAgentSession: Record<string, string> | undefined;
+let herdrCreateEnabled = false;
+const herdrExtraWorkspaces: Array<{ workspace_id: string; label: string }> = [];
+const herdrExtraPanes = new Map<string, {
+  pane_id: string; terminal_id: string; workspace_id: string; tab_id: string; label: string; cwd?: string;
+  screen: string; input: string; revision: number; launched?: string;
+}>();
+let herdrCreatedSeq = 0;
+const herdrCreateCalls: Array<{ method: string; params: Record<string, unknown> }> = [];
 const herdrConnections = new Set<net.Socket>();
 const fakeHerdr = net.createServer((connection) => {
   herdrConnections.add(connection);
@@ -120,34 +129,94 @@ const fakeHerdr = net.createServer((connection) => {
     const request = JSON.parse(input.slice(0, newline)) as {
       id: string;
       method: string;
-      params: { text?: string; keys?: string[] };
+      params: Record<string, unknown> & { pane_id?: string; text?: string; keys?: string[] };
     };
     const reply = (result: Record<string, unknown>) =>
       connection.end(JSON.stringify({ id: request.id, result }) + '\n');
     if (request.method === 'session.snapshot') {
-      const panes = herdrClosed ? [] : [{
-        pane_id: 'wH:p1', terminal_id: 'term-test', workspace_id: 'wH', tab_id: 'wH:t1', focused: true,
-        agent: 'codex', agent_status: herdrAgentStatus, revision: herdrRevision, terminal_title_stripped: 'fake Herdr Codex',
-        ...(herdrPaneCwd ? { cwd: herdrPaneCwd } : {}),
-        ...(herdrAgentSession ? { agent_session: herdrAgentSession } : {}),
-      }];
+      const panes = [
+        ...(herdrClosed ? [] : [{
+          pane_id: 'wH:p1', terminal_id: 'term-test', workspace_id: 'wH', tab_id: 'wH:t1', focused: true,
+          agent: 'codex', agent_status: herdrAgentStatus, revision: herdrRevision, terminal_title_stripped: 'fake Herdr Codex',
+          ...(herdrPaneCwd ? { cwd: herdrPaneCwd } : {}),
+          ...(herdrAgentSession ? { agent_session: herdrAgentSession } : {}),
+        }]),
+        ...[...herdrExtraPanes.values()].map((p) => ({
+          pane_id: p.pane_id, terminal_id: p.terminal_id, workspace_id: p.workspace_id, tab_id: p.tab_id, focused: false,
+          label: p.label, agent_status: 'idle', revision: p.revision,
+          ...(p.cwd ? { cwd: p.cwd } : {}),
+        })),
+      ];
       return reply({
         type: 'session_snapshot',
         snapshot: {
-          version: '0.8.0', protocol: 19,
-          workspaces: [{ workspace_id: 'wH', label: 'herdr-project' }],
+          version: '0.9.3', protocol: 22,
+          workspaces: [{ workspace_id: 'wH', label: 'herdr-project' }, ...herdrExtraWorkspaces],
           tabs: [{ tab_id: 'wH:t1', workspace_id: 'wH', number: 1, label: '1', focused: true, pane_count: 1, agent_status: 'idle' }],
           panes,
           agents: herdrClosed ? [] : [{ pane_id: 'wH:p1', name: 'remote_agent', agent: 'codex', agent_status: herdrAgentStatus }],
           layouts: [{
             workspace_id: 'wH', tab_id: 'wH:t1', focused_pane_id: 'wH:p1', zoomed: false,
             area: { x: 0, y: 0, width: 100, height: 32 }, splits: [],
-            panes: [{ pane_id: 'wH:p1', focused: true, rect: { x: 0, y: 0, width: 100, height: 32 } }],
+            panes: [
+              { pane_id: 'wH:p1', focused: true, rect: { x: 0, y: 0, width: 100, height: 32 } },
+              ...[...herdrExtraPanes.values()].map((p) => ({ pane_id: p.pane_id, focused: false, rect: { x: 0, y: 0, width: 100, height: 32 } })),
+            ],
           }],
         },
       });
     }
+    if (herdrCreateEnabled && request.method === 'workspace.create') {
+      herdrCreateCalls.push({ method: request.method, params: request.params });
+      const wid = `wTB${++herdrCreatedSeq}`;
+      const tid = `${wid}:t1`;
+      const pid = `${wid}:p1`;
+      herdrExtraWorkspaces.push({ workspace_id: wid, label: String(request.params.label || wid) });
+      herdrExtraPanes.set(pid, {
+        pane_id: pid, terminal_id: `term-${pid}`, workspace_id: wid, tab_id: tid, label: String(request.params.label || 'shell'),
+        cwd: typeof request.params.cwd === 'string' ? request.params.cwd : undefined,
+        screen: 'HERDR_SHELL_PROMPT% ', input: '', revision: 1,
+      });
+      return reply({
+        type: 'workspace_created',
+        workspace: { workspace_id: wid, label: request.params.label },
+        tab: { tab_id: tid, workspace_id: wid, label: '1' },
+        root_pane: { pane_id: pid, terminal_id: `term-${pid}`, workspace_id: wid, tab_id: tid, agent_status: 'idle', revision: 1 },
+      });
+    }
+    if (herdrCreateEnabled && request.method === 'tab.create') {
+      herdrCreateCalls.push({ method: request.method, params: request.params });
+      const wid = String(request.params.workspace_id);
+      const n = ++herdrCreatedSeq;
+      const tid = `${wid}:t${n}`;
+      const pid = `${wid}:p${n}`;
+      herdrExtraPanes.set(pid, {
+        pane_id: pid, terminal_id: `term-${pid}`, workspace_id: wid, tab_id: tid, label: String(request.params.label || 'shell'),
+        cwd: typeof request.params.cwd === 'string' ? request.params.cwd : undefined,
+        screen: 'HERDR_SHELL_PROMPT% ', input: '', revision: 1,
+      });
+      return reply({
+        type: 'tab_created',
+        tab: { tab_id: tid, workspace_id: wid, label: request.params.label },
+        root_pane: { pane_id: pid, terminal_id: `term-${pid}`, workspace_id: wid, tab_id: tid, agent_status: 'idle', revision: 1 },
+      });
+    }
+    if (request.method === 'pane.rename' && request.params.pane_id) {
+      const created = herdrExtraPanes.get(request.params.pane_id);
+      if (created && typeof request.params.label === 'string') created.label = request.params.label;
+      return reply({ type: 'ok' });
+    }
     if (request.method === 'pane.read') {
+      const created = request.params.pane_id ? herdrExtraPanes.get(request.params.pane_id) : undefined;
+      if (created) {
+        return reply({
+          type: 'pane_read',
+          read: {
+            pane_id: created.pane_id, workspace_id: created.workspace_id, tab_id: created.tab_id,
+            source: 'visible', format: 'ansi', text: created.screen, revision: created.revision, truncated: false,
+          },
+        });
+      }
       return reply({
         type: 'pane_read',
         read: {
@@ -163,6 +232,17 @@ const fakeHerdr = net.createServer((connection) => {
       }) + '\n');
     }
     if (request.method === 'pane.send_input') {
+      const created = request.params.pane_id ? herdrExtraPanes.get(request.params.pane_id) : undefined;
+      if (created) {
+        if (request.params.text) created.input += request.params.text;
+        if (request.params.keys?.includes('enter')) {
+          created.launched = created.input;
+          created.screen = `HERDR_LAUNCHED:${created.input}`;
+          created.input = '';
+          created.revision += 1;
+        }
+        return reply({ type: 'ok' });
+      }
       herdrInputTrace.push({ text: request.params.text, keys: request.params.keys });
       // A real TTY commonly emits one WebSocket frame per key. Delay text
       // responses so an unserialized Host lets a later Enter overtake them.
@@ -180,6 +260,10 @@ const fakeHerdr = net.createServer((connection) => {
       return reply({ type: 'ok' });
     }
     if (request.method === 'pane.close') {
+      const target = request.params.pane_id;
+      if (target && herdrExtraPanes.delete(target)) {
+        return reply({ type: 'pane_closed', pane_id: target });
+      }
       herdrClosed = true;
       return reply({ type: 'pane_closed', pane_id: 'wH:p1' });
     }
@@ -580,6 +664,9 @@ function makeClient(
     },
     input(str: string) {
       ws.send(framePtyIn(state.sid!, Buffer.from(str, 'utf8')));
+    },
+    resize(cols: number, rows: number) {
+      ws.send(framePtyResize(state.sid!, cols, rows));
     },
     kill(sessionId: string) {
       ws.send(encodeControl({ t: 'kill', sessionId }));
@@ -1324,6 +1411,61 @@ async function main() {
     assert(result.sessionId === 'herdr:wH:p1', 'Herdr close should notify the attached client');
     assert(herdrClosed, 'Host should call pane.close on the Herdr API');
     c.close();
+  });
+
+  await scenario('17d. Herdr session_create: remote agent launches in background TermBridge workspace and survives reconnect', async () => {
+    herdrCreateEnabled = true;
+    herdrCreateCalls.length = 0;
+    try {
+      const c1 = makeClient('');
+      await c1.ready;
+      const { sessionId: firstId } = await c1.createAgent('echoagent', 'android');
+      assert(firstId.startsWith('herdr:'), `expected Herdr sessionId, got ${firstId}`);
+      await waitOutput(c1, new RegExp(`HERDR_LAUNCHED:.*unset DASHSCOPE_API_KEY; echo ${AGENT_MARKER}`), 8000);
+
+      const c2 = makeClient('');
+      await c2.ready;
+      const { sessionId: secondId, sid: secondSid } = await c2.createAgent('echoagent', 'macos');
+      assert(secondId.startsWith('herdr:') && secondId !== firstId, `expected distinct Herdr tab, got ${secondId}`);
+      await waitOutput(c2, /NATIVE_READY/, 5000);
+      c2.resize(124, 42);
+      await waitOutput(c2, /NATIVE_SIZE:124x42/, 5000);
+      const desktopPaneId = secondId.slice('herdr:'.length);
+      for (let i = 0; i < 40 && !herdrExtraPanes.get(desktopPaneId)?.launched; i++) await delay(50);
+      assert(
+        herdrExtraPanes.get(desktopPaneId)?.launched?.includes(`unset DASHSCOPE_API_KEY; echo ${AGENT_MARKER}`),
+        `desktop Herdr session_create must still launch configured agent: ${JSON.stringify(herdrExtraPanes.get(desktopPaneId)?.launched)}`,
+      );
+      assert(secondSid > 0, 'desktop Herdr session_create must assign a valid sid');
+
+      assert(
+        herdrCreateCalls.length === 2
+        && herdrCreateCalls[0]!.method === 'workspace.create'
+        && herdrCreateCalls[0]!.params.focus === false
+        && herdrCreateCalls[1]!.method === 'tab.create'
+        && herdrCreateCalls[1]!.params.focus === false,
+        `expected background workspace.create then tab.create, got ${JSON.stringify(herdrCreateCalls)}`,
+      );
+
+      const listed = await c2.list();
+      const firstEntry = listed.find((s) => s.sessionId === firstId);
+      const secondEntry = listed.find((s) => s.sessionId === secondId);
+      assert(firstEntry?.source === 'herdr' && firstEntry.workspace === 'TermBridge' && firstEntry.name === 'echoagent',
+        `first created session should list under TermBridge workspace: ${JSON.stringify(firstEntry)}`);
+      assert(secondEntry?.source === 'herdr' && secondEntry.workspace === 'TermBridge' && secondEntry.name === 'echoagent',
+        `second created session should list under TermBridge workspace: ${JSON.stringify(secondEntry)}`);
+
+      const exited = c1.onControl('session_exit');
+      c1.kill(firstId);
+      assert((await exited).sessionId === firstId, 'killing created Herdr session should close its pane');
+      c2.kill(secondId);
+      c1.close();
+      c2.close();
+    } finally {
+      herdrCreateEnabled = false;
+      herdrExtraPanes.clear();
+      herdrExtraWorkspaces.length = 0;
+    }
   });
 
   await scenario('18. multi-host roster + selected host', async () => {

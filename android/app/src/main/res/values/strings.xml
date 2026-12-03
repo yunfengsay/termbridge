@@ -60,6 +60,11 @@
     <string name="brain_queued">Queued</string>
     <string name="brain_dispatched">Working</string>
     <string name="brain_completed">Completed</string>
+    <string name="brain_idle">Idle</string>
+    <string name="appearance_title">Appearance</string>
+    <string name="appearance_system">System</string>
+    <string name="appearance_light">Light</string>
+    <string name="appearance_dark">Dark</string>
     <string name="brain_cancelled">Cancelled</string>
     <string name="brain_failed">Failed</string>
     <string name="brain_sending">Sending…</string>

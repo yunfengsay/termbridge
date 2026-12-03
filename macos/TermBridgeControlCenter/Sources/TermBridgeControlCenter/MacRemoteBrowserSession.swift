@@ -62,7 +62,9 @@ final class MacRemoteBrowserSession: NSObject, ObservableObject, WKNavigationDel
             },
             web.observe(\.url, options: [.new]) { [weak self] w, _ in
                 Task { @MainActor [weak self] in
-                    if let current = w.url?.absoluteString, !current.isEmpty { self?.urlText = current }
+                    if let current = w.url, !current.absoluteString.isEmpty {
+                        self?.urlText = MacRemoteBrowserPolicy.toDisplayURL(current).absoluteString
+                    }
                 }
             },
         ]
@@ -147,7 +149,7 @@ final class MacRemoteBrowserSession: NSObject, ObservableObject, WKNavigationDel
     private func maybeLoadPending() {
         guard connected, supported, !closed, let target = pendingURL else { return }
         pendingURL = nil
-        web.load(URLRequest(url: target))
+        web.load(URLRequest(url: MacRemoteBrowserPolicy.toWebViewProxyableURL(target)))
     }
 
     // MARK: - TermbridgeClientListener
@@ -246,10 +248,19 @@ final class MacRemoteBrowserSession: NSObject, ObservableObject, WKNavigationDel
     // MARK: - WKNavigationDelegate / WKUIDelegate
 
     func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction, decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
-        guard let scheme = navigationAction.request.url?.scheme?.lowercased(),
+        guard let url = navigationAction.request.url,
+              let scheme = url.scheme?.lowercased(),
               scheme == "http" || scheme == "https" || scheme == "about" else {
             decisionHandler(.cancel)
             return
+        }
+        if scheme == "http" || scheme == "https" {
+            let proxyable = MacRemoteBrowserPolicy.toWebViewProxyableURL(url)
+            if proxyable != url {
+                decisionHandler(.cancel)
+                webView.load(URLRequest(url: proxyable))
+                return
+            }
         }
         decisionHandler(.allow)
     }
@@ -257,7 +268,7 @@ final class MacRemoteBrowserSession: NSObject, ObservableObject, WKNavigationDel
     func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration, for navigationAction: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
         // Keep target="_blank" links inside the same proxied browser window.
         if navigationAction.targetFrame == nil, let url = navigationAction.request.url {
-            webView.load(URLRequest(url: url))
+            webView.load(URLRequest(url: MacRemoteBrowserPolicy.toWebViewProxyableURL(url)))
         }
         return nil
     }

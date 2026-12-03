@@ -6822,11 +6822,13 @@ var ControlMessageSchema = z.discriminatedUnion("t", [
     requestId: z.string().min(1).max(128),
     sessionId: z.string().min(1).max(256),
     path: z.string().min(1).max(4096),
-    offset: z.number().int().min(0).max(20 * 1024 * 1024),
+    offset: z.number().int().min(0).max(200 * 1024 * 1024),
     version: z.string().max(256).optional(),
     // The committed version of a file inside a Git repository this session may
     // read, for comparing a changed or deleted file with what it was.
-    revision: z.literal("HEAD").optional()
+    revision: z.literal("HEAD").optional(),
+    // Explicit streaming download lifts the 20 MiB in-memory preview cap up to 200 MiB.
+    download: z.boolean().optional()
   }),
   z.object({
     t: z.literal("session_file_result"),
@@ -6835,7 +6837,7 @@ var ControlMessageSchema = z.discriminatedUnion("t", [
     path: z.string().max(4096).optional(),
     rootPath: z.string().max(4096).optional(),
     name: z.string().max(4096).optional(),
-    size: z.number().int().min(0).max(20 * 1024 * 1024).optional(),
+    size: z.number().int().min(0).max(200 * 1024 * 1024).optional(),
     version: z.string().max(256).optional(),
     offset: z.number().int().min(0).optional(),
     data: z.instanceof(Uint8Array).optional(),

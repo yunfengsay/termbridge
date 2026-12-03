@@ -1,7 +1,7 @@
 import CryptoKit
 import Foundation
 
-struct MacNotificationRoute: Codable, Equatable {
+struct MacNotificationRoute: Codable, Equatable, Sendable {
     let version: Int
     let profileID: UUID?
     let endpoint: String

@@ -7,6 +7,14 @@ import java.security.MessageDigest
 
 internal const val RELEASE_ORIGIN = "https://termbridge-a0k.pages.dev"
 internal const val MAX_APK_BYTES = 200L * 1024 * 1024
+private val TRUSTED_OSS_HOST = Regex("^[a-z0-9-]+\\.oss-[a-z0-9-]+\\.aliyuncs\\.com$")
+
+internal fun isTrustedMirrorRedirect(url: String): Boolean {
+    val uri = runCatching { URI(url) }.getOrNull() ?: return false
+    if (uri.scheme != "https" || uri.port != -1 || uri.userInfo != null || uri.fragment != null) return false
+    val host = uri.host?.lowercase() ?: return false
+    return host == URI(RELEASE_ORIGIN).host || TRUSTED_OSS_HOST.matches(host)
+}
 
 internal data class UpdateArtifact(
     val version: String, val versionCode: Long, val minSdk: Int,

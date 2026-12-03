@@ -70,9 +70,34 @@ test('worker image task carries exact pull and publish routing', () => {
   const task = workerTaskWithImageAttachment('Remove the background', attachment);
   assert.match(task, /Remove the background/);
   assert.match(task, /tb peer photo pull/);
-  assert.match(task, /tb peer photo publish/);
+  assert.match(task, /tb peer photo publish brain-image-1/);
   assert.match(task, /phone-1/);
   assert.match(task, /asset-1/);
+});
+
+test('staged images inject [Image: <path>] markers directly and only request pull for unstaged assets', () => {
+  const allStaged = workerTaskWithImageAttachment('排查输入框残留问题', attachment, {
+    staged: [{ assetId: 'asset-1', name: 'photo.jpg', path: '/Users/alice/.termbridge/uploads/herdr-w2S-p1/img.jpg' }],
+    unstaged: [],
+  });
+  assert.match(allStaged, /^排查输入框残留问题 \[Image: \/Users\/alice\/\.termbridge\/uploads\/herdr-w2S-p1\/img\.jpg\]/);
+  assert.doesNotMatch(allStaged, /tb peer photo pull/);
+  assert.match(allStaged, /tb peer photo publish brain-image-1/);
+
+  const partial = workerTaskWithImageAttachment('看两张图', {
+    ...attachment,
+    assets: [
+      ...attachment.assets,
+      { assetId: 'asset-2', name: 'big.png', mime: 'image/png', size: 9_000_000, sha256: 'b'.repeat(64) },
+    ],
+  }, {
+    staged: [{ assetId: 'asset-1', name: 'photo.jpg', path: '/tmp/a.jpg' }],
+    unstaged: [{ assetId: 'asset-2', name: 'big.png', mime: 'image/png', size: 9_000_000, sha256: 'b'.repeat(64) }],
+  });
+  assert.match(partial, /^看两张图 \[Image: \/tmp\/a\.jpg\]/);
+  assert.match(partial, /tb peer photo pull/);
+  assert.match(partial, /asset-2/);
+  assert.doesNotMatch(partial, /"assetId":"asset-1"/);
 });
 
 test('tasks without an attachment remain unchanged', () => {

@@ -26,6 +26,8 @@ export interface CompletionRecord {
   reviewerCompletedAt?: number;
   /** True when the judge service failed/timed out (not an actionable user decision). */
   judgeDegraded?: boolean;
+  /** True when goal, judge confidence (<0.85), or session freshness was insufficient to act. */
+  lowSignal?: boolean;
 }
 export interface CompletionDependencies {
   judge(input: CompletionInput, signal: AbortSignal): Promise<CompletionDecision>;
@@ -55,7 +57,15 @@ export function completionId(event: AgentCompletionEvent): string {
 
 export function completionCard(record: CompletionRecord): VoiceToolView {
   const next = record.decision?.next ?? 'ask_user';
-  const title = record.status === 'cancelled' ? '校验已取消' : record.status === 'reviewing' ? '正在独立复核' : record.status === 'classifying' ? '正在整理结果' : label[next];
+  const title = record.status === 'cancelled'
+    ? '校验已取消'
+    : record.status === 'reviewing'
+      ? '正在独立复核'
+      : record.status === 'classifying'
+        ? '正在整理结果'
+        : record.lowSignal
+          ? '未自动复核'
+          : label[next];
   const event = record.input.event;
   const reviewer = record.input.candidates.find(c => c.sessionId === record.decision?.reviewerId);
   return {
@@ -151,7 +161,9 @@ export class CompletionSupervisor {
       record.decision = { ...decision, reviewerId: record.input.candidates.some(c => c.sessionId === decision.reviewerId &&
         c.sessionId !== input.event.sessionId && c.workspace === input.event.workspace && !!c.workspace) ? decision.reviewerId : undefined };
       if (!input.goal || decision.confidence < 0.85 || !this.fresh(record)) {
-        record.status = 'needs_decision'; record.receipt = '目标、置信度或版本不足，未自动执行';
+        record.status = 'needs_decision';
+        record.receipt = '目标、置信度或版本不足，未自动执行';
+        record.lowSignal = true;
       } else if (decision.next === 'review' || decision.next === 'gather_evidence') {
         record.status = 'reviewing'; this.save(record);
         record.review = (await bounded(abort.signal, 45_000, signal => this.dependencies.review(record.input, signal))).slice(0, 4000);

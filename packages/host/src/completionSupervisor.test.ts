@@ -39,9 +39,20 @@ test('missing goals, uncertain judgments and stale versions never start independ
   let reviewed = 0;
   const f = fixture(t, { review: async () => { reviewed++; return ''; }, current: () => ({ status: 'done', revision: 6, completedAt: 1000 }) });
   await f.supervisor.observe(input()); assert.equal(reviewed, 0);
+  assert.equal(f.supervisor.list()[0].lowSignal, true);
+  assert.equal(completionCard(f.supervisor.list()[0]).title, '未自动复核');
   await assert.rejects(f.supervisor.approve(completionId(input().event)));
   const other = fixture(t, { review: async () => { reviewed++; return ''; } });
   await other.supervisor.observe({ ...input(), goal: undefined }); assert.equal(reviewed, 0);
+  assert.equal(other.supervisor.list()[0].lowSignal, true);
+  const lowConf = fixture(t, {
+    judge: async () => ({ next: 'gather_evidence', confidence: 0.42, presentation: 'evidence' }),
+    review: async () => { reviewed++; return ''; },
+  });
+  await lowConf.supervisor.observe(input());
+  assert.equal(reviewed, 0);
+  assert.equal(lowConf.supervisor.list()[0].lowSignal, true);
+  assert.equal(completionCard(lowConf.supervisor.list()[0]).title, '未自动复核');
 });
 test('cancel beats a late provider and produces a persisted cancelled receipt', async t => {
   let release!: (value: string) => void;

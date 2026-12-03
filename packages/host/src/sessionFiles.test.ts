@@ -29,6 +29,10 @@ test('file preview streams exact chunks and rejects changed files, escapes and c
     await assert.rejects(readSessionFile(cwd, { path: '.', offset: 0 }, []), /regular/);
     await writeFile(join(cwd, 'huge.txt'), Buffer.alloc(FILE_MAX_BYTES + 1));
     await assert.rejects(readSessionFile(cwd, { path: 'huge.txt', offset: 0 }, []), /limit/);
+    const hugeChunk = await readSessionFile(cwd, { path: 'huge.txt', offset: 0, download: true }, []);
+    assert.equal(hugeChunk.size, FILE_MAX_BYTES + 1);
+    assert.equal(hugeChunk.data.length, FILE_CHUNK_BYTES);
+    assert.equal(hugeChunk.eof, false);
     const listing = await listSessionDirectory(cwd, '.', []);
     assert.equal(listing.entries.some(entry => entry.name === '.env' || entry.name === 'escape.txt'), false);
     assert.equal(listing.entries.some(entry => entry.name === '中文 image.png'), true);

@@ -35,6 +35,8 @@ final class MacLocalProxyServer: @unchecked Sendable {
         var buffer = Data()
         var unackedBytes = 0
         var timeoutWork: DispatchWorkItem?
+        var loopbackHostRewrite: (alias: String, hostHeaderHost: String)?
+        var passthroughStream = false
         init(id: String, connection: NWConnection) {
             self.id = id
             self.connection = connection
@@ -104,7 +106,10 @@ final class MacLocalProxyServer: @unchecked Sendable {
             case .socks5:
                 let reply = Data([0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
                 session.connection.send(content: reply, completion: .contentProcessed { _ in })
-                if !trailing.isEmpty { self.sendUpstream(id: id, data: trailing) }
+                if !trailing.isEmpty {
+                    let out = Self.maybeRewriteLoopbackHostHeader(session: session, chunk: trailing)
+                    self.sendUpstream(id: id, data: out)
+                }
             case .httpConnect:
                 let reply = Data("HTTP/1.1 200 Connection Established\r\n\r\n".utf8)
                 session.connection.send(content: reply, completion: .contentProcessed { _ in })
@@ -219,7 +224,8 @@ final class MacLocalProxyServer: @unchecked Sendable {
 
     private func handleIncoming(_ session: ClientSession, data: Data) {
         if case .streaming = session.phase {
-            sendUpstream(id: session.id, data: data)
+            let out = Self.maybeRewriteLoopbackHostHeader(session: session, chunk: data)
+            sendUpstream(id: session.id, data: out)
             return
         }
         if case .opening(let mode, var trailing) = session.phase {
@@ -387,15 +393,89 @@ final class MacLocalProxyServer: @unchecked Sendable {
             closeSession(id: session.id, notifyRemote: false, reason: "Invalid target")
             return
         }
+        let upstreamHost: String
+        if let unwrapped = MacRemoteBrowserPolicy.unwrapLoopbackProxyHost(host) {
+            upstreamHost = unwrapped.upstreamHost
+            session.loopbackHostRewrite = (host.lowercased(), unwrapped.hostHeaderHost)
+        } else {
+            upstreamHost = host
+        }
         session.phase = .opening(mode: mode, trailing: trailing)
         let work = DispatchWorkItem { [weak self] in
             self?.onTunnelClosed(id: session.id, reason: "Connection timed out")
         }
         session.timeoutWork = work
         queue.asyncAfter(deadline: .now() + 15, execute: work)
-        if transport?.sendTunnelOpen(id: session.id, host: host, port: port) != true {
+        if transport?.sendTunnelOpen(id: session.id, host: upstreamHost, port: port) != true {
             onTunnelClosed(id: session.id, reason: "Relay not ready")
         }
+    }
+
+    private static func maybeRewriteLoopbackHostHeader(session: ClientSession, chunk: Data) -> Data {
+        guard !session.passthroughStream, let rewrite = session.loopbackHostRewrite else { return chunk }
+        guard let first = chunk.first else { return chunk }
+        // TLS ClientHello (0x16) or non-ASCII binary stream: switch permanently to zero-copy passthrough.
+        if first == 0x16 || first < 0x41 || first > 0x5A {
+            if first == 0x16 { session.passthroughStream = true }
+            return chunk
+        }
+        guard let sepRange = chunk.range(of: Data([13, 10, 13, 10])),
+              let headerStr = String(data: chunk.subdata(in: 0..<sepRange.lowerBound), encoding: .isoLatin1) else {
+            return chunk
+        }
+        var lines = headerStr.components(separatedBy: "\r\n")
+        guard let requestLine = lines.first,
+              requestLine.hasSuffix(" HTTP/1.1") || requestLine.hasSuffix(" HTTP/1.0") else {
+            return chunk
+        }
+        var changed = false
+        var hasUpgrade = false
+        for i in 1..<lines.count {
+            let lower = lines[i].lowercased()
+            if lower.hasPrefix("upgrade:") {
+                hasUpgrade = true
+            } else if lower.hasPrefix("host:") {
+                let rawVal = lines[i].dropFirst(5).trimmingCharacters(in: .whitespaces)
+                let valLower = rawVal.lowercased()
+                if valLower == rewrite.alias {
+                    lines[i] = "Host: \(rewrite.hostHeaderHost)"
+                    changed = true
+                } else if valLower.hasPrefix(rewrite.alias + ":") {
+                    let suffix = rawVal.dropFirst(rewrite.alias.count)
+                    lines[i] = "Host: \(rewrite.hostHeaderHost)\(suffix)"
+                    changed = true
+                }
+            } else if lower.hasPrefix("origin:") {
+                let rawVal = lines[i].dropFirst(7).trimmingCharacters(in: .whitespaces)
+                if let rewrittenOrigin = rewriteOriginAuthority(rawVal, alias: rewrite.alias, replacement: rewrite.hostHeaderHost) {
+                    lines[i] = "Origin: \(rewrittenOrigin)"
+                    changed = true
+                }
+            }
+        }
+        if hasUpgrade {
+            session.passthroughStream = true
+        }
+        guard changed else { return chunk }
+        var out = Data((lines.joined(separator: "\r\n") + "\r\n\r\n").utf8)
+        out.append(chunk.subdata(in: sepRange.upperBound..<chunk.count))
+        return out
+    }
+
+    private static func rewriteOriginAuthority(_ rawOrigin: String, alias: String, replacement: String) -> String? {
+        for scheme in ["http://", "https://"] {
+            if rawOrigin.lowercased().hasPrefix(scheme) {
+                let rest = rawOrigin.dropFirst(scheme.count)
+                let restLower = rest.lowercased()
+                if restLower == alias {
+                    return "\(scheme)\(replacement)"
+                }
+                if restLower.hasPrefix(alias + ":") || restLower.hasPrefix(alias + "/") {
+                    return "\(scheme)\(replacement)\(rest.dropFirst(alias.count))"
+                }
+            }
+        }
+        return nil
     }
 
     private func sendUpstream(id: String, data: Data) {

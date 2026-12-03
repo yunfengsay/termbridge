@@ -30,6 +30,7 @@ final class TerminalSessionController: NSObject, @preconcurrency LocalProcessTer
     private var receivedRemoteOutput = false
     private var usingCompatibleTerminal = false
     private var supportsHistoryScroll = false
+    private var lastSentSize: (cols: Int, rows: Int)?
     let terminal = AttachmentTerminalView(frame: NSRect(x: 0, y: 0, width: 960, height: 600))
     let findBar = MacFindBarView(frame: .zero)
     let attachments: TerminalAttachments
@@ -536,7 +537,12 @@ final class TerminalSessionController: NSObject, @preconcurrency LocalProcessTer
     func adoptCreatedConnection(_ client: TermbridgeClient, sid: Int) {
         precondition(self.client == nil && connection != nil)
         self.client = client; self.sid = sid; connecting = false
+        lastSentSize = nil
         client.transferListener(to: self)
+        syncTerminalSize(force: true)
+        DispatchQueue.main.async { [weak self] in
+            self?.syncTerminalSize()
+        }
         didReceiveScreen()
         attachments.objectWillChange.send()
     }
@@ -584,6 +590,7 @@ final class TerminalSessionController: NSObject, @preconcurrency LocalProcessTer
         connectionTimeout?.cancel(); connectionTimeout = nil
         attachments.connectionLost()
         client?.disconnect(); client = nil; sid = nil; connecting = false
+        lastSentSize = nil
         usingCompatibleTerminal = false
         supportsHistoryScroll = false
         // Proof belongs to one connection: the next one validates again.
@@ -601,6 +608,7 @@ final class TerminalSessionController: NSObject, @preconcurrency LocalProcessTer
     private func attach(_ client: TermbridgeClient) {
         guard routeRejection == nil, notificationRoute == nil || notificationRouteValidated else { return }
         let size = terminal.getTerminal()
+        lastSentSize = size.cols > 0 && size.rows > 0 ? (size.cols, size.rows) : nil
         // Native frames preserve the application's cursor, input geometry and
         // resize contract. A visible text snapshot cannot replace this surface.
         let native = agent.source == "herdr" && !usingCompatibleTerminal
@@ -635,6 +643,7 @@ final class TerminalSessionController: NSObject, @preconcurrency LocalProcessTer
                 usingCompatibleTerminal = true
             }
             sid = message.int("sid"); connecting = false
+            syncTerminalSize()
             attachments.objectWillChange.send()
             if agent.source == "herdr" { terminal.feed(text: "\u{1b}[?2004h") }
             if agent.source == "herdr" {
@@ -760,8 +769,19 @@ final class TerminalSessionController: NSObject, @preconcurrency LocalProcessTer
             ? AttachmentTerminalView.compatibleHerdrInput(data) : Data(data)
         client?.sendPTYInput(sid: sid, data: input)
     }
+    private func syncTerminalSize(force: Bool = false) {
+        guard let sid, let client else { return }
+        let size = terminal.getTerminal()
+        guard size.cols > 0, size.rows > 0 else { return }
+        if !force, let lastSentSize, lastSentSize.cols == size.cols, lastSentSize.rows == size.rows { return }
+        lastSentSize = (size.cols, size.rows)
+        client.sendResize(sid: sid, cols: size.cols, rows: size.rows)
+    }
+
     func sizeChanged(source: TerminalView, newCols: Int, newRows: Int) {
-        guard let sid else { return }
+        guard let sid, newCols > 0, newRows > 0 else { return }
+        if let lastSentSize, lastSentSize.cols == newCols, lastSentSize.rows == newRows { return }
+        lastSentSize = (newCols, newRows)
         client?.sendResize(sid: sid, cols: newCols, rows: newRows)
     }
     func setTerminalTitle(source: TerminalView, title: String) {}

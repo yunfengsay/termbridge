@@ -1,6 +1,7 @@
 import AppKit
 import Combine
 import Foundation
+import SwiftUI
 import UserNotifications
 
 @MainActor
@@ -37,10 +38,23 @@ final class ControlCenterModel: ObservableObject, @preconcurrency TermbridgeClie
     private var timer: Timer?
     let notifications: MacNotificationCoordinator
     let peer: MacPeerService
+    let fleetEvents = FleetEventStore()
     @Published var notificationError: String?
+    let popoverModeState = ControlCenterModeState()
+    var popoverMode: ControlCenterMode {
+        get { popoverModeState.mode }
+        set {
+            if popoverModeState.mode != newValue {
+                popoverModeState.mode = newValue
+            }
+        }
+    }
+    var openSwiftUIWindow: ((String) -> Void)?
+    private var fallbackWindows: [String: NSWindow] = [:]
     private var monitors: [UUID: MacHostMonitor] = [:]
     private var transitions = MacNotificationTransitions()
     private var lastPhoneProbeAt = Date.distantPast
+    private lazy var localHostIDCache: String? = try? TerminalLaunch.localHostId()
     private let contextURL: URL
     private let loadLocalAgents: (@Sendable () throws -> [AgentRecord])?
     private var localRefresh: Task<Void, Never>?
@@ -51,6 +65,16 @@ final class ControlCenterModel: ObservableObject, @preconcurrency TermbridgeClie
     private var desktops: [UUID: MacRemoteDesktopWindow] = [:]
     private var openingSessions: Set<String> = []
     private var terminationObserver: AnyCancellable?
+    let globalAgentDraft = GlobalAgentDraftState()
+    private(set) lazy var globalAgent: GlobalAgentRuntime = {
+        let rt = GlobalAgentRuntime(enableSubprocess: servicesEnabled)
+        rt.contextProvider = { [weak self] in
+            self?.makeGlobalAgentTurnContext() ?? GlobalAgentTurnContext(agents: [], sourceName: "本机")
+        }
+        return rt
+    }()
+    private var globalAgentPanel: GlobalAgentPanelController?
+    private var globalHotKey: GlobalHotKey?
 
     init(contextURL: URL = ProcessInfo.processInfo.environment["TB_CONTEXT_STATE"].map { URL(fileURLWithPath: $0) }
         ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".termbridge/context.json"),
@@ -106,13 +130,163 @@ final class ControlCenterModel: ObservableObject, @preconcurrency TermbridgeClie
             Task { @MainActor in self?.refresh() }
         }
         self.notifications.refreshPermission(requestIfNeeded: notificationsEnabled)
+        fleetEvents.startTicking()
+        reloadGlobalHotKey()
     }
 
     deinit { timer?.invalidate(); connectionLoad?.cancel(); localRefresh?.cancel() }
 
+    func toggleGlobalAgent() {
+        ensureGlobalAgentPanel().toggle()
+    }
+
+    func showGlobalAgent() {
+        ensureGlobalAgentPanel().show()
+    }
+
+    func popOutGlobalAgentToFloatingPanel(tab: GlobalAgentHUDTab = .chat) {
+        ensureGlobalAgentPanel().show(tab: tab, expand: true)
+    }
+
+    /// Opens a top-level App window reliably from both SwiftUI Scenes and AppKit's native NSPopover / NSMenu.
+    func openAppWindow(_ id: String) {
+        if let openSwiftUIWindow {
+            openSwiftUIWindow(id)
+            NSApp.activate(ignoringOtherApps: true)
+            return
+        }
+        if let existing = fallbackWindows[id] {
+            if id == "new-session" {
+                existing.contentViewController = makeFallbackWindowController(for: id)
+            }
+            existing.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
+            return
+        }
+        guard let controller = makeFallbackWindowController(for: id) else { return }
+        let window = NSWindow(contentViewController: controller)
+        window.isReleasedWhenClosed = false
+        switch id {
+        case "connection-settings":
+            window.title = "设置"
+            window.setContentSize(NSSize(width: 920, height: 680))
+            window.styleMask = [.titled, .closable, .miniaturizable, .resizable]
+        case "new-session":
+            window.title = "新建对话"
+            window.styleMask = [.titled, .closable]
+        default:
+            window.title = "TermBridge"
+            window.setContentSize(NSSize(width: 410, height: 560))
+            window.styleMask = [.titled, .closable, .miniaturizable]
+        }
+        window.center()
+        fallbackWindows[id] = window
+        window.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
+    private func makeFallbackWindowController(for id: String) -> NSViewController? {
+        switch id {
+        case "connection-settings":
+            return NSHostingController(rootView: ConnectionSettingsView(model: self))
+        case "new-session":
+            if let creator = sessionCreator {
+                return NSHostingController(rootView: NewSessionView(creator: creator).id(ObjectIdentifier(creator)))
+            }
+            let message = sessionCreationError ?? "请先从会话列表选择一个 Host。"
+            return NSHostingController(rootView: Text(message).padding(24).frame(width: 440))
+        case "sessions":
+            return NSHostingController(rootView: ControlCenterView(model: self))
+        default:
+            return nil
+        }
+    }
+
+    @discardableResult
+    func sendGlobalAgentDraft() -> Bool {
+        let text = globalAgentDraft.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let pendingAttachments = globalAgentDraft.attachments
+        guard !text.isEmpty || !pendingAttachments.isEmpty else { return false }
+        let accepted = globalAgent.submitOrEnqueue(text, attachments: pendingAttachments, context: makeGlobalAgentTurnContext())
+        guard accepted else { return false }
+        globalAgentDraft.text = ""
+        globalAgentDraft.attachments = []
+        globalAgentDraft.attachmentError = nil
+        return true
+    }
+
+    @discardableResult
+    func steerGlobalAgentDraft() -> Bool {
+        let text = globalAgentDraft.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let pendingAttachments = globalAgentDraft.attachments
+        guard !text.isEmpty || !pendingAttachments.isEmpty else { return false }
+        let accepted = globalAgent.steerNow(text, attachments: pendingAttachments, context: makeGlobalAgentTurnContext())
+        guard accepted else { return false }
+        globalAgentDraft.text = ""
+        globalAgentDraft.attachments = []
+        globalAgentDraft.attachmentError = nil
+        return true
+    }
+
+    func editQueuedGlobalAgentItem(_ id: UUID) {
+        guard let item = globalAgent.removeQueuedItem(id: id) else { return }
+        let existing = globalAgentDraft.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if existing.isEmpty {
+            globalAgentDraft.text = item.text
+        } else if !item.text.isEmpty {
+            globalAgentDraft.text = item.text + "\n" + existing
+        }
+        if !item.attachments.isEmpty {
+            globalAgentDraft.attachments.insert(contentsOf: item.attachments, at: 0)
+        }
+        globalAgentDraft.focusNonce &+= 1
+    }
+
+    func steerQueuedGlobalAgentItem(_ id: UUID) {
+        globalAgent.steerQueuedItem(id: id, context: makeGlobalAgentTurnContext())
+    }
+
+    @discardableResult
+    func submitGlobalAgentPrompt(_ prompt: String, attachments: [GlobalAgentAttachment] = []) -> Bool {
+        globalAgent.submitOrEnqueue(prompt, attachments: attachments, context: makeGlobalAgentTurnContext())
+    }
+
+    func reloadGlobalHotKey() {
+        guard servicesEnabled else { return }
+        if globalHotKey == nil { globalHotKey = GlobalHotKey() }
+        globalHotKey?.register(preset: GlobalHotKeyPreset.current) { [weak self] in
+            self?.toggleGlobalAgent()
+        }
+    }
+
+    private func ensureGlobalAgentPanel() -> GlobalAgentPanelController {
+        if let globalAgentPanel { return globalAgentPanel }
+        let controller = GlobalAgentPanelController(model: self, runtime: globalAgent, draftState: globalAgentDraft)
+        self.globalAgentPanel = controller
+        return controller
+    }
+
+    func makeGlobalAgentTurnContext() -> GlobalAgentTurnContext {
+        let eventsInfo = fleetEvents.recentEventsDigest(limit: 6)
+        let otherHosts = fleetEvents.otherHostsFleetDigest(excludingActiveProfileID: activeProfileID)
+        return GlobalAgentTurnContext(
+            agents: agents,
+            sourceName: sourceName,
+            isRemoteHost: activeProfile != nil,
+            remoteHostID: activeProfile?.hostID,
+            otherHostsDigest: otherHosts.isEmpty ? nil : otherHosts,
+            recentEventsDigest: eventsInfo.digest.isEmpty ? nil : eventsInfo.digest,
+            recentEventsFingerprint: eventsInfo.fingerprint.isEmpty ? nil : eventsInfo.fingerprint,
+            recentEventsJSONData: fleetEvents.recentEventsJSONData(limit: 20)
+        )
+    }
+
     var attentionCount: Int { agents.count(where: \.needsAttention) }
     var workingCount: Int { agents.count(where: \.isWorking) }
-    var menuTitle: String { attentionCount > 0 ? "TB \(attentionCount)" : "TB" }
+    var menuTitle: String {
+        let total = max(attentionCount, fleetEvents.actionableCount)
+        return total > 0 ? "TB \(total)" : "TB"
+    }
 
     func refresh() {
         if servicesEnabled { peer.refresh(profiles: profiles) }
@@ -161,6 +335,15 @@ final class ControlCenterModel: ObservableObject, @preconcurrency TermbridgeClie
                     self.agents = self.liveLocalAgents
                     self.generatedAt = Date(); self.state = .ready
                 }
+                self.fleetEvents.ingestSnapshot(
+                    hostKey: "local",
+                    hostName: "本机",
+                    profile: nil,
+                    hostID: self.localHostIDCache,
+                    isLocal: true,
+                    records: self.liveLocalAgents,
+                    localHostID: self.localHostIDCache
+                )
                 if self.servicesEnabled && self.notificationsEnabled { self.publishTransitions(self.liveLocalAgents, profile: nil) }
             case .failure(let error):
                 self.liveLocalAgents = AgentRecord.prioritized(ptys)
@@ -174,6 +357,20 @@ final class ControlCenterModel: ObservableObject, @preconcurrency TermbridgeClie
 
     func open(_ agent: AgentRecord) {
         open(agent, profile: activeProfile)
+    }
+
+    func open(_ agent: AgentRecord, onProfileID profileID: UUID?) {
+        let targetProfile = profileID.flatMap { id in profiles.first(where: { $0.id == id }) }
+        open(agent, profile: targetProfile)
+    }
+
+    func openFleetEvent(_ event: FleetEvent) {
+        fleetEvents.markRead(event.id)
+        if let route = event.route {
+            openNotification(route)
+        } else if let record = event.agentRecord {
+            open(record, onProfileID: event.profileID)
+        }
     }
 
     func openDesktop() {
@@ -398,6 +595,14 @@ final class ControlCenterModel: ObservableObject, @preconcurrency TermbridgeClie
         refresh()
     }
 
+    /// Test & snapshot hook for rendering topology UI without a live relay socket.
+    func applyPreviewTopology(_ topology: RelayTopology?, activeProfileID: UUID? = nil, status: String? = nil, online: Bool? = nil) {
+        if let activeProfileID { self.activeProfileID = activeProfileID }
+        self.topology = topology
+        if let status { self.phoneHubStatus = status }
+        if let online { self.phoneHubOnline = online }
+    }
+
     @discardableResult func saveProfile(_ profile: ConnectionSettings, connect: Bool = true) throws -> ConnectionSettings {
         try requireLoadedConnections()
         if let error = profile.validationError { throw NSError(domain: "Connection", code: 1, userInfo: [NSLocalizedDescriptionKey: error]) }
@@ -428,6 +633,7 @@ final class ControlCenterModel: ObservableObject, @preconcurrency TermbridgeClie
         }
         navigator?.closeSessions(profileID: id)
         if activeProfileID == id { selectProfile(nil) }
+        fleetEvents.removeHost(hostKey: id.uuidString)
         if servicesEnabled { peer.refresh(profiles: profiles) }
         refreshNotificationMonitoring()
         settingsError = nil
@@ -507,6 +713,14 @@ final class ControlCenterModel: ObservableObject, @preconcurrency TermbridgeClie
             else { reason = ConnectionFailure.description("") }
             state = .error(reason + " 将自动重试。")
             agents = []; generatedAt = nil; phoneHubOnline = false; phoneHubStatus = reason
+            if let profile = activeProfile {
+                fleetEvents.markHostDisconnected(
+                    hostKey: profile.id.uuidString,
+                    hostName: profile.displayName,
+                    profile: profile,
+                    hostID: profile.hostID
+                )
+            }
             client.disconnect(); remote = nil; remoteReady = false; retryAt = Date().addingTimeInterval(6)
         default: break
         }
@@ -530,13 +744,36 @@ final class ControlCenterModel: ObservableObject, @preconcurrency TermbridgeClie
                 } catch { settingsError = error.localizedDescription }
             }
         case "session_list_result":
-            agents = AgentRecord.remoteRecords(message.sessions())
+            let nextAgents = AgentRecord.remoteRecords(message.sessions())
+            agents = nextAgents
             generatedAt = Date(); state = .ready; phoneHubOnline = true; phoneHubStatus = "已连接 · \(sourceName)"
+            if let profile = activeProfile {
+                fleetEvents.ingestSnapshot(
+                    hostKey: profile.id.uuidString,
+                    hostName: profile.displayName,
+                    profile: profile,
+                    hostID: profile.hostID,
+                    isLocal: false,
+                    records: nextAgents,
+                    localHostID: localHostIDCache
+                )
+                if servicesEnabled && notificationsEnabled {
+                    publishTransitions(nextAgents, profile: profile)
+                }
+            }
         case "error":
             topology = nil
             let reason = ConnectionFailure.description(message.string("message") ?? "")
             state = .error(reason)
             agents = []; generatedAt = nil; phoneHubOnline = false; phoneHubStatus = reason
+            if let profile = activeProfile {
+                fleetEvents.markHostDisconnected(
+                    hostKey: profile.id.uuidString,
+                    hostName: profile.displayName,
+                    profile: profile,
+                    hostID: profile.hostID
+                )
+            }
             remoteReady = false; client.disconnect(); remote = nil; retryAt = Date().addingTimeInterval(10)
         default: break
         }
@@ -547,12 +784,16 @@ final class ControlCenterModel: ObservableObject, @preconcurrency TermbridgeClie
         localRefresh?.cancel(); localRefresh = nil
         connectionLoad?.cancel()
         timer?.invalidate()
+        fleetEvents.stopTicking()
         peer.disconnect()
         monitors.values.forEach { $0.disconnect() }; monitors.removeAll()
         remote?.disconnect()
         terminals.values.forEach { $0.disconnect() }
         navigator?.disconnectAll()
         desktops.values.forEach { $0.session.close() }
+        globalHotKey?.unregister()
+        globalAgentPanel?.hide()
+        globalAgent.shutdown()
     }
 
     func copySessionId(_ agent: AgentRecord) {
@@ -572,22 +813,60 @@ final class ControlCenterModel: ObservableObject, @preconcurrency TermbridgeClie
 
     private func refreshNotificationMonitoring() {
         guard servicesEnabled else { return }
+        if !notificationsEnabled {
+            transitions.remove(scope: "local")
+        }
+        // Keep background monitors for all NON-active remote profiles (the active profile already
+        // streams through `remote`, eliminating duplicate WebSockets while monitoring every Mac).
         for (id, monitor) in Array(monitors) {
-            if !notificationsEnabled || !profiles.contains(monitor.profile) {
+            if id == activeProfileID || !profiles.contains(monitor.profile) {
                 monitor.disconnect(); monitors.removeValue(forKey: id)
-                transitions.remove(scope: id.uuidString)
+                if !profiles.contains(monitor.profile) {
+                    transitions.remove(scope: id.uuidString)
+                }
             }
         }
-        guard notificationsEnabled else { transitions.remove(scope: "local"); return }
         if loadLocalAgents == nil, let data = try? Data(contentsOf: contextURL),
            let snapshot = try? JSONDecoder().decode(AgentContextSnapshot.self, from: data) {
-            publishTransitions(AgentRecord.prioritized(snapshot.records), profile: nil)
+            let localRecords = AgentRecord.prioritized(snapshot.records)
+            fleetEvents.ingestSnapshot(
+                hostKey: "local",
+                hostName: "本机",
+                profile: nil,
+                hostID: localHostIDCache,
+                isLocal: true,
+                records: localRecords,
+                localHostID: localHostIDCache
+            )
+            if notificationsEnabled {
+                publishTransitions(localRecords, profile: nil)
+            }
         }
-        for profile in profiles where monitors[profile.id] == nil {
+        for profile in profiles where profile.id != activeProfileID && monitors[profile.id] == nil {
             let monitor = MacHostMonitor(profile: profile)
             monitor.onSnapshot = { [weak self] records in
                 guard let self, self.profiles.contains(profile) else { return }
-                self.publishTransitions(records, profile: profile)
+                self.fleetEvents.ingestSnapshot(
+                    hostKey: profile.id.uuidString,
+                    hostName: profile.displayName,
+                    profile: profile,
+                    hostID: profile.hostID,
+                    isLocal: false,
+                    records: records,
+                    localHostID: self.localHostIDCache
+                )
+                if self.notificationsEnabled {
+                    self.publishTransitions(records, profile: profile)
+                }
+            }
+            monitor.onDisconnected = { [weak self] in
+                guard let self, self.profiles.contains(profile) else { return }
+                self.fleetEvents.markHostDisconnected(
+                    hostKey: profile.id.uuidString,
+                    hostName: profile.displayName,
+                    profile: profile,
+                    hostID: profile.hostID
+                )
             }
             monitor.onHosts = { [weak self] hosts, selected in
                 guard let self, self.profiles.contains(profile) else { return }

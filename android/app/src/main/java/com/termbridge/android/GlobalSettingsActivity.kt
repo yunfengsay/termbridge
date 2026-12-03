@@ -4,6 +4,8 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import com.termbridge.android.data.SettingsStore
+import com.termbridge.android.data.ThemeMode
+import com.termbridge.android.data.ThemeStore
 import com.google.android.material.button.MaterialButton
 import android.os.Bundle
 import android.provider.Settings
@@ -48,6 +50,7 @@ class GlobalSettingsActivity : AppCompatActivity() {
         }
         binding.toolPermissions.setOnClickListener { startActivity(Intent(this, PhoneActionPolicyActivity::class.java)) }
         binding.watchSettings.setOnClickListener { startActivity(Intent(this, WatchSettingsActivity::class.java)) }
+        bindAppearanceSelector()
         binding.currentVersion.text = getString(R.string.app_update_current, updates.currentVersion)
         binding.checkUpdate.setOnClickListener { updates.check() }
         binding.cancelUpdate.setOnClickListener { updates.cancel() }
@@ -79,6 +82,27 @@ class GlobalSettingsActivity : AppCompatActivity() {
                 UpdatePhase.READY -> getString(R.string.app_update_ready)
                 UpdatePhase.INSTALLING -> getString(R.string.app_update_installing)
                 UpdatePhase.ERROR -> getString(R.string.app_update_error, state.error.orEmpty())
+            }
+        }
+    }
+
+    private fun bindAppearanceSelector() {
+        val initial = ThemeStore.load(this)
+        val initialButtonId = when (initial) {
+            ThemeMode.SYSTEM -> R.id.themeSystem
+            ThemeMode.LIGHT -> R.id.themeLight
+            ThemeMode.DARK -> R.id.themeDark
+        }
+        binding.themeToggleGroup.check(initialButtonId)
+        binding.themeToggleGroup.addOnButtonCheckedListener { _, checkedId, isChecked ->
+            if (!isChecked) return@addOnButtonCheckedListener
+            val selected = when (checkedId) {
+                R.id.themeLight -> ThemeMode.LIGHT
+                R.id.themeDark -> ThemeMode.DARK
+                else -> ThemeMode.SYSTEM
+            }
+            if (selected != ThemeStore.load(this)) {
+                ThemeStore.saveAndApply(this, selected)
             }
         }
     }

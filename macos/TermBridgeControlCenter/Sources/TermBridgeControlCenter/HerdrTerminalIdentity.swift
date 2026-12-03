@@ -11,6 +11,10 @@ enum HerdrTerminalIdentity {
         try agents(snapshot: snapshot().0)
     }
 
+    static func rawSnapshotData() throws -> Data {
+        try snapshot().0
+    }
+
     /// Listing and attaching resolve the same executable and explicit server
     /// environment. A Host context file may describe a different or old server.
     private static func snapshot() throws -> (Data, String) {
@@ -50,11 +54,13 @@ enum HerdrTerminalIdentity {
             let agent = agents.first { $0["pane_id"] as? String == id }
             let title = workspace?["label"] as? String ?? workspaceID
             let kind = pane["display_agent"] as? String ?? pane["agent"] as? String ?? agent?["agent"] as? String
+            let rawTitle = pane["terminal_title_stripped"] as? String ?? pane["terminal_title"] as? String
+            let meaningfulTitle = GlobalAgentContextBuilder.cleanMeaningfulTitle(rawTitle)
             return AgentRecord(sessionId: "herdr:" + id, source: "herdr",
                 name: agent?["name"] as? String ?? pane["title"] as? String ?? pane["label"] as? String ?? kind ?? title,
                 workspace: title, paneId: id, agent: kind,
                 status: agent?["agent_status"] as? String ?? pane["agent_status"] as? String ?? "unknown",
-                preview: nil, lastSeenAt: now.timeIntervalSince1970 * 1000, statusChangedAt: 0, present: true)
+                preview: meaningfulTitle, lastSeenAt: now.timeIntervalSince1970 * 1000, statusChangedAt: 0, present: true)
         }
     }
 

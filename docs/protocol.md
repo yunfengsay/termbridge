@@ -438,14 +438,15 @@ do not lower a retained revision tombstone automatically.
 
 ### Desktop workspace file browsing and native scrolling
 
-`session_file_read { requestId, sessionId, path, offset, version?, revision? }` requests one
+`session_file_read { requestId, sessionId, path, offset, version?, revision?, download? }` requests one
 128 KiB-or-smaller binary chunk. `revision: 'HEAD'` reads the file as committed
 in its Git repository (also after it was deleted), with `version` naming the blob,
 so a commit between chunks aborts the read instead of mixing two versions. `session_file_result` echoes the request and
 session IDs and returns `{ name, path, rootPath, size, version, offset, data, eof }`
 or a bounded `error`. Clients request sequential offsets, carrying the first
 response's version on every following request; a changed file aborts the read.
-Files are limited to 20 MiB. Close or a new file selection cancels local progress;
+In-memory previews are limited to 20 MiB; explicit streaming downloads (`download: true`)
+are bounded at 200 MiB. Close or a new file selection cancels local progress;
 late replies must not replace the newly selected preview.
 
 `session_directory_list { requestId, sessionId, path }` returns

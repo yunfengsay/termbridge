@@ -41,6 +41,12 @@ Agent 再启动或包一层 node-pty，会复制会话、丢失 Herdr 身份与�
    会落在 Codex 固定标题区。Herdr 的 mouse-report 分支每条命令只产生一个事件，故 Host 将
    有界行数拆成单行命令，保留滚动量，同时兼容普通终端 scrollback。输入、关闭与 Agent 生命周期
    不变。验收同时覆盖光标、窗口缩放、远超一屏的历史及反向返回，不能用输出字节变化代替画面比较。
+10. 远端客户端通过 `session_create` 启动已配置的交互式 Agent（如 `agy` / `claude` / `codex` / `shell`）时，
+    若本机 Herdr 可用且支持创建接口（未设置 `TB_HERDR_CREATE=off`），Host 优先在独立的 `TermBridge`
+    workspace 中以后台方式（`focus: false`）创建/复用 tab，并在其交互式 shell 中按配置执行去敏命令
+    （`unset DASHSCOPE_API_KEY; ...`），随后直接返回 `herdr:<pane_id>` 并 attach。这样远端新建的
+    Agent 生命周期完全归 Herdr 所有，重启 Host 后自动重新发现且不抢占桌面焦点或破坏现有布局；
+    原始 `command` 请求与无 Herdr 环境仍自动回退至本地 PTY。
 
 ## 后果
 

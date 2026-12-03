@@ -1204,7 +1204,7 @@ struct SessionFileChunk {
     guard message.type == "session_file_result", let name = message.string("name"),
       !name.isEmpty, name != ".", name != "..", !name.contains("/"), !name.contains("\\"),
       !name.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains),
-      let size = message.int("size"), (0...20 * 1024 * 1024).contains(size),
+      let size = message.int("size"), (0...200 * 1024 * 1024).contains(size),
       let version = message.string("version"), !version.isEmpty, version.utf8.count <= 256,
       let offset = message.int("offset"), (0...size).contains(offset),
       let data = message.data("data"), data.count <= 128 * 1024, data.count <= size - offset,

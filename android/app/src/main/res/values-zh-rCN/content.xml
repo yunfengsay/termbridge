@@ -6,4 +6,10 @@
     <string name="content_loading">正在加载预览…</string>
     <string name="content_failed">无法打开此内容</string>
     <string name="content_unsupported">此文件不能作为文本显示</string>
+    <string name="content_download">下载</string>
+    <string name="content_downloading">正在下载…</string>
+    <string name="content_downloading_progress">正在下载 %1$d%%（%2$s / %3$s）</string>
+    <string name="content_download_saved">已保存到 下载/TermBridge/%1$s</string>
+    <string name="content_download_failed">下载失败：%1$s</string>
+    <string name="content_open_saved">打开已下载文件</string>
 </resources>

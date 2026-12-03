@@ -74,19 +74,34 @@ final class MacPeerLink: @preconcurrency TermbridgeClientListener {
     private var client: TermbridgeClient?
     private var retryAt = Date.distantPast
     private var deadline = Date.distantFuture
+    private var lastLivenessAt = Date.distantPast
+    private var awaitingLivenessProbe = false
+    private var probeDeadline = Date.distantFuture
     private var ready = false
     private var running: [String: MacPeerCancellation] = [:]
     private var completed: [String: [String: MessagePackValue]] = [:]
     private var order: [String] = []
+    static let livenessInterval: TimeInterval = 45
+    static let livenessTimeout: TimeInterval = 15
 
     init(profile: ConnectionSettings, registration: [String: MessagePackValue], permission: @escaping () -> MacPeerPermission) {
         self.profile = profile; self.registration = registration; self.permission = permission
     }
     func refresh(now: Date = Date()) {
-        if !ready && client != nil && now >= deadline { failed() }
+        if !ready && client != nil && now >= deadline { failed(now: now) }
+        if ready, let client {
+            if awaitingLivenessProbe {
+                if now >= probeDeadline { failed(now: now); return }
+            } else if now.timeIntervalSince(lastLivenessAt) >= Self.livenessInterval {
+                awaitingLivenessProbe = true
+                probeDeadline = now.addingTimeInterval(Self.livenessTimeout)
+                if !client.sendControl(["t": .string("agents")]) { failed(now: now); return }
+            }
+        }
         guard client == nil, now >= retryAt else { return }
         let next = TermbridgeClient(settings: profile, listener: self, acceptsPeerTools: true)
         client = next; deadline = now.addingTimeInterval(15)
+        awaitingLivenessProbe = false; probeDeadline = Date.distantFuture
         onStatus?("正在连接"); next.connect()
     }
     func cancelRequests() {
@@ -95,9 +110,15 @@ final class MacPeerLink: @preconcurrency TermbridgeClientListener {
     }
     func disconnect() {
         cancelRequests(); running.removeAll(); completed.removeAll(); order.removeAll()
-        client?.disconnect(); client = nil; ready = false; onStatus?("已断开")
+        client?.disconnect(); client = nil; ready = false
+        awaitingLivenessProbe = false; probeDeadline = Date.distantFuture; lastLivenessAt = Date.distantPast
+        onStatus?("已断开")
     }
-    private func failed() { disconnect(); retryAt = Date().addingTimeInterval(5); onStatus?("连接中断，正在重试") }
+    private func failed(now: Date = Date()) {
+        disconnect()
+        retryAt = now.addingTimeInterval(2)
+        onStatus?("连接中断，正在重试")
+    }
     func clientIsReady(_ client: TermbridgeClient) {
         guard client === self.client else { return }
         // The transport's hello alone does not prove that a Host is available.
@@ -110,11 +131,21 @@ final class MacPeerLink: @preconcurrency TermbridgeClientListener {
     func client(_ client: TermbridgeClient, receivedControl message: ControlMessage) {
         guard client === self.client else { return }
         if message.type == "agents_result" {
-            guard client.sendControl(registration) else { failed(); return }
-            ready = true; onStatus?("已连接 · 权限由本机控制"); return
+            let now = Date()
+            awaitingLivenessProbe = false
+            probeDeadline = Date.distantFuture
+            lastLivenessAt = now
+            if !ready {
+                guard client.sendControl(registration) else { failed(now: now); return }
+                ready = true; onStatus?("已连接 · 权限由本机控制")
+            }
+            return
         }
         if message.type == "error" { failed(); return }
         guard message.type == "tool_request", let id = message.string("id"), id.utf8.count <= 256 else { return }
+        awaitingLivenessProbe = false
+        probeDeadline = Date.distantFuture
+        lastLivenessAt = Date()
         if let result = completed[id] { reply(result, id: id, to: client); return }
         guard running[id] == nil else { return }
         guard ready else { reply(["ok": .bool(false), "error": .string("Peer not ready")], id: id, to: client); return }

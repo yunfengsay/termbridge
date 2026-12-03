@@ -5,7 +5,7 @@ struct AgentContextSnapshot: Decodable {
     let records: [AgentRecord]
 }
 
-struct AgentRecord: Decodable, Identifiable, Equatable {
+struct AgentRecord: Decodable, Identifiable, Equatable, Sendable {
     let sessionId: String
     let source: String
     let name: String?

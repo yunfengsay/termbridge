@@ -38,6 +38,15 @@ export function normalizeTunnelHost(raw: string): string | undefined {
   if (!host || /[\s\x00-\x1f\x7f/@\\]/.test(host)) return undefined;
   const lower = host.toLowerCase();
   if (lower === '0.0.0.0' || lower === '::' || lower === '0:0:0:0:0:0:0:0') return '127.0.0.1';
+  if (lower === 'ip6.loopback.localhost') return '::1';
+  const m = /^(\d{1,3})-(\d{1,3})-(\d{1,3})-(\d{1,3})\.loopback\.localhost$/.exec(lower);
+  if (m) {
+    const octets = m.slice(1).map(Number);
+    if (octets[0] === 127 && octets.every((n) => n >= 0 && n <= 255)) {
+      return octets.join('.');
+    }
+  }
+  if (lower.endsWith('.localhost')) return '127.0.0.1';
   return host;
 }
 

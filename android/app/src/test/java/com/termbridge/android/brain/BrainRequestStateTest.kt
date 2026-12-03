@@ -30,4 +30,22 @@ class BrainRequestStateTest {
         )
         assertTrue(snapshotCompletesPendingRequest("request-1", emptyList(), tasks))
     }
+
+    @Test
+    fun `persisted user message in snapshot accepts pending request before brain replies`() {
+        val messages = listOf(BrainMessageInfo("request-1", "user", "出视频那个跑完了吗", 100L))
+        assertTrue(snapshotAcceptsPendingRequest("request-1", messages, emptyList()))
+        assertFalse(snapshotCompletesPendingRequest("request-1", messages, emptyList()))
+        assertFalse(snapshotAcceptsPendingRequest("other-request", messages, emptyList()))
+    }
+
+    @Test
+    fun `composer draft clears on exact or trimmed match and never clobbers edited or recommitted drafts`() {
+        assertTrue(shouldClearComposerDraft("出视频那个跑完了吗", "出视频那个跑完了吗", alreadyCommitted = false))
+        assertTrue(shouldClearComposerDraft("  出视频那个跑完了吗 \n", "出视频那个跑完了吗", alreadyCommitted = false))
+        assertFalse(shouldClearComposerDraft("用户已经开始输入下一条", "出视频那个跑完了吗", alreadyCommitted = false))
+        assertFalse(shouldClearComposerDraft("出视频那个跑完了吗", "出视频那个跑完了吗", alreadyCommitted = true))
+        assertFalse(shouldClearComposerDraft("", "出视频那个跑完了吗", alreadyCommitted = false))
+        assertFalse(shouldClearComposerDraft("出视频那个跑完了吗", null, alreadyCommitted = false))
+    }
 }

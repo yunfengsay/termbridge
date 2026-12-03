@@ -143,6 +143,12 @@ function displayAgentName(agentId: string): string {
     .join(' ') || agentId;
 }
 
+function shellScrubPrefix(shell: string): string {
+  return basename(shell) === 'fish'
+    ? 'set -e DASHSCOPE_API_KEY; '
+    : 'unset DASHSCOPE_API_KEY; ';
+}
+
 /**
  * Resolve a preset agent name to a spawnable (command, args). The agent's
  * command string is wrapped in an interactive shell so `~/.zshrc` (aliases,
@@ -158,10 +164,25 @@ export function resolveAgent(cfg: Config, name: string): { command: string; args
   const cmd = cfg.agents[name];
   if (!cmd) return null;
   // Interactive shells source the user's rc file, which may export the Brain's
-  // Bailian key again after the Host scrubbed its own environment. Remove it
+  // credentials again after the Host scrubbed its own environment. Remove them
   // inside the shell, after rc loading and immediately before the coding agent.
-  const scrubKey = basename(shell) === 'fish' ? 'set -e DASHSCOPE_API_KEY; ' : 'unset DASHSCOPE_API_KEY; ';
-  return { command: shell, args: ['-lic', scrubKey + cmd] };
+  return { command: shell, args: ['-lic', shellScrubPrefix(shell) + cmd] };
+}
+
+/**
+ * Resolve a preset agent name to a shell line suitable for launching inside an
+ * existing interactive Herdr pane shell. `shell` needs no launch command because
+ * Herdr already starts a login interactive shell in the pane.
+ */
+export function resolveAgentShellCommand(
+  cfg: Config,
+  name: string,
+): { label: string; shellCommand?: string } | null {
+  if (name === 'shell') return { label: 'shell' };
+  const cmd = cfg.agents[name];
+  if (!cmd) return null;
+  const shell = cfg.shell || process.env.SHELL || 'zsh';
+  return { label: name, shellCommand: shellScrubPrefix(shell) + cmd };
 }
 
 export function resolveBrainAgent(

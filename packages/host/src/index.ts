@@ -18,7 +18,7 @@ import { PeerRequests } from './peerRequests.js';
 import { randomUUID } from 'node:crypto';
 import { voiceExecutionRequestId } from './voiceExecution.js';
 import { existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
-import { delimiter, join } from 'node:path';
+import { basename, delimiter, join } from 'node:path';
 import { WebSocket } from 'ws';
 import {
   parseFrame,
@@ -68,7 +68,7 @@ import { createSilentConversations, SilentExecutions, type SilentModelTier } fro
 import { createVoiceExecutionConversations, selectExecutionConversation } from './voiceExecutionModels.js';
 import { SilentCall } from './silentCall.js';
 import type { RealtimeConversationCallbacks } from '@termbridge/voice';
-import { createImageDescriber, inspectAttachedImages } from './imageInspection.js';
+import { createImageDescriber, inspectAttachedImages, stageAttachedImagesForSession } from './imageInspection.js';
 import { GitReviewService } from '@termbridge/review';
 import { SessionManager, TerminalSpawnError, type Session } from './sessionManager.js';
 import {
@@ -76,6 +76,7 @@ import {
   loadConfig,
   saveConfig,
   resolveAgent,
+  resolveAgentShellCommand,
 } from './config.js';
 import { pickBackend } from './backend.js';
 import { PeerBridge } from './bridge.js';
@@ -90,7 +91,13 @@ import {
   type AppPeerConnection,
 } from './peerRouting.js';
 import { buildPrefill } from './clientContext.js';
-import { HerdrBridge, pasteAndSubmit, type HerdrSession } from './herdr.js';
+import {
+  HerdrBridge,
+  HerdrCreateUnavailableError,
+  pasteAndSubmit,
+  shouldUseNativeHerdrOnCreate,
+  type HerdrSession,
+} from './herdr.js';
 import {
   createMobileTranscriptPatch,
   type MobileTranscriptSnapshot,
@@ -763,21 +770,30 @@ function refreshAgentContexts(): Promise<void> {
         createdAt: session.createdAt,
         context: mgr.getScrollback(session).toString('utf8'),
       })),
-      ...herdrSessions.map((session, index) => ({
-        sessionId: session.id,
-        source: 'herdr' as const,
-        name: session.name,
-        workspace: session.workspace,
-        paneId: session.paneId,
-        agent: session.agent,
-        command: session.command,
-        status: session.status,
-        createdAt: session.createdAt,
-        completedAt: session.completedAt,
-        revision: session.revision,
-        preview: details[index].preview,
-        context: details[index].context,
-      })),
+      ...herdrSessions.map((session, index) => {
+        const effectiveStatus = session.status !== 'working' && session.liveWorking
+          ? 'working'
+          : session.status;
+        const effectiveCompletedAt = effectiveStatus === 'working' ? undefined : session.completedAt;
+        const effectiveRevision = session.stateChangeSeq ?? session.revision;
+        return {
+          sessionId: session.id,
+          source: 'herdr' as const,
+          name: session.name,
+          workspace: session.workspace,
+          paneId: session.paneId,
+          agent: session.agent,
+          command: session.command,
+          status: effectiveStatus,
+          createdAt: session.createdAt,
+          completedAt: effectiveCompletedAt,
+          revision: effectiveRevision,
+          stateChangeSeq: session.stateChangeSeq,
+          completionSeq: session.completionSeq,
+          preview: details[index].preview,
+          context: details[index].context,
+        };
+      }),
     ]);
     notifyRealtimeVoiceOfCompletions(previousContext);
     publishBackgroundSessions();
@@ -995,13 +1011,39 @@ async function runGlobalExecutionFork(input: GlobalExecutionForkInput) {
         error: 'Screen capture completed without a valid image attachment; cannot inspect pixels.' };
       return captured;
     },
-    dispatchAgent: (task, agent, callId) => workerController.dispatchWorkerAgent({
-      requestId: brainToolRequestId(input.requestId, callId),
-      text: workerTaskWithImageAttachment(task, input.imageAttachment),
-      requestedAgent: input.requestedAgent || agent || undefined,
-      clientPlatform: input.clientPlatform,
-    }),
-    continueAgent: (sessionId, text) => workerController.continueVoiceAgent(sessionId, text),
+    dispatchAgent: async (task, agent, callId) => {
+      const requestId = brainToolRequestId(input.requestId, callId);
+      const staged = input.imageAttachment
+        ? await stageAttachedImagesForSession({
+            sessionId: `brain-task-${requestId}`,
+            attachment: input.imageAttachment,
+            isCurrent: imageSelectionIsCurrent,
+            readAsset: args => bridge.call('app', 'phone.asset.read', args, 10_000),
+            signal: input.signal,
+          })
+        : undefined;
+      return workerController.dispatchWorkerAgent({
+        requestId,
+        text: workerTaskWithImageAttachment(task, input.imageAttachment, staged),
+        requestedAgent: input.requestedAgent || agent || undefined,
+        clientPlatform: input.clientPlatform,
+      });
+    },
+    continueAgent: async (sessionId, text) => {
+      const staged = input.imageAttachment && (herdr.sessions.has(sessionId) || mgr.sessions.has(sessionId))
+        ? await stageAttachedImagesForSession({
+            sessionId,
+            attachment: input.imageAttachment,
+            isCurrent: imageSelectionIsCurrent,
+            readAsset: args => bridge.call('app', 'phone.asset.read', args, 10_000),
+            signal: input.signal,
+          })
+        : undefined;
+      return workerController.continueVoiceAgent(
+        sessionId,
+        workerTaskWithImageAttachment(text, input.imageAttachment, staged),
+      );
+    },
     cancelExecution: (id) => workerController.cancelExecutionById(id),
     completionReviews: async () => ({ ok: !!completionSupervisor, reviews: completionSupervisor?.list().slice(0, 10).map(r => ({
       id: r.id, name: r.input.event.name, sessionId: r.input.event.sessionId, status: r.status,
@@ -1525,9 +1567,12 @@ async function handleClientControl(clientId: number, msg: ControlMessage): Promi
       break;
     }
     case 'session_create': {
+      const creatingClient = clients.get(clientId);
+      if (!creatingClient) return;
       let command = msg.command;
       let args = msg.args;
       let label: string | undefined;
+      let herdrLaunch: { label: string; shellCommand?: string } | null = null;
       if (msg.agent) {
         const resolved = resolveAgent(config, msg.agent);
         if (!resolved) {
@@ -1538,7 +1583,99 @@ async function handleClientControl(clientId: number, msg: ControlMessage): Promi
         command = resolved.command;
         args = resolved.args;
         label = msg.agent;
+        herdrLaunch = resolveAgentShellCommand(config, msg.agent);
       }
+      if (msg.agent && !msg.command && herdrLaunch && herdr.canCreate) {
+        try {
+          const dirName = msg.cwd ? basename(msg.cwd.replace(/[\\/]+$/, '')) : '';
+          const paneLabel = dirName ? `${herdrLaunch.label} · ${dirName}` : herdrLaunch.label;
+          const created = await herdr.createSession({
+            label: paneLabel,
+            cwd: msg.cwd || process.env.HOME || process.cwd(),
+            shellCommand: herdrLaunch.shellCommand,
+            deferLaunch: Boolean(herdrLaunch.shellCommand),
+          });
+          if (clients.get(clientId) !== creatingClient) {
+            if (herdrLaunch.shellCommand) herdr.launchSession(created, herdrLaunch.shellCommand);
+            return;
+          }
+          const sid = assignSid(clientId, created.id);
+          if (sid == null) {
+            if (herdrLaunch.shellCommand) herdr.launchSession(created, herdrLaunch.shellCommand);
+            return;
+          }
+          try {
+            const wantNative = Boolean(created.terminalId) && shouldUseNativeHerdrOnCreate(msg.clientPlatform);
+            let initial;
+            if (wantNative) {
+              try {
+                // Attach HerdrTerminal BEFORE launching the agent so the pane PTY is
+                // immediately resized from the desktop Herdr window size to the client's
+                // cols/rows, and subsequent PtyResize events propagate SIGWINCH cleanly.
+                initial = await herdr.addViewer(
+                  created,
+                  clientId,
+                  sid,
+                  'terminal',
+                  false,
+                  { cols: msg.cols, rows: msg.rows },
+                  msg.rows,
+                );
+              } catch (nativeError) {
+                console.warn(
+                  `[host] Herdr native terminal unavailable on session_create for ${created.id} `
+                  + `(${(nativeError as Error).message}); falling back to compatible stream`,
+                );
+              }
+            }
+            if (!initial) {
+              initial = await herdr.addViewer(
+                created,
+                clientId,
+                sid,
+                'terminal',
+                false,
+                undefined,
+                msg.rows,
+              );
+            }
+            if (clients.get(clientId) !== creatingClient) {
+              herdr.removeViewer(created, clientId, sid);
+              creatingClient.sidToSession.delete(sid);
+              if (herdrLaunch.shellCommand) herdr.launchSession(created, herdrLaunch.shellCommand);
+              return;
+            }
+            sendToClient(clientId, encodeControl({ t: 'session_created', sessionId: created.id, sid }));
+            sendToClient(clientId, framePtyOut(sid, initial.screen));
+            initial.activate?.();
+            if (herdrLaunch.shellCommand) herdr.launchSession(created, herdrLaunch.shellCommand);
+            void refreshAgentContexts().catch(() => {});
+            break;
+          } catch (attachError) {
+            if (herdrLaunch.shellCommand) herdr.launchSession(created, herdrLaunch.shellCommand);
+            if (clients.get(clientId) === creatingClient) {
+              creatingClient.sidToSession.delete(sid);
+              sendToClient(clientId, encodeControl({
+                t: 'error',
+                message: `cannot read ${created.id}: ${(attachError as Error).message}`,
+              }));
+            }
+            return;
+          }
+        } catch (error) {
+          if (!(error instanceof HerdrCreateUnavailableError)) {
+            console.error(`[host] Herdr session_create failed for ${msg.agent}:`, (error as Error).message);
+            if (clients.get(clientId) === creatingClient) {
+              sendToClient(clientId, encodeControl({
+                t: 'error',
+                message: `Cannot start ${msg.agent} in Herdr. Check the working directory and Host log.`,
+              }));
+            }
+            return;
+          }
+        }
+      }
+      if (clients.get(clientId) !== creatingClient) return;
       const session = mgr.create({
         command,
         args,

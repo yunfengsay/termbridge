@@ -62,23 +62,60 @@ private actor SystemLoginLaunchService: LoginLaunchService {
 
 struct LoginLaunchSettingsView: View {
     @ObservedObject var settings: LoginLaunchSettings = .shared
+    var showIcon: Bool = true
+
     var body: some View {
-        Toggle("登录 Mac 后自动启动", isOn: Binding(
-            get: { settings.requested },
-            set: { enabled in Task { await settings.setEnabled(enabled) } }
-        ))
-        .disabled(!settings.loaded || settings.updating)
-        .accessibilityIdentifier("launch-at-login")
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .center, spacing: 12) {
+                if showIcon {
+                    SettingsIconTile(symbol: "power.circle", highlighted: settings.requested, size: 28, iconSize: 13)
+                }
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("登录 Mac 后自动启动")
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(.primary)
+                    Text(settings.description)
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .accessibilityIdentifier("launch-at-login-status")
+                }
+                Spacer(minLength: 12)
+                if settings.updating {
+                    ProgressView().controlSize(.small)
+                }
+                Toggle("", isOn: Binding(
+                    get: { settings.requested },
+                    set: { enabled in Task { await settings.setEnabled(enabled) } }
+                ))
+                .labelsHidden()
+                .toggleStyle(.switch)
+                .controlSize(.small)
+                .disabled(!settings.loaded || settings.updating)
+                .accessibilityLabel("登录 Mac 后自动启动")
+                .accessibilityIdentifier("launch-at-login")
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 11)
+
+            if settings.status == .requiresApproval {
+                HStack {
+                    Spacer()
+                    Button("打开系统登录项设置") { settings.openSystemSettings() }
+                        .controlSize(.small)
+                }
+                .padding(.horizontal, 16)
+                .padding(.bottom, 10)
+            }
+            if let error = settings.error {
+                SettingsCallout(text: error, tone: .error)
+                    .padding(.horizontal, 16)
+                    .padding(.bottom, 10)
+            }
+        }
         .task { await settings.refresh() }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             Task { await settings.refresh() }
         }
-        if settings.updating { ProgressView().controlSize(.small) }
-        Text(settings.description).font(.caption).foregroundStyle(.secondary)
-            .accessibilityIdentifier("launch-at-login-status")
-        if settings.status == .requiresApproval {
-            Button("打开系统登录项设置") { settings.openSystemSettings() }
-        }
-        if let error = settings.error { Text(error).font(.caption).foregroundStyle(.red) }
     }
 }

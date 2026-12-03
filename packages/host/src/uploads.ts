@@ -11,6 +11,7 @@ interface SaveSessionUploadOptions {
   fileName?: string;
   data: Uint8Array;
   root?: string;
+  maxBytes?: number;
 }
 
 const formats = {
@@ -39,13 +40,15 @@ export function saveSessionUpload(options: SaveSessionUploadOptions): string {
   // Opaque files are never executed or rendered by Host. Keep only a bounded
   // extension; neither the original name nor a path supplied by a peer is trusted.
   const extension = options.fileName?.match(/\.([a-zA-Z0-9]{1,16})$/)?.[1].toLowerCase() ?? 'bin';
-  const format = options.mime === 'application/octet-stream'
+  const normalizedMime = options.mime === 'image/jpg' ? 'image/jpeg' : options.mime;
+  const format = normalizedMime === 'application/octet-stream'
     ? { extension, valid: (_data: Uint8Array) => true, error: 'invalid file data' }
-    : formats[options.mime as keyof typeof formats];
+    : formats[normalizedMime as keyof typeof formats];
   if (!format) throw new Error(`unsupported upload type ${options.mime}`);
   if (options.data.length === 0) throw new Error('empty image upload');
-  if (options.data.length > MAX_SESSION_UPLOAD_BYTES) {
-    throw new Error(`image upload exceeds ${MAX_SESSION_UPLOAD_BYTES} bytes`);
+  const maxBytes = options.maxBytes ?? MAX_SESSION_UPLOAD_BYTES;
+  if (options.data.length > maxBytes) {
+    throw new Error(`image upload exceeds ${maxBytes} bytes`);
   }
   if (!format.valid(options.data)) throw new Error(format.error);
 

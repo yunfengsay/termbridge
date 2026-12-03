@@ -120,14 +120,32 @@ final class MacSessionCreation: ObservableObject, @preconcurrency TermbridgeClie
                 fail("Host 返回的会话标识无效，请刷新列表确认创建结果。"); return
             }
             let now = Date().timeIntervalSince1970 * 1000
-            let record = AgentRecord(sessionId: id, source: "pty", name: agent.isEmpty ? "Terminal" : agent,
-                workspace: nil, paneId: nil, agent: agent.isEmpty ? nil : agent, status: "ready",
-                preview: nil, lastSeenAt: now, statusChangedAt: now, present: true)
+            let isHerdr = id.hasPrefix("herdr:")
+            let paneId = isHerdr ? String(id.dropFirst("herdr:".count)) : nil
+            let record = AgentRecord(
+                sessionId: id,
+                source: isHerdr ? "herdr" : "pty",
+                name: agent.isEmpty ? "Terminal" : agent,
+                workspace: isHerdr ? "TermBridge" : nil,
+                paneId: paneId,
+                agent: agent.isEmpty ? nil : agent,
+                status: "ready",
+                preview: nil,
+                lastSeenAt: now,
+                statusChangedAt: now,
+                present: true
+            )
             // The Host has already attached this client. Start its emulator
             // immediately so startup queries are answered even before a window
             // appears. A disconnect/reattach here loses output and can make a
             // TUI time out and exit before the second connection is ready.
-            let session = TerminalSessionController(agent: record, launch: nil, connection: profile)
+            let session = TerminalSessionController(
+                agent: record,
+                launch: nil,
+                connection: profile,
+                chatConnection: isHerdr ? profile : nil,
+                preference: .terminal
+            )
             session.adoptCreatedConnection(client, sid: sid)
             createdSession = session
             timeout?.cancel(); timeout = nil

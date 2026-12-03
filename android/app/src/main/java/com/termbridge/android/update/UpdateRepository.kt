@@ -55,12 +55,28 @@ internal class UpdateRepository(private val context: Context) {
         directory.listFiles()?.filter { it.name.matches(Regex("[a-f0-9]{64}\\.(apk|part)")) }?.forEach { it.delete() }
         val temporary = File(directory, "${artifact.sha256}.part")
         val destination = File(directory, "${artifact.sha256}.apk")
-        val call = http.newCall(Request.Builder().url(artifact.url).build())
-        active = call
+        val initialCall = http.newCall(
+            Request.Builder()
+                .url(artifact.url)
+                .header("X-TermBridge-Accept-Mirror", "1")
+                .build(),
+        )
+        active = initialCall
         try {
-            call.execute().use { response ->
-                check(response.isSuccessful) { "Download HTTP ${response.code}" }
-                response.body.byteStream().use { copyVerifiedApk(it, temporary, artifact, progress) }
+            initialCall.execute().use { response ->
+                if (response.code == 302 || response.code == 307) {
+                    val mirror = response.header("Location")?.trim().orEmpty()
+                    require(isTrustedMirrorRedirect(mirror)) { "Untrusted mirror redirect" }
+                    val mirrorCall = http.newCall(Request.Builder().url(mirror).build())
+                    active = mirrorCall
+                    mirrorCall.execute().use { mirrored ->
+                        check(mirrored.isSuccessful) { "Download HTTP ${mirrored.code}" }
+                        mirrored.body.byteStream().use { copyVerifiedApk(it, temporary, artifact, progress) }
+                    }
+                } else {
+                    check(response.isSuccessful) { "Download HTTP ${response.code}" }
+                    response.body.byteStream().use { copyVerifiedApk(it, temporary, artifact, progress) }
+                }
             }
             validatePackage(temporary, artifact)
             check(temporary.renameTo(destination)) { "Cannot finalize verified update" }

@@ -3,6 +3,7 @@ package com.termbridge.android.content
 import android.annotation.SuppressLint
 import android.content.ClipData
 import android.content.ClipboardManager
+import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
@@ -14,12 +15,15 @@ import android.graphics.pdf.PdfRenderer
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Environment
 import android.os.ParcelFileDescriptor
+import android.provider.MediaStore
 import android.text.Spannable
 import android.text.SpannableStringBuilder
 import android.text.style.BackgroundColorSpan
 import android.util.Base64
 import android.view.Gravity
+import android.view.MenuItem
 import android.view.View
 import android.view.ViewGroup
 import android.webkit.MimeTypeMap
@@ -54,13 +58,24 @@ import java.util.concurrent.Executors
 /** In-app viewer for images, SVG, HTML, PDF, Markdown, source code, media, and external handoff. */
 class ArtifactPreviewActivity : AppCompatActivity() {
     private val worker = Executors.newSingleThreadExecutor()
+    private val downloadWorker = Executors.newSingleThreadExecutor()
     private var reader: ArtifactReader? = null
+    private var downloadReader: ArtifactReader? = null
     private var markdown: ArtifactMarkdown? = null
     private var previewWebView: WebView? = null
     private var videoView: VideoView? = null
     private var tempFile: File? = null
     private var loadedBytes: ByteArray? = null
     private var showingSource = false
+    private var downloading = false
+    private var downloadMenuItem: MenuItem? = null
+    private var fallbackStatusView: TextView? = null
+    private var fallbackDownloadButton: MaterialButton? = null
+    private var fallbackOpenButton: MaterialButton? = null
+    private var currentTarget: ArtifactTarget? = null
+    private var currentFileName: String = "artifact"
+    private var currentSessionId: String = SessionFileProtocol.GLOBAL_SESSION
+    private var currentSettings: com.termbridge.android.data.ConnectionSettings? = null
 
     private lateinit var toolbar: MaterialToolbar
     private lateinit var contentHost: FrameLayout
@@ -83,6 +98,10 @@ class ArtifactPreviewActivity : AppCompatActivity() {
 
         val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setBackgroundColor(getColor(R.color.surface)) }
         val fileName = Uri.decode(target.location.substringBefore('?').substringAfterLast('/')).take(80)
+        currentTarget = target
+        currentFileName = fileName.ifBlank { "artifact.${target.extension.ifEmpty { "bin" }}" }
+        currentSessionId = session
+        currentSettings = settings
         val lineLabel = target.line?.let { start ->
             val end = target.endLine?.takeIf { it > start }
             if (end != null) "L$start–$end" else "L$start"
@@ -92,6 +111,14 @@ class ArtifactPreviewActivity : AppCompatActivity() {
             if (lineLabel != null) subtitle = lineLabel
             setNavigationIcon(R.drawable.ic_arrow_back)
             setNavigationOnClickListener { finish() }
+            downloadMenuItem = menu.add(getString(R.string.content_download)).apply {
+                setIcon(R.drawable.ic_download)
+                setShowAsAction(MenuItem.SHOW_AS_ACTION_ALWAYS)
+                setOnMenuItemClickListener {
+                    startDownload()
+                    true
+                }
+            }
             menu.add(getString(R.string.content_copy_link)).setIcon(R.drawable.ic_copy).setOnMenuItemClickListener {
                 (getSystemService(CLIPBOARD_SERVICE) as ClipboardManager).setPrimaryClip(ClipData.newPlainText("Link", location)); true
             }
@@ -125,7 +152,8 @@ class ArtifactPreviewActivity : AppCompatActivity() {
                         renderArtifact(target, data, fileName, renderer)
                     },
                     onFailure = {
-                        text.text = getString(R.string.content_failed) + "\n" + (it.cause?.message ?: it.message).orEmpty().take(200)
+                        val reason = (it.cause?.message ?: it.message).orEmpty().take(200)
+                        renderUnavailableFallback(fileName, reason)
                     },
                 )
             }
@@ -176,14 +204,19 @@ class ArtifactPreviewActivity : AppCompatActivity() {
             renderSourceCode(target.location, data)
             return
         }
+        val dark = (resources.configuration.uiMode and android.content.res.Configuration.UI_MODE_NIGHT_MASK) ==
+            android.content.res.Configuration.UI_MODE_NIGHT_YES
+        val pageBg = if (dark) "#111412" else "#f7f7f4"
+        val checkA = if (dark) "#1c211e" else "#eceee9"
+        val checkB = if (dark) "#262c28" else "#ffffff"
         val base64 = Base64.encodeToString(data, Base64.NO_WRAP)
         val html = """
             <!doctype html>
             <html><head><meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=8,user-scalable=yes">
             <style>
-              html,body{margin:0;padding:0;min-height:100vh;background:#f7f7f4;display:flex;align-items:center;justify-content:center;}
+              html,body{margin:0;padding:0;min-height:100vh;background:$pageBg;display:flex;align-items:center;justify-content:center;}
               img{max-width:100vw;max-height:100vh;width:auto;height:auto;display:block;padding:12px;box-sizing:border-box;
-                  background:repeating-conic-gradient(#eceee9 0% 25%, #ffffff 0% 50%) 50% / 16px 16px;border-radius:6px;}
+                  background:repeating-conic-gradient($checkA 0% 25%, $checkB 0% 50%) 50% / 16px 16px;border-radius:6px;}
             </style></head>
             <body><img src="data:image/svg+xml;base64,$base64" alt="SVG"/></body></html>
         """.trimIndent()
@@ -277,9 +310,12 @@ class ArtifactPreviewActivity : AppCompatActivity() {
                     },
                     onFailure = {
                         // Fallback for ICO or exotic formats Chromium can decode directly.
+                        val dark = (resources.configuration.uiMode and android.content.res.Configuration.UI_MODE_NIGHT_MASK) ==
+                            android.content.res.Configuration.UI_MODE_NIGHT_YES
+                        val pageBg = if (dark) "#111412" else "#f7f7f4"
                         val mime = mimeForExtension(target.extension)
                         val b64 = Base64.encodeToString(data, Base64.NO_WRAP)
-                        val html = "<!doctype html><html><head><meta name=\"viewport\" content=\"width=device-width,initial-scale=1,maximum-scale=8,user-scalable=yes\"></head><body style=\"margin:0;display:flex;justify-content:center;align-items:center;min-height:100vh;background:#f7f7f4\"><img style=\"max-width:100vw;height:auto\" src=\"data:$mime;base64,$b64\"/></body></html>"
+                        val html = "<!doctype html><html><head><meta name=\"viewport\" content=\"width=device-width,initial-scale=1,maximum-scale=8,user-scalable=yes\"></head><body style=\"margin:0;display:flex;justify-content:center;align-items:center;min-height:100vh;background:$pageBg\"><img style=\"max-width:100vw;height:auto\" src=\"data:$mime;base64,$b64\"/></body></html>"
                         showSandboxedWebView(html, allowJs = false)
                     },
                 )
@@ -467,11 +503,204 @@ class ArtifactPreviewActivity : AppCompatActivity() {
             setPadding(0, (6 * dp).toInt(), 0, (18 * dp).toInt())
         })
         box.addView(MaterialButton(this).apply {
+            text = getString(R.string.content_download)
+            setIconResource(R.drawable.ic_download)
+            setOnClickListener { startDownload() }
+        })
+        box.addView(MaterialButton(this, null, com.google.android.material.R.attr.materialButtonOutlinedStyle).apply {
             text = getString(R.string.content_open_external)
             setOnClickListener { openExternally(fileName, target, data) }
         })
         scroll.removeAllViews()
         scroll.addView(box)
+    }
+
+    private fun renderUnavailableFallback(fileName: String, reason: String) {
+        showScrollView()
+        val dp = resources.displayMetrics.density
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding((20 * dp).toInt(), (24 * dp).toInt(), (20 * dp).toInt(), (24 * dp).toInt())
+        }
+        box.addView(TextView(this).apply {
+            text = getString(R.string.content_failed)
+            textSize = 17f
+            setTextColor(getColor(R.color.ink))
+        })
+        if (reason.isNotBlank()) {
+            box.addView(TextView(this).apply {
+                text = reason
+                textSize = 14f
+                setTextColor(getColor(R.color.ink_muted))
+                setPadding(0, (6 * dp).toInt(), 0, (18 * dp).toInt())
+            })
+        }
+        val statusView = TextView(this).apply {
+            textSize = 13f
+            setTextColor(getColor(R.color.ink_muted))
+            visibility = View.GONE
+            setPadding(0, 0, 0, (12 * dp).toInt())
+        }
+        fallbackStatusView = statusView
+        box.addView(statusView)
+        val downloadBtn = MaterialButton(this).apply {
+            text = getString(R.string.content_download)
+            setIconResource(R.drawable.ic_download)
+            setOnClickListener { startDownload() }
+        }
+        fallbackDownloadButton = downloadBtn
+        box.addView(downloadBtn)
+        val openBtn = MaterialButton(this, null, com.google.android.material.R.attr.materialButtonOutlinedStyle).apply {
+            text = getString(R.string.content_open_saved)
+            visibility = View.GONE
+        }
+        fallbackOpenButton = openBtn
+        box.addView(openBtn)
+        scroll.removeAllViews()
+        scroll.addView(box)
+    }
+
+    private fun startDownload() {
+        val target = currentTarget ?: return
+        val settings = currentSettings ?: return
+        if (downloading) return
+        downloading = true
+        downloadMenuItem?.isEnabled = false
+        fallbackDownloadButton?.isEnabled = false
+        fallbackOpenButton?.visibility = View.GONE
+        fallbackStatusView?.apply {
+            visibility = View.VISIBLE
+            text = getString(R.string.content_downloading)
+        }
+        Toast.makeText(this, R.string.content_downloading, Toast.LENGTH_SHORT).show()
+
+        val name = sanitizeDownloadName(currentFileName, target.extension)
+        val mime = mimeForExtension(target.extension)
+        val cached = loadedBytes
+        downloadWorker.execute {
+            val savedResult = runCatching {
+                saveToDownloads(name, mime) { sink ->
+                    if (cached != null) {
+                        sink.write(cached)
+                        sink.flush()
+                    } else {
+                        val downloader = ArtifactReader(settings, currentSessionId, this)
+                        downloadReader = downloader
+                        var lastPercent = -1
+                        try {
+                            downloader.downloadTo(target, sink) { received, total ->
+                                val percent = if (total > 0L) ((received * 100L) / total).toInt().coerceIn(0, 100) else -1
+                                if (percent != lastPercent) {
+                                    lastPercent = percent
+                                    runOnUiThread {
+                                        if (isDestroyed || isFinishing) return@runOnUiThread
+                                        val msg = if (total > 0L) {
+                                            getString(
+                                                R.string.content_downloading_progress,
+                                                percent,
+                                                formatBytes(received),
+                                                formatBytes(total),
+                                            )
+                                        } else {
+                                            "${getString(R.string.content_downloading)} (${formatBytes(received)})"
+                                        }
+                                        toolbar.subtitle = msg
+                                        fallbackStatusView?.apply {
+                                            visibility = View.VISIBLE
+                                            text = msg
+                                        }
+                                    }
+                                }
+                            }
+                        } finally {
+                            downloadReader = null
+                            downloader.close()
+                        }
+                    }
+                }
+            }
+            runOnUiThread {
+                if (isDestroyed || isFinishing) return@runOnUiThread
+                downloading = false
+                downloadMenuItem?.isEnabled = true
+                fallbackDownloadButton?.isEnabled = true
+                savedResult.fold(
+                    onSuccess = { savedUri ->
+                        val savedMsg = getString(R.string.content_download_saved, name)
+                        toolbar.subtitle = savedMsg
+                        fallbackStatusView?.apply {
+                            visibility = View.VISIBLE
+                            text = savedMsg
+                        }
+                        fallbackOpenButton?.apply {
+                            visibility = View.VISIBLE
+                            setOnClickListener { openSavedUri(savedUri, mime, name) }
+                        }
+                        Toast.makeText(this, savedMsg, Toast.LENGTH_LONG).show()
+                    },
+                    onFailure = { error ->
+                        val reason = (error.cause?.message ?: error.message).orEmpty().take(160)
+                        val failMsg = getString(R.string.content_download_failed, reason.ifBlank { "unknown error" })
+                        toolbar.subtitle = null
+                        fallbackStatusView?.apply {
+                            visibility = View.VISIBLE
+                            text = failMsg
+                        }
+                        Toast.makeText(this, failMsg, Toast.LENGTH_LONG).show()
+                    },
+                )
+            }
+        }
+    }
+
+    private fun saveToDownloads(fileName: String, mime: String, write: (java.io.OutputStream) -> Unit): Uri {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val values = ContentValues().apply {
+                put(MediaStore.Downloads.DISPLAY_NAME, fileName)
+                put(MediaStore.Downloads.MIME_TYPE, mime)
+                put(MediaStore.Downloads.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/TermBridge")
+                put(MediaStore.Downloads.IS_PENDING, 1)
+            }
+            val resolver = contentResolver
+            val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                ?: error("Cannot create download entry")
+            try {
+                resolver.openOutputStream(uri)?.use(write) ?: error("Cannot open download output")
+                val done = ContentValues().apply { put(MediaStore.Downloads.IS_PENDING, 0) }
+                resolver.update(uri, done, null, null)
+                return uri
+            } catch (error: Throwable) {
+                resolver.delete(uri, null, null)
+                throw error
+            }
+        }
+        val dir = File(getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: cacheDir, "TermBridge").apply { mkdirs() }
+        val out = File(dir, fileName)
+        try {
+            out.outputStream().use(write)
+            return FileProvider.getUriForFile(this, "${packageName}.fileprovider", out)
+        } catch (error: Throwable) {
+            out.delete()
+            throw error
+        }
+    }
+
+    private fun openSavedUri(uri: Uri, mime: String, fileName: String) {
+        runCatching {
+            val intent = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(uri, mime)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            startActivity(Intent.createChooser(intent, fileName))
+        }.onFailure {
+            Toast.makeText(this, R.string.content_open_external_failed, Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun sanitizeDownloadName(raw: String, ext: String): String {
+        val cleaned = raw.replace(Regex("[\\p{Cc}/\\\\:*?\"<>|]+"), "_").trim().take(120)
+        if (cleaned.isNotEmpty()) return cleaned
+        return if (ext.isNotBlank()) "artifact.$ext" else "artifact.bin"
     }
 
     private fun openExternally(fileName: String, target: ArtifactTarget, data: ByteArray) {
@@ -549,12 +778,16 @@ class ArtifactPreviewActivity : AppCompatActivity() {
         "wav" -> "audio/wav"
         "m4a" -> "audio/mp4"
         "ogg" -> "audio/ogg"
+        "apk" -> "application/vnd.android.package-archive"
+        "zip" -> "application/zip"
         else -> MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext.lowercase()) ?: "application/octet-stream"
     }
 
-    private fun formatBytes(size: Int): String = when {
-        size >= 1024 * 1024 -> String.format("%.1f MB", size / (1024.0 * 1024.0))
-        size >= 1024 -> String.format("%.1f KB", size / 1024.0)
+    private fun formatBytes(size: Int): String = formatBytes(size.toLong())
+
+    private fun formatBytes(size: Long): String = when {
+        size >= 1024L * 1024L -> String.format("%.1f MB", size / (1024.0 * 1024.0))
+        size >= 1024L -> String.format("%.1f KB", size / 1024.0)
         else -> "$size B"
     }
 
@@ -564,7 +797,9 @@ class ArtifactPreviewActivity : AppCompatActivity() {
         videoView = null
         markdown?.close()
         reader?.close()
+        downloadReader?.close()
         worker.shutdownNow()
+        downloadWorker.shutdownNow()
         tempFile?.delete()
         tempFile = null
         super.onDestroy()

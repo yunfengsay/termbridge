@@ -347,6 +347,7 @@ test('voice tool results become bounded native Agent cards with stable navigatio
   );
 
   assert.equal(agents?.kind, 'agent_list');
+  assert.equal(agents?.title, 'Agents (8/12)');
   assert.equal(agents?.items.length, 8);
   assert.deepEqual(agents?.items[0], {
     id: 'herdr:w0:p1',
@@ -358,6 +359,39 @@ test('voice tool results become bounded native Agent cards with stable navigatio
     source: 'herdr',
   });
   assert.doesNotMatch(agents?.items[0]?.subtitle || '', /herdr:/);
+});
+
+test('overview filters out plain non-agent Herdr shells and reports accurate status counts and timestamps', async () => {
+  const env = environment();
+  env.listAgents = () => [
+    {
+      sessionId: 'herdr:w1:p1', source: 'herdr', name: 'TermBridge', workspace: 'termbridge',
+      command: 'agy', agent: 'agy', status: 'working', preview: '正在修复',
+      firstSeenAt: 1, lastSeenAt: 60_000, statusChangedAt: 55_000, present: true, history: [],
+    },
+    {
+      sessionId: 'herdr:w1:p2', source: 'herdr', name: '主程', workspace: '主程',
+      command: 'agy', agent: 'agy', status: 'done', preview: '已完成',
+      firstSeenAt: 1, lastSeenAt: 60_000, statusChangedAt: 50_000, completedAt: 50_000, present: true, history: [],
+    },
+    {
+      sessionId: 'herdr:w1:p9', source: 'herdr', name: 'zsh', workspace: 'termbridge',
+      command: 'termbridge · shell', status: 'unknown',
+      firstSeenAt: 1, lastSeenAt: 60_000, statusChangedAt: 1, present: true, history: [],
+    },
+  ];
+  const output = await createVoiceToolHandler(env)({
+    callId: 'ov', name: 'inspect_workspace', arguments: { view: 'overview' },
+  });
+  const parsed = JSON.parse(output);
+  assert.equal(parsed.count, 2);
+  assert.equal(parsed.workingCount, 1);
+  assert.equal(parsed.doneCount, 1);
+  assert.equal(parsed.idleCount, 0);
+  const view = createVoiceToolView({ callId: 'ov', name: 'inspect_workspace', arguments: { view: 'overview' } }, output);
+  assert.equal(view?.title, 'Agents');
+  assert.equal(view?.items[0]?.timestamp, 55_000);
+  assert.equal(view?.items[1]?.timestamp, 50_000);
 });
 
 test('recent completions and task tools become displayable cards without arbitrary tool payloads', () => {

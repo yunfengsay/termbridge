@@ -24,6 +24,9 @@ test('normalizeTunnelHost and isLoopbackTunnelHost handle IPv4/IPv6/0.0.0.0 safe
   assert.equal(normalizeTunnelHost('0.0.0.0'), '127.0.0.1');
   assert.equal(normalizeTunnelHost('[::]'), '127.0.0.1');
   assert.equal(normalizeTunnelHost('[::1]'), '::1');
+  assert.equal(normalizeTunnelHost('app.localhost'), '127.0.0.1');
+  assert.equal(normalizeTunnelHost('127-0-1-5.loopback.localhost'), '127.0.1.5');
+  assert.equal(normalizeTunnelHost('ip6.loopback.localhost'), '::1');
   assert.equal(normalizeTunnelHost('bad host/path'), undefined);
   assert.equal(isLoopbackTunnelHost('127.0.0.1'), true);
   assert.equal(isLoopbackTunnelHost('127.0.1.5'), true);

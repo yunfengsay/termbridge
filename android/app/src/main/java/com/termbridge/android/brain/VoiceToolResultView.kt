@@ -48,7 +48,11 @@ class VoiceToolResultView @JvmOverloads constructor(
         rows.removeAllViews()
         val collapsible = view.items.size > MAX_COLLAPSED_ROWS
         val visibleItems = if (collapsible && !expanded) {
-            view.items.takeLast(MAX_COLLAPSED_ROWS)
+            if (view.kind in setOf("agent_list", "completion_list", "task_list")) {
+                view.items.take(MAX_COLLAPSED_ROWS)
+            } else {
+                view.items.takeLast(MAX_COLLAPSED_ROWS)
+            }
         } else {
             view.items
         }
@@ -129,7 +133,8 @@ private fun ItemVoiceToolRowBinding.bind(
             DateUtils.FORMAT_ABBREV_RELATIVE,
         ).toString()
     }
-    trailing.text = relativeTime ?: item.status.orEmpty()
+    val statusLabel = localizedStatusLabel(root.context, item.status)
+    trailing.text = listOfNotNull(statusLabel, relativeTime).joinToString(" · ")
     trailing.isVisible = trailing.text.isNotBlank()
     statusDot.isVisible = !item.status.isNullOrBlank()
     statusDot.setBackgroundResource(statusDotDrawable(item.status))
@@ -141,8 +146,21 @@ private fun ItemVoiceToolRowBinding.bind(
     root.setOnClickListener(if (canOpen) View.OnClickListener { openItem(item) } else null)
 }
 
+private fun localizedStatusLabel(context: Context, status: String?): String? {
+    val raw = status?.trim()?.takeIf(String::isNotBlank) ?: return null
+    return when (raw.lowercase()) {
+        "working", "active", "dispatched" -> context.getString(R.string.brain_dispatched)
+        "done", "completed" -> context.getString(R.string.brain_completed)
+        "idle" -> context.getString(R.string.brain_idle)
+        "queued" -> context.getString(R.string.brain_queued)
+        "cancelled" -> context.getString(R.string.brain_cancelled)
+        "failed", "error" -> context.getString(R.string.brain_failed)
+        else -> raw
+    }
+}
+
 private fun statusDotDrawable(status: String?): Int = when (status?.lowercase()) {
-    "working", "active", "dispatched", "completed", "done", "sent" -> R.drawable.status_dot_active
+    "working", "active", "dispatched", "sent" -> R.drawable.status_dot_active
     "failed", "error", "missing" -> R.drawable.status_dot_error
     else -> R.drawable.status_dot_idle
 }

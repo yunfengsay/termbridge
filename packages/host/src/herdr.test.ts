@@ -75,10 +75,14 @@ describe('compatible terminal scroll lifecycle', () => {
 });
 import {
   decodeTerminalInput,
+  detectPaneWorkingStatus,
   extractPanePreview,
   HerdrBridge,
+  HerdrCreateUnavailableError,
   pasteAndSubmit,
   renderMobilePaneText,
+  shouldUseNativeHerdrOnCreate,
+  TERMBRIDGE_HERDR_WORKSPACE,
   TerminalInputDecoder,
 } from './herdr.js';
 
@@ -593,6 +597,81 @@ describe('extractPanePreview', () => {
     );
   });
 
+  it('extracts Agy CLI indented prose above the composer box and detects live running state', () => {
+    const doneScreen = `
+● Ran (bl --version && npm view bailian-cli version 2>&1 || true) (ctrl+o to expand)
+▸ Thought for 10s, 542 tokens
+  在调用百炼 CLI 生成中文旁白前做了版本预检：
+  • 当前已安装 bl CLI：2.14.0（本地 skill：2.10.4）
+  • npm 最新版本：2.15.0
+  有新版本的 bl 可用（当前 2.14.0，最新 2.15.0），要先升级（bl update 会一并刷新
+  skill）再继续生成配音，还是直接用当前版本 2.14.0 开跑？
+────────────────────────────────────────────────────────────────────────────────
+>
+────────────────────────────────────────────────────────────────────────────────
+ctx ██████▒········ 44.4% · 32 tok/s · gemini-weekly 89.5% (6d6h)
+`;
+    assert.equal(
+      extractPanePreview(doneScreen),
+      '有新版本的 bl 可用（当前 2.14.0，最新 2.15.0），要先升级（bl update 会一并刷新 skill）再继续生成配音，还是直接用当前版本 2.14.0 开跑？',
+    );
+    assert.equal(detectPaneWorkingStatus(doneScreen), false);
+
+    const workingScreen = `
+○ Running (python3 - <<'PY' import hashlib) (ctrl+o to expand)
+⢿  4/6 steps · Running command... 11s
+────────────────────────────────────────────────────────────────────────────────
+>
+────────────────────────────────────────────────────────────────────────────────
+  ● [15:24:11] python3 - <<'PY' import hashlib... running
+────────────────────────────────────────────────────────────────────────────────
+ctx █████░········· 35.1% · -- tok/s · gemini-weekly 88.9% (6d6h)
+`;
+    assert.equal(detectPaneWorkingStatus(workingScreen), true);
+
+    const idleWithDaemonScreen = `
+  要不要我现在顺手把上面 4 个小尾巴一并收干净？
+────────────────────────────────────────────────────────────────────────────────
+>
+────────────────────────────────────────────────────────────────────────────────
+  ● [02:13:25] ./apps/ipad-host/.build/mac-companion-server running
+────────────────────────────────────────────────────────────────────────────────
+ctx ██████········· 40.0% · -- tok/s · gemini-weekly 38.8% (1d15h)
+`;
+    assert.equal(detectPaneWorkingStatus(idleWithDaemonScreen), false);
+    assert.equal(
+      extractPanePreview(`
+  正在处理请求。
+  … 31 more actions (24 reads, 3 edits, 4 tools) …
+────────────────────────────────────────────────────────────────────────────────
+>
+────────────────────────────────────────────────────────────────────────────────
+ctx ██████········· 40.0% · -- tok/s · gemini-weekly 38.8% (1d15h)
+`),
+      '正在处理请求。',
+    );
+  });
+
+  it('ignores Agy CLI tool call and running-progress bullet lines', () => {
+    assert.equal(
+      extractPanePreview(`
+● 两个问题已定位，正在验证构建。
+
+● Used McpAgy-fastFastBatchSearch (Executed locate Android Brain files) (ctrl+o to expand)
+● Ran (bl --version && npm view bailian-cli version 2>&1 || true) (ctrl+o to expand)
+● Agent(research: Visual QA Inspector) · Gemini 4 Neon Reading file · 12s
+● [15:08:59] ls -la ~/Library/Application\\ Support/Canvas... running
+`),
+      '两个问题已定位，正在验证构建。',
+    );
+    assert.equal(
+      extractPanePreview(`
+● Used 3 tools (McpAgy-fastFastBatchSearch ×3) (ctrl+o to expand)
+`),
+      undefined,
+    );
+  });
+
   it('returns the final wrapped line from a Codex response block', () => {
     assert.equal(
       extractPanePreview(`
@@ -615,5 +694,231 @@ describe('extractPanePreview', () => {
 `),
       'OIDC trusted publishing。',
     );
+  });
+});
+
+describe('HerdrBridge.createSession', () => {
+  it('creates a background TermBridge workspace on first create, reuses it as tabs, launches commands, and survives bridge restart', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'termbridge-herdr-create-'));
+    const socketPath = join(dir, 'herdr.sock');
+    const calls: Array<{ method: string; params: Record<string, unknown> }> = [];
+    const workspaces: Array<{ workspace_id: string; label: string }> = [
+      { workspace_id: 'w1', label: 'existing-project' },
+    ];
+    const panes = new Map<string, {
+      pane_id: string; workspace_id: string; tab_id: string; label?: string;
+      cwd?: string; text: string; revision: number; inputs: Array<{ text?: string; keys?: string[] }>;
+    }>();
+    let wsSeq = 1;
+    let tabSeq = 0;
+    let paneSeq = 0;
+
+    const server = net.createServer((connection) => {
+      let input = '';
+      connection.on('data', (chunk) => {
+        input += chunk.toString('utf8');
+        const newline = input.indexOf('\n');
+        if (newline === -1) return;
+        const req = JSON.parse(input.slice(0, newline)) as { id: string; method: string; params: Record<string, unknown> };
+        calls.push({ method: req.method, params: req.params });
+        const reply = (result: Record<string, unknown>) =>
+          connection.end(JSON.stringify({ id: req.id, result }) + '\n');
+
+        if (req.method === 'session.snapshot') {
+          return reply({
+            type: 'session_snapshot',
+            snapshot: {
+              version: '0.9.3',
+              protocol: 22,
+              workspaces,
+              tabs: [],
+              layouts: [{
+                panes: [...panes.values()].map((p) => ({ pane_id: p.pane_id, rect: { width: 100, height: 30 } })),
+              }],
+              panes: [...panes.values()].map((p) => ({
+                pane_id: p.pane_id, workspace_id: p.workspace_id, tab_id: p.tab_id,
+                label: p.label, cwd: p.cwd, agent_status: 'idle', revision: p.revision,
+              })),
+              agents: [],
+            },
+          });
+        }
+        if (req.method === 'workspace.create') {
+          const wid = `w${++wsSeq}`;
+          const tid = `${wid}:t${++tabSeq}`;
+          const pid = `${wid}:p${++paneSeq}`;
+          workspaces.push({ workspace_id: wid, label: String(req.params.label || wid) });
+          panes.set(pid, {
+            pane_id: pid, workspace_id: wid, tab_id: tid,
+            cwd: typeof req.params.cwd === 'string' ? req.params.cwd : undefined,
+            text: '% ', revision: 1, inputs: [],
+          });
+          return reply({
+            type: 'workspace_created',
+            workspace: { workspace_id: wid, label: req.params.label },
+            tab: { tab_id: tid, workspace_id: wid, label: '1' },
+            root_pane: { pane_id: pid, workspace_id: wid, tab_id: tid, agent_status: 'idle', revision: 1 },
+          });
+        }
+        if (req.method === 'tab.create') {
+          const wid = String(req.params.workspace_id);
+          const tid = `${wid}:t${++tabSeq}`;
+          const pid = `${wid}:p${++paneSeq}`;
+          panes.set(pid, {
+            pane_id: pid, workspace_id: wid, tab_id: tid,
+            label: typeof req.params.label === 'string' ? req.params.label : undefined,
+            cwd: typeof req.params.cwd === 'string' ? req.params.cwd : undefined,
+            text: '% ', revision: 1, inputs: [],
+          });
+          return reply({
+            type: 'tab_created',
+            tab: { tab_id: tid, workspace_id: wid, label: req.params.label },
+            root_pane: { pane_id: pid, workspace_id: wid, tab_id: tid, agent_status: 'idle', revision: 1 },
+          });
+        }
+        if (req.method === 'pane.rename') {
+          const pane = panes.get(String(req.params.pane_id));
+          if (pane && typeof req.params.label === 'string') pane.label = req.params.label;
+          return reply({ type: 'ok' });
+        }
+        if (req.method === 'pane.read') {
+          const pane = panes.get(String(req.params.pane_id));
+          return reply({ type: 'pane_read', read: { text: pane?.text ?? '', revision: pane?.revision ?? 1 } });
+        }
+        if (req.method === 'pane.send_input') {
+          const pane = panes.get(String(req.params.pane_id));
+          if (pane) {
+            pane.inputs.push({
+              text: typeof req.params.text === 'string' ? req.params.text : undefined,
+              keys: Array.isArray(req.params.keys) ? req.params.keys as string[] : undefined,
+            });
+            pane.revision++;
+          }
+          return reply({ type: 'ok' });
+        }
+        return reply({ type: 'ok' });
+      });
+    });
+
+    await new Promise<void>((resolve, reject) => {
+      server.once('error', reject);
+      server.listen(socketPath, resolve);
+    });
+
+    try {
+      const bridge = new HerdrBridge({
+        socketPath,
+        onOutput() {},
+        onExit() {},
+        shellReadyTimeoutMs: 200,
+        shellReadyPollMs: 5,
+        shellReadySettleMs: 5,
+      });
+
+      // Concurrent creates must serialize so only ONE TermBridge workspace is created.
+      const [first, second] = await Promise.all([
+        bridge.createSession({
+          label: 'agy',
+          cwd: '/tmp/project-a',
+          shellCommand: 'unset DASHSCOPE_API_KEY; proxy && agy',
+        }),
+        bridge.createSession({
+          label: 'shell',
+          cwd: '/tmp/project-b',
+        }),
+      ]);
+
+      assert.equal(first.workspace, TERMBRIDGE_HERDR_WORKSPACE);
+      assert.equal(first.name, 'agy');
+      assert.equal(second.workspace, TERMBRIDGE_HERDR_WORKSPACE);
+      assert.equal(second.name, 'shell');
+      assert.equal(first.workspaceId, second.workspaceId, 'second session must reuse the TermBridge workspace');
+
+      const wsCreates = calls.filter((c) => c.method === 'workspace.create');
+      const tabCreates = calls.filter((c) => c.method === 'tab.create');
+      assert.equal(wsCreates.length, 1);
+      assert.equal(wsCreates[0]!.params.focus, false, 'workspace.create must never steal desktop focus');
+      assert.equal(wsCreates[0]!.params.label, TERMBRIDGE_HERDR_WORKSPACE);
+      assert.equal(tabCreates.length, 1);
+      assert.equal(tabCreates[0]!.params.focus, false, 'tab.create must never steal desktop focus');
+      assert.equal(tabCreates[0]!.params.workspace_id, first.workspaceId);
+
+      // Flush launch queue by issuing a follow-up write on the first session; launch must precede it.
+      await bridge.write(first, Buffer.from('after', 'utf8'));
+      const firstPane = panes.get(first.paneId)!;
+      assert.equal(firstPane.inputs[0]?.text, ' unset DASHSCOPE_API_KEY; proxy && agy');
+      assert.deepEqual(firstPane.inputs[1]?.keys, ['enter']);
+      assert.equal(firstPane.inputs[2]?.text, 'after');
+
+      const secondPane = panes.get(second.paneId)!;
+      assert.equal(secondPane.inputs.length, 0, 'shell sessions must not send a launch command');
+
+      // Simulated Host restart: a brand-new HerdrBridge rediscovers both sessions cleanly.
+      const restarted = new HerdrBridge({ socketPath, onOutput() {}, onExit() {} });
+      const rediscovered = await restarted.refresh();
+      assert.deepEqual(
+        rediscovered.map((s) => ({ id: s.id, workspace: s.workspace, name: s.name })).sort((a, b) => a.id.localeCompare(b.id)),
+        [
+          { id: first.id, workspace: TERMBRIDGE_HERDR_WORKSPACE, name: 'agy' },
+          { id: second.id, workspace: TERMBRIDGE_HERDR_WORKSPACE, name: 'shell' },
+        ].sort((a, b) => a.id.localeCompare(b.id)),
+      );
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('throws HerdrCreateUnavailableError when Herdr lacks workspace.create support', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'termbridge-herdr-fallback-'));
+    const socketPath = join(dir, 'herdr.sock');
+    const server = net.createServer((connection) => {
+      let input = '';
+      connection.on('data', (chunk) => {
+        input += chunk.toString('utf8');
+        const newline = input.indexOf('\n');
+        if (newline === -1) return;
+        const req = JSON.parse(input.slice(0, newline)) as { id: string; method: string };
+        if (req.method === 'session.snapshot') {
+          connection.end(JSON.stringify({
+            id: req.id,
+            result: {
+              type: 'session_snapshot',
+              snapshot: { version: '0.8.0', protocol: 19, workspaces: [], tabs: [], layouts: [], panes: [], agents: [] },
+            },
+          }) + '\n');
+          return;
+        }
+        connection.end(JSON.stringify({
+          id: req.id,
+          error: { code: 'method_not_found', message: 'unknown method workspace.create' },
+        }) + '\n');
+      });
+    });
+    await new Promise<void>((resolve, reject) => {
+      server.once('error', reject);
+      server.listen(socketPath, resolve);
+    });
+    try {
+      const bridge = new HerdrBridge({ socketPath, onOutput() {}, onExit() {} });
+      await assert.rejects(
+        () => bridge.createSession({ label: 'agy', shellCommand: 'agy' }),
+        HerdrCreateUnavailableError,
+      );
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('uses native HerdrTerminal on desktop session_create and preserves phone non-resizing', () => {
+    assert.equal(shouldUseNativeHerdrOnCreate('macos'), true);
+    assert.equal(shouldUseNativeHerdrOnCreate('darwin'), true);
+    assert.equal(shouldUseNativeHerdrOnCreate('linux'), true);
+    assert.equal(shouldUseNativeHerdrOnCreate('win32'), true);
+    assert.equal(shouldUseNativeHerdrOnCreate(undefined), true);
+    assert.equal(shouldUseNativeHerdrOnCreate('android'), false);
+    assert.equal(shouldUseNativeHerdrOnCreate('ios'), false);
+    assert.equal(shouldUseNativeHerdrOnCreate('iOS'), false);
   });
 });

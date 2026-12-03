@@ -6,4 +6,10 @@
     <string name="content_loading">Loading preview…</string>
     <string name="content_failed">Could not open this content</string>
     <string name="content_unsupported">This file cannot be displayed as text</string>
+    <string name="content_download">Download</string>
+    <string name="content_downloading">Downloading…</string>
+    <string name="content_downloading_progress">Downloading %1$d%% (%2$s / %3$s)</string>
+    <string name="content_download_saved">Saved to Downloads/TermBridge/%1$s</string>
+    <string name="content_download_failed">Download failed: %1$s</string>
+    <string name="content_open_saved">Open downloaded file</string>
 </resources>

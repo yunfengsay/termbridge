@@ -30,6 +30,12 @@ export interface CompletionWiringDeps {
 }
 
 const REVIEWER_RUNTIME_PATTERN = /codex|claude|agy/i;
+const IN_PROGRESS_TOOL_SUMMARY = /^(?:Used\s+\d+\s+tools?\b|Used\s+[A-Z][\w-]*\b|Ran\s*\(|Agent\([^)]*\)\s*·|\[\d{2}:\d{2}:\d{2}\]\s+.*\brunning\s*$)|\(ctrl\+o to expand\)\s*$|\b(?:Working|Reading file|Running)\s*·\s*\d+[smh]/i;
+
+export function isInProgressToolSummary(summary: string): boolean {
+  const trimmed = summary.trim();
+  return !trimmed || IN_PROGRESS_TOOL_SUMMARY.test(trimmed);
+}
 
 export function createHostCompletionSupervisor(deps: CompletionWiringDeps): CompletionSupervisor | undefined {
   if (!deps.typesafeApiKey || deps.completionReviewEnv === 'off') return undefined;
@@ -75,6 +81,7 @@ export function createHostCompletionSupervisor(deps: CompletionWiringDeps): Comp
         const alreadyVisible = publishedCardIds.has(record.id)
           || deps.brain.getConversationToolResults().some((r) => r.id === record.id);
         if (record.judgeDegraded && !alreadyVisible) return;
+        if (record.lowSignal && !alreadyVisible) return;
         if (record.status === 'classifying' && !alreadyVisible) return;
         if (record.status === 'cancelled' && !alreadyVisible) return;
 
@@ -135,6 +142,8 @@ export function observeSupervisorCompletions(
   const tasks = deps.brain.getSnapshot().tasks;
   const scopeId = deps.getBrainConversationScopeId();
   for (const event of completions) {
+    if (event.currentStatus === 'working') continue;
+    if (isInProgressToolSummary(event.summary)) continue;
     const record = snapshot.records.find((r) => r.sessionId === event.sessionId);
     const task = tasks.filter((t) => t.sessionId === event.sessionId).sort((a, b) => b.createdAt - a.createdAt)[0];
     const message = snapshot.userMessages

@@ -79,6 +79,9 @@ final class MacNotificationCoordinator: NSObject, ObservableObject, @preconcurre
 }
 
 final class MacNotificationAppDelegate: NSObject, NSApplicationDelegate {
+    @MainActor static var menuBarModel: ControlCenterModel?
+    @MainActor private var menuBarController: MacMenuBarController?
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         MacAppUpdater.shared.start()
         MacLANServices.shared.resume()
@@ -86,8 +89,13 @@ final class MacNotificationAppDelegate: NSObject, NSApplicationDelegate {
         MacAppControl.shared.handler = { request in try await MacLANAutomation.shared.handle(request) }
         do { try MacAppControl.shared.start() }
         catch { AppDiagnostics.shared.record("app.control_unavailable") }
+        if let model = Self.menuBarModel {
+            menuBarController = MacMenuBarController(model: model)
+        }
     }
     func applicationWillTerminate(_ notification: Notification) {
+        menuBarController?.invalidate()
+        menuBarController = nil
         AppDiagnostics.shared.record("app.stopping")
         MacAppControl.shared.stop()
         MacLANServices.shared.stop()

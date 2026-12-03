@@ -12,6 +12,7 @@ import {
   ControlMessageSchema, relayTopology, type RelayTopologyNode,
 } from '@termbridge/protocol';
 import { resolveSecret, makeNonce, verifyMac, loadServerTls, loadLocalEnv } from '@termbridge/settings';
+import { resolveRelayDisplayName } from './relayIdentity.js';
 
 loadLocalEnv();
 
@@ -79,7 +80,7 @@ type HeartbeatWs = WebSocket & { isAlive?: boolean };
 const hosts = new Map<string, HostEntry>();
 const hostListSubscribers = new Map<WebSocket, string>();
 const relayId = 'relay:' + (process.env.TB_RELAY_ID || randomUUID());
-const relayName = process.env.TB_RELAY_NAME || 'TermBridge Relay';
+const relayName = resolveRelayDisplayName();
 const topologyPeers = new Map<WebSocket, { node: Omit<RelayTopologyNode, 'connections'>; wants: boolean; target?: string }>();
 let topologyTimer: ReturnType<typeof setTimeout> | undefined;
 function broadcastTopology(): void {

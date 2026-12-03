@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { createAgentRegistry, resolveAgent, resolveBrainAgent, type Config } from './config.js';
+import { createAgentRegistry, resolveAgent, resolveAgentShellCommand, resolveBrainAgent, type Config } from './config.js';
 
 test('coding agents unset the Brain API key after interactive shell startup', () => {
   const zsh: Config = {
@@ -21,6 +21,22 @@ test('coding agents unset the Brain API key after interactive shell startup', ()
 test('plain shell sessions remain user-owned and are not command-wrapped', () => {
   const config: Config = { shell: '/bin/zsh', agents: {} };
   assert.deepEqual(resolveAgent(config, 'shell'), { command: '/bin/zsh', args: ['-l', '-i'] });
+  assert.deepEqual(resolveAgentShellCommand(config, 'shell'), { label: 'shell' });
+});
+
+test('resolveAgentShellCommand prepares scrubbed interactive Herdr launch commands', () => {
+  const zsh: Config = { shell: '/bin/zsh', agents: { agy: 'proxy && agy --dangerously-skip-permissions' } };
+  assert.deepEqual(resolveAgentShellCommand(zsh, 'agy'), {
+    label: 'agy',
+    shellCommand: 'unset DASHSCOPE_API_KEY; proxy && agy --dangerously-skip-permissions',
+  });
+  assert.equal(resolveAgentShellCommand(zsh, 'missing'), null);
+
+  const fish: Config = { shell: '/opt/homebrew/bin/fish', agents: { claude: 'claude' } };
+  assert.deepEqual(resolveAgentShellCommand(fish, 'claude'), {
+    label: 'claude',
+    shellCommand: 'set -e DASHSCOPE_API_KEY; claude',
+  });
 });
 
 test('Brain launches coding agents in one-shot mode and records their final reply', () => {

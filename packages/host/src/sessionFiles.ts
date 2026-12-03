@@ -22,7 +22,8 @@ export function stripFileLocationSuffix(rawPath: string): string {
 
 export const FILE_CHUNK_BYTES = 128 * 1024;
 export const FILE_MAX_BYTES = 20 * 1024 * 1024;
-export interface SessionFileRequest { path: string; offset: number; version?: string }
+export const FILE_DOWNLOAD_MAX_BYTES = 200 * 1024 * 1024;
+export interface SessionFileRequest { path: string; offset: number; version?: string; download?: boolean }
 
 /** The two Git operations a committed read needs, supplied by the review service. */
 export interface CommittedFiles {
@@ -49,21 +50,23 @@ const SAFE_HOME_DOT_PREFIXES: readonly (readonly string[])[] = [
 export async function readSessionFile(cwd: string, request: SessionFileRequest,
   extraRoots = (process.env.TB_FILE_PREVIEW_ROOTS || '').split(delimiter).filter(Boolean),
   options: SessionFileOptions = {}) {
-  const { path, offset } = request;
+  const { path, offset, download } = request;
+  const maxBytes = download === true ? FILE_DOWNLOAD_MAX_BYTES : FILE_MAX_BYTES;
+  const limitMessage = download === true ? 'File exceeds the 200 MiB download limit' : 'File exceeds the 20 MiB preview limit';
   if (typeof path !== 'string' || !path || path.length > 4096 || /[\x00-\x1f\x7f]/.test(path) ||
-      !Number.isSafeInteger(offset) || offset < 0 || offset > FILE_MAX_BYTES) throw new Error('Invalid file request');
+      !Number.isSafeInteger(offset) || offset < 0 || offset > maxBytes) throw new Error('Invalid file request');
   if (isPrivatePath(path)) throw new Error('Private configuration cannot be previewed');
   const { target, rootPath } = await resolveSessionPath(cwd, path, extraRoots, options);
   const before = await stat(target);
   if (!before.isFile()) throw new Error('Only regular files can be previewed');
-  if (before.size > FILE_MAX_BYTES) throw new Error('File exceeds the 20 MiB preview limit');
+  if (before.size > maxBytes) throw new Error(limitMessage);
   const file = await open(target, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {
     const metadata = await file.stat({ bigint: true });
     if (!metadata.isFile() || metadata.ino !== BigInt(before.ino) || metadata.dev !== BigInt(before.dev)) throw new Error('File changed; reopen its preview');
     const size = Number(metadata.size);
     const version = `${metadata.dev}:${metadata.ino}:${metadata.size}:${metadata.mtimeNs}:${metadata.ctimeNs}`;
-    if (size > FILE_MAX_BYTES || offset > size || (offset > 0 && !request.version) ||
+    if (size > maxBytes || offset > size || (offset > 0 && !request.version) ||
         (request.version !== undefined && request.version !== version)) throw new Error('File changed; reopen its preview');
     const data = Buffer.alloc(Math.min(FILE_CHUNK_BYTES, size - offset));
     const { bytesRead } = await file.read(data, 0, data.length, offset);

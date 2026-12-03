@@ -1,12 +1,27 @@
 import { createHash } from 'node:crypto';
 import type { BrainImageAttachment } from '@termbridge/protocol';
 import { createAndroidArtifactSender } from '@termbridge/settings';
+import { saveSessionUpload } from './uploads.js';
 
 const CHUNK_BYTES = 96 * 1024;
 const MAX_IMAGE_BYTES = 8 * 1024 * 1024;
 const IMAGE_TYPES = new Set(['image/jpeg', 'image/png', 'image/webp']);
 export interface VisionImage { assetId: string; url: string }
 export interface ImageDescription { text: string; model: string }
+export interface StagedAttachedImage { assetId: string; name: string; path: string }
+export interface StageAttachedImagesResult {
+  staged: StagedAttachedImage[];
+  unstaged: BrainImageAttachment['assets'];
+}
+export interface StageAttachedImagesOptions {
+  sessionId: string;
+  attachment?: BrainImageAttachment;
+  isCurrent(): boolean;
+  readAsset(args: Record<string, unknown>): Promise<{ ok: boolean; data?: unknown }>;
+  saveUpload?: typeof saveSessionUpload;
+  signal?: AbortSignal;
+  timeoutMs?: number;
+}
 export interface ImageInspectionOptions {
   attachment?: BrainImageAttachment;
   question: string;
@@ -14,6 +29,96 @@ export interface ImageInspectionOptions {
   isCurrent(): boolean;
   readAsset(args: Record<string, unknown>): Promise<{ ok: boolean; data?: unknown }>;
   describe(images: VisionImage[], question: string, signal: AbortSignal): Promise<ImageDescription>;
+}
+
+function normalizeImageMime(mime: string): string {
+  return mime === 'image/jpg' ? 'image/jpeg' : mime;
+}
+
+async function readVerifiedAttachedAsset(
+  attachment: BrainImageAttachment,
+  asset: BrainImageAttachment['assets'][number],
+  readAsset: ImageInspectionOptions['readAsset'],
+  signal: AbortSignal,
+  check: () => void,
+): Promise<Buffer> {
+  const crypto = createAndroidArtifactSender();
+  const buffer = Buffer.alloc(asset.size);
+  let offset = 0;
+  try {
+    while (offset < asset.size) {
+      check();
+      const response = await abortable(readAsset({
+        actionId: attachment.actionId, deviceId: attachment.deviceId, assetId: asset.assetId,
+        offset, length: Math.min(CHUNK_BYTES, asset.size - offset),
+        clientPublicKey: crypto.senderPublicKey, salt: crypto.salt,
+      }), signal);
+      check();
+      const data = response.data as Record<string, unknown> | undefined;
+      if (!response.ok || !data) throw new Error('Selected image could not be read from the phone; reconnect and retry');
+      if (data.encrypted !== true || typeof data.phonePublicKey !== 'string' ||
+          typeof data.iv !== 'string' || typeof data.ciphertext !== 'string' ||
+          data.ciphertext.length > (CHUNK_BYTES + 16) * 2) throw new Error('Invalid encrypted image chunk');
+      const count = safeInteger(data.plainBytes);
+      if (count <= 0 || count > CHUNK_BYTES || offset + count > asset.size) throw new Error('Invalid image chunk size');
+      const chunk = crypto.decrypt(data.phonePublicKey, asset.assetId, offset, count, data.iv, data.ciphertext);
+      try { chunk.copy(buffer, offset); } finally { chunk.fill(0); }
+      offset += count;
+      if (safeInteger(data.nextOffset) !== offset || safeInteger(data.size) !== asset.size ||
+          data.sha256 !== asset.sha256 || (data.eof === true) !== (offset === asset.size)) {
+        throw new Error('Image integrity check failed');
+      }
+    }
+    if (createHash('sha256').update(buffer).digest('hex') !== asset.sha256) throw new Error('Image integrity check failed');
+    return buffer;
+  } catch (error) {
+    buffer.fill(0);
+    throw error;
+  }
+}
+
+/** Pull verified phone images into private session upload paths for continue_agent / dispatch_agent. */
+export async function stageAttachedImagesForSession(
+  options: StageAttachedImagesOptions,
+): Promise<StageAttachedImagesResult> {
+  const attachment = options.attachment;
+  if (!attachment) return { staged: [], unstaged: [] };
+  const saveUpload = options.saveUpload ?? saveSessionUpload;
+  const timeoutSignal = AbortSignal.timeout(options.timeoutMs ?? 20_000);
+  const signal = options.signal ? AbortSignal.any([options.signal, timeoutSignal]) : timeoutSignal;
+  const check = () => {
+    signal.throwIfAborted();
+    if (!options.isCurrent()) throw new Error('Image attachment changed or call ended');
+  };
+  const staged: StagedAttachedImage[] = [];
+  const unstaged: BrainImageAttachment['assets'] = [];
+  for (const asset of attachment.assets) {
+    const mime = normalizeImageMime(asset.mime);
+    if (!IMAGE_TYPES.has(mime) || !Number.isSafeInteger(asset.size) || asset.size <= 0 || asset.size > MAX_IMAGE_BYTES) {
+      unstaged.push(asset);
+      continue;
+    }
+    try {
+      check();
+      const buffer = await readVerifiedAttachedAsset(attachment, asset, options.readAsset, signal, check);
+      try {
+        check();
+        const path = saveUpload({
+          sessionId: options.sessionId,
+          mime,
+          fileName: asset.name,
+          data: buffer,
+          maxBytes: MAX_IMAGE_BYTES,
+        });
+        staged.push({ assetId: asset.assetId, name: asset.name, path });
+      } finally {
+        buffer.fill(0);
+      }
+    } catch {
+      unstaged.push(asset);
+    }
+  }
+  return { staged, unstaged };
 }
 
 /** No model-provided paths, URLs, device IDs or action IDs are accepted. */
@@ -30,8 +135,9 @@ export async function inspectAttachedImages(options: ImageInspectionOptions): Pr
     if (!Number.isSafeInteger(asset.size) || asset.size <= 0 || asset.size > MAX_IMAGE_BYTES) {
       throw new Error('Image size exceeds the 8 MiB inspection limit; select a smaller image');
     }
-    if (!IMAGE_TYPES.has(asset.mime)) throw new Error('Inspection supports JPEG, PNG and WebP; convert this image first');
-    return asset;
+    const mime = normalizeImageMime(asset.mime);
+    if (!IMAGE_TYPES.has(mime)) throw new Error('Inspection supports JPEG, PNG and WebP; convert this image first');
+    return { ...asset, mime };
   });
   const signal = AbortSignal.timeout(35_000);
   const check = () => {
@@ -42,34 +148,8 @@ export async function inspectAttachedImages(options: ImageInspectionOptions): Pr
   try {
     for (const asset of assets) {
       check();
-      const crypto = createAndroidArtifactSender();
-      const buffer = Buffer.alloc(asset.size);
-      let offset = 0;
+      const buffer = await readVerifiedAttachedAsset(attachment, asset, options.readAsset, signal, check);
       try {
-        while (offset < asset.size) {
-          check();
-          const response = await abortable(options.readAsset({
-            actionId: attachment.actionId, deviceId: attachment.deviceId, assetId: asset.assetId,
-            offset, length: Math.min(CHUNK_BYTES, asset.size - offset),
-            clientPublicKey: crypto.senderPublicKey, salt: crypto.salt,
-          }), signal);
-          check();
-          const data = response.data as Record<string, unknown> | undefined;
-          if (!response.ok || !data) throw new Error('Selected image could not be read from the phone; reconnect and retry');
-          if (data.encrypted !== true || typeof data.phonePublicKey !== 'string' ||
-              typeof data.iv !== 'string' || typeof data.ciphertext !== 'string' ||
-              data.ciphertext.length > (CHUNK_BYTES + 16) * 2) throw new Error('Invalid encrypted image chunk');
-          const count = safeInteger(data.plainBytes);
-          if (count <= 0 || count > CHUNK_BYTES || offset + count > asset.size) throw new Error('Invalid image chunk size');
-          const chunk = crypto.decrypt(data.phonePublicKey, asset.assetId, offset, count, data.iv, data.ciphertext);
-          try { chunk.copy(buffer, offset); } finally { chunk.fill(0); }
-          offset += count;
-          if (safeInteger(data.nextOffset) !== offset || safeInteger(data.size) !== asset.size ||
-              data.sha256 !== asset.sha256 || (data.eof === true) !== (offset === asset.size)) {
-            throw new Error('Image integrity check failed');
-          }
-        }
-        if (createHash('sha256').update(buffer).digest('hex') !== asset.sha256) throw new Error('Image integrity check failed');
         images.push({ assetId: asset.assetId, url: `data:${asset.mime};base64,${buffer.toString('base64')}` });
       } finally { buffer.fill(0); }
     }

@@ -25,6 +25,10 @@ class UpdateArtifactTest {
             "$RELEASE_ORIGIN:8443/download/a.apk", "$RELEASE_ORIGIN/download/a.zip")) {
             assertThrows(IllegalArgumentException::class.java) { artifact().copy(url = url) }
         }
+        assertTrue(isTrustedMirrorRedirect("https://termbridge-downloads-hz.oss-cn-hangzhou.aliyuncs.com/releases/abc/app.apk?x-oss-signature=1"))
+        assertTrue(isTrustedMirrorRedirect("$RELEASE_ORIGIN/download/app.apk"))
+        assertFalse(isTrustedMirrorRedirect("http://termbridge-downloads-hz.oss-cn-hangzhou.aliyuncs.com/releases/abc/app.apk"))
+        assertFalse(isTrustedMirrorRedirect("https://evil.test/app.apk"))
     }
 
     @Test fun `invalid metadata is rejected before downloading`() {

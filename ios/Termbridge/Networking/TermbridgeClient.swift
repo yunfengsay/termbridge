@@ -41,6 +41,8 @@ final class TermbridgeClient: NSObject {
   private let socketLock = NSLock()
   private var socket: RelayWebSocket?
   private var pingTimer: DispatchSourceTimer?
+  private var pingSequence: UInt64 = 0
+  private var awaitingPongSequence: UInt64 = 0
   private let transportQueue = DispatchQueue(label: "com.termbridge.ios.websocket")
   private var closedByClient = false
   private var failureReported = false
@@ -139,6 +141,7 @@ final class TermbridgeClient: NSObject {
     let task = socketLock.withLock { () -> RelayWebSocket? in
       let current = socket
       socket = nil
+      awaitingPongSequence = 0
       return current
     }
     if task != nil { diagnose("disconnect_requested") }
@@ -172,6 +175,9 @@ final class TermbridgeClient: NSObject {
       guard let self, let task, self.socket === task else { return }
       switch result {
       case .success(let message):
+        self.socketLock.withLock {
+          if self.socket === task { self.awaitingPongSequence = 0 }
+        }
         switch message {
         case .data(let data): self.handle(data, from: task)
         case .string: self.fail("Relay sent a text frame")
@@ -276,12 +282,37 @@ final class TermbridgeClient: NSObject {
   }
 
   private func startPingTimer(for task: RelayWebSocket) {
-    let timer = DispatchSource.makeTimerSource(queue: settings.isDirectConnection ? .main : transportQueue)
-    timer.schedule(deadline: .now() + 30, repeating: 30)
+    let queue = settings.isDirectConnection ? DispatchQueue.main : transportQueue
+    let timer = DispatchSource.makeTimerSource(queue: queue)
+    timer.schedule(deadline: .now() + 25, repeating: 25)
     timer.setEventHandler { [weak self, weak task] in
-      guard let self, let task, self.socket === task else { return }
+      guard let self, let task else { return }
+      let seq: UInt64? = self.socketLock.withLock {
+        guard self.socket === task else { return nil }
+        self.pingSequence &+= 1
+        if self.pingSequence == 0 { self.pingSequence = 1 }
+        self.awaitingPongSequence = self.pingSequence
+        return self.pingSequence
+      }
+      guard let seq else { return }
+      // URLSessionWebSocketTask.sendPing can hang indefinitely across local HTTP proxies
+      // when an upstream relay connection silently drops; enforce a bounded pong deadline.
+      queue.asyncAfter(deadline: .now() + 15) { [weak self, weak task] in
+        guard let self, let task else { return }
+        let timedOut = self.socketLock.withLock { self.socket === task && self.awaitingPongSequence == seq }
+        if timedOut {
+          self.diagnose("ping_timeout")
+          self.fail("WebSocket heartbeat timed out")
+        }
+      }
       task.sendPing { [weak self, weak task] error in
-        guard let self, let task, self.socket === task, let error else { return }
+        guard let self, let task else { return }
+        let active = self.socketLock.withLock { () -> Bool in
+          guard self.socket === task else { return false }
+          if self.awaitingPongSequence == seq { self.awaitingPongSequence = 0 }
+          return true
+        }
+        guard active, let error else { return }
         self.fail(error)
       }
     }
@@ -312,6 +343,7 @@ final class TermbridgeClient: NSObject {
     let failedTask = socketLock.withLock { () -> RelayWebSocket? in
       let current = socket
       socket = nil
+      awaitingPongSequence = 0
       return current
     }
     failedTask?.cancel(with: .protocolError, reason: Data(message.utf8.prefix(100)))
@@ -387,7 +419,12 @@ extension TermbridgeClient: URLSessionWebSocketDelegate {
     guard socket === task else { return }
     diagnose("websocket_closed", ["closeCode": String(closeCode.rawValue),
       "cause": Self.failureCategory(reason.flatMap { String(data: $0, encoding: .utf8) } ?? "")])
-    socket = nil
+    socketLock.withLock {
+      if socket === task {
+        socket = nil
+        awaitingPongSequence = 0
+      }
+    }
     pingTimer?.cancel()
     pingTimer = nil
     if !closedByClient && !failureReported { emitState(.disconnected) }

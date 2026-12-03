@@ -193,4 +193,44 @@ describe('AgentContextIndex', () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it('tracks completionSeq and stateChangeSeq accurately without leaking spinner chrome into summaries', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'termbridge-context-seq-'));
+    try {
+      const index = new AgentContextIndex(join(dir, 'context.json'));
+      index.observe([{
+        sessionId: 'herdr:w2N:pC', source: 'herdr', workspace: '主程', command: 'agy',
+        agent: 'agy', status: 'done', completionSeq: 6400, stateChangeSeq: 6400,
+        preview: '第一轮回复完成',
+      }], 1_000);
+      assert.equal(index.getSnapshot().records[0].completedAt, 1_000);
+
+      // Same completionSeq across refresh/restart preserves original completion time.
+      index.observe([{
+        sessionId: 'herdr:w2N:pC', source: 'herdr', workspace: '主程', command: 'agy',
+        agent: 'agy', status: 'done', completionSeq: 6400, stateChangeSeq: 6400,
+        preview: '第一轮回复完成',
+      }], 5_000);
+      assert.equal(index.getSnapshot().records[0].completedAt, 1_000);
+
+      // Advancing completionSeq stamps the new completion time even when both polls observed done.
+      index.observe([{
+        sessionId: 'herdr:w2N:pC', source: 'herdr', workspace: '主程', command: 'agy',
+        agent: 'agy', status: 'done', completionSeq: 6507, stateChangeSeq: 6507,
+        preview: '有新版本的 bl 可用',
+      }], 9_000);
+      assert.equal(index.getSnapshot().records[0].completedAt, 9_000);
+      assert.equal(index.recentCompletions(1)[0].summary, '有新版本的 bl 可用');
+
+      // Raw braille spinners and ctx footers never become fallback summaries.
+      index.observe([{
+        sessionId: 'herdr:w2N:pB', source: 'herdr', workspace: '主程', command: 'agy',
+        agent: 'agy', status: 'working', stateChangeSeq: 6521,
+        context: '正在编译\n⣿ Wrapping these up...\nctx █████···· 35% · -- tok/s\nesc to cancel',
+      }], 10_000);
+      assert.equal(index.getSnapshot().records.find((r) => r.sessionId === 'herdr:w2N:pB')?.history.at(-1)?.summary, '正在编译');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

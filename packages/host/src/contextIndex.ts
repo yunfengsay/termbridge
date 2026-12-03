@@ -21,6 +21,8 @@ export interface AgentContextObservation {
   createdAt?: number;
   completedAt?: number;
   revision?: number;
+  stateChangeSeq?: number;
+  completionSeq?: number;
   preview?: string;
   context?: string;
 }
@@ -145,14 +147,21 @@ export class AgentContextIndex {
       const previous = byId.get(observation.sessionId);
       const summary = observation.preview || summarize(observation.context || '');
       const statusChanged = !previous || previous.status !== observation.status;
+      const stateSeqAdvanced = observation.stateChangeSeq !== undefined
+        && previous?.stateChangeSeq !== undefined
+        && observation.stateChangeSeq > previous.stateChangeSeq;
+      const completionSeqAdvanced = observation.completionSeq !== undefined
+        && previous?.completionSeq !== undefined
+        && observation.completionSeq > previous.completionSeq;
       const previousSummary = previous?.history.at(-1)?.summary;
       const history = [...(previous?.history || [])];
-      if (summary && (statusChanged || (summary !== previousSummary && !volatileWorkingSummary(observation.status, summary)))) {
+      if (summary && (statusChanged || stateSeqAdvanced || (summary !== previousSummary && !volatileWorkingSummary(observation.status, summary)))) {
         history.push({ observedAt: now, status: observation.status, summary });
       }
+      const becameDone = (observation.status === 'done' && previous?.status !== 'done')
+        || (observation.status === 'done' && completionSeqAdvanced);
       const completedAt = observation.completedAt
-        ?? (observation.status === 'done' && previous?.status !== 'done' ? now : previous?.completedAt);
-      const becameDone = observation.status === 'done' && previous?.status !== 'done';
+        ?? (becameDone ? now : previous?.completedAt);
       const legacyCompletionSummary = previous?.completedAt ? completionSummary(previous) : undefined;
       const lastCompletionSummary = becameDone && summary
         ? summary
@@ -163,7 +172,7 @@ export class AgentContextIndex {
         completedAt,
         firstSeenAt: previous?.firstSeenAt ?? now,
         lastSeenAt: now,
-        statusChangedAt: statusChanged ? now : (previous?.statusChangedAt ?? now),
+        statusChangedAt: (statusChanged || stateSeqAdvanced) ? now : (previous?.statusChangedAt ?? now),
         present: true,
         lastCompletionSummary,
         history: history.slice(-MAX_HISTORY_PER_RECORD),
@@ -503,7 +512,10 @@ function tokenizeIdentity(value: string): Set<string> {
 
 function contextScore(record: AgentContextRecord, query: string, now: number): number {
   const statusScore: Record<string, number> = { working: 4_000, done: 3_000, idle: 1_600, queued: 1_300, unknown: 700 };
-  const ageMinutes = Math.max(0, (now - (record.completedAt || record.statusChangedAt || record.lastSeenAt)) / 60_000);
+  const activityAt = record.status === 'done'
+    ? (record.completedAt || record.statusChangedAt || record.lastSeenAt)
+    : (record.statusChangedAt || record.lastSeenAt);
+  const ageMinutes = Math.max(0, (now - activityAt) / 60_000);
   const recency = Math.max(0, 1_200 - Math.min(ageMinutes, 1_200));
   const identityRaw = [record.name, record.workspace, record.agent, record.command, record.paneId]
     .filter(Boolean).join('\n');
@@ -574,8 +586,13 @@ function cleanMultiline(value: string, limit: number): string {
   return clean.length <= limit ? clean : clean.slice(clean.length - limit);
 }
 
+const RAW_TERMINAL_NOISE_LINE = /^(?:[─━═]{4,}|[>›❯]\s*$|ctx\s+[█▓▒░·]|esc to (?:cancel|interrupt)\b|[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏⢿⣻⣽⣾⣷⣯⣟⡿⣿]\s+\S|[●○]?\s*\[\d{2}:\d{2}:\d{2}\]\s+.*\brunning\s*$)/i;
+
 function summarize(value: string): string {
-  const lines = value.split('\n').map((line) => cleanInline(line, 600)).filter(Boolean);
+  const lines = value
+    .split('\n')
+    .map((line) => cleanInline(line, 600))
+    .filter((line) => Boolean(line) && !RAW_TERMINAL_NOISE_LINE.test(line));
   return lines.at(-1) || '';
 }
 

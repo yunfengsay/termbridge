@@ -1223,6 +1223,7 @@ object SessionFileProtocol {
     const val REVISION_HEAD = "HEAD"
     const val MAX_CHUNK_BYTES = 128 * 1024
     const val MAX_FILE_BYTES = 20 * 1024 * 1024
+    const val MAX_DOWNLOAD_BYTES = 200 * 1024 * 1024
 }
 data class SessionFileChunk(
     val requestId: String, val sessionId: String, val name: String,

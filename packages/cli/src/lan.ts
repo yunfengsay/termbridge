@@ -94,9 +94,11 @@ export async function startLan(value: LanConfiguration, options: { directory?: s
     const config = { ...value, mode, password };
     atomic(join(directory, 'settings.json'), JSON.stringify({ networkPolicy: 'direct' }));
     const bridge = join('/tmp', `termbridge-lan-${process.getuid?.() ?? 'user'}-${createHash('sha256').update(directory).digest('hex').slice(0, 16)}.sock`);
+    const lanPlatform = process.platform === 'darwin' ? 'macOS' : process.platform === 'linux' ? 'Linux' : process.platform === 'win32' ? 'Windows' : process.platform;
+    const lanHostClean = hostname().replace(/\.local$/i, '');
     const env = { ...process.env, PORT: String(value.port), TB_RELAY_BIND: value.address,
       RELAY_URL: `ws://${value.address}:${value.port}`, HOST_ID: hostId, HOST_NAME: hostname(),
-      TB_RELAY_ID: `lan:${hostId}:${value.port}`, TB_RELAY_NAME: hostname(),
+      TB_RELAY_ID: `lan:${hostId}:${value.port}`, TB_RELAY_NAME: process.env.TB_RELAY_NAME?.trim() || `${lanPlatform} · ${lanHostClean}`,
       TB_LAN_PARENT: '1', TB_SETTINGS: join(directory, 'settings.json'), TB_SECRET: password,
       TB_TLS_CERT: '', TB_TLS_KEY: '', TB_TLS_PIN: '', TB_RELAY_NO_TLS: '1',
       TB_BRIDGE_SOCK: bridge, TB_HOST_STATE_DIR: directory,

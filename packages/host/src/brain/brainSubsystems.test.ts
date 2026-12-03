@@ -12,6 +12,7 @@ import { CompletionSupervisor, type CompletionInput } from '../completionSupervi
 import { resolveBrainAgent } from '../config.js';
 import { buildConversationHistoryMessages, summarizeForkToolCalls } from './toolHistorySummary.js';
 import { createBrainRouter } from './brainRouter.js';
+import { isInProgressToolSummary, observeSupervisorCompletions } from './completionWiring.js';
 import { readStructuredAgentTranscript } from './agentTranscriptSummary.js';
 
 test('BrainMemory supports structured upsert, search, remove, secret blocking, and query-aware snapshots', () => {
@@ -257,5 +258,46 @@ test('readStructuredAgentTranscript returns clean recent turns for a verified Cl
     assert.equal(transcript?.recentTurns[1]?.text, '构建已全部通过。');
   } finally {
     rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('observeSupervisorCompletions skips still-working sessions and mid-tool progress summaries', async () => {
+  assert.equal(isInProgressToolSummary('Used McpAgy-fastFastBatchSearch (Executed search) (ctrl+o to expand)'), true);
+  assert.equal(isInProgressToolSummary('Ran (bl --version && npm view bailian-cli version) (ctrl+o to expand)'), true);
+  assert.equal(isInProgressToolSummary('[15:08:59] ls -la ~/Library/Application Support/... running'), true);
+  assert.equal(isInProgressToolSummary('Agent(research: QA) · Gemini 4 Neon Reading file · 12s'), true);
+  assert.equal(isInProgressToolSummary('3. 成片输出位置：默认保存到 ~/Desktop/out.mp4 可以吗？'), false);
+
+  const observed: string[] = [];
+  const supervisor = {
+    observe: async (input: CompletionInput) => { observed.push(input.event.sessionId); },
+  } as unknown as CompletionSupervisor;
+  const dir = mkdtempSync(join(tmpdir(), 'tb-comp-filter-'));
+  try {
+    const agentContexts = new AgentContextIndex(join(dir, 'ctx.json'));
+    const brain = new BrainCoordinator(new MemoryBrainStore());
+    observeSupervisorCompletions(supervisor, [
+      {
+        sessionId: 'herdr:w1:p1', source: 'herdr', name: '主程', command: 'agy',
+        completedAt: 1000, currentStatus: 'working', summary: '正常回复',
+      },
+      {
+        sessionId: 'herdr:w1:p2', source: 'herdr', name: 'termbridge', command: 'agy',
+        completedAt: 1001, currentStatus: 'done',
+        summary: 'Used 3 tools (McpAgy-fastFastBatchSearch ×3) (ctrl+o to expand)',
+      },
+      {
+        sessionId: 'herdr:w1:p3', source: 'herdr', name: '主程', command: 'agy',
+        completedAt: 1002, currentStatus: 'done',
+        summary: '成片输出位置默认 ~/Desktop/out.mp4 可以吗？',
+      },
+    ], {
+      agentContexts,
+      brain,
+      getBrainConversationScopeId: () => 'scope-1',
+    });
+    assert.deepEqual(observed, ['herdr:w1:p3']);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
 });

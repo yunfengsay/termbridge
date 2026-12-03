@@ -79,6 +79,7 @@ class RemoteBrowserActivity : AppCompatActivity(), TermbridgeClient.Listener, Pr
 
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
+        com.termbridge.android.data.ThemeStore.applySaved(this)
         super.onCreate(savedInstanceState)
         profile = resolveProfile() ?: run {
             Toast.makeText(this, R.string.session_host_missing, Toast.LENGTH_SHORT).show()

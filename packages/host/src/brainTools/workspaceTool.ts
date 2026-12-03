@@ -69,7 +69,9 @@ export const INSPECT_WORKSPACE_TOOL: ControlToolRegistration = registerControlTo
     }
     if (view === 'overview') {
       await environment.refreshAgents();
-      const records = environment.listAgents();
+      const records = environment.listAgents().filter(
+        (record) => !(record.source === 'herdr' && !record.agent && record.status === 'unknown'),
+      );
       const names = records.map(preferredRecordName);
       const nameCounts = countNames(names);
       const agents = records.map((record, index) => ({
@@ -82,6 +84,8 @@ export const INSPECT_WORKSPACE_TOOL: ControlToolRegistration = registerControlTo
         status: record.status,
         present: record.present,
         lastSeenAt: new Date(record.lastSeenAt).toISOString(),
+        statusChangedAt: new Date(record.statusChangedAt).toISOString(),
+        statusAgeSeconds: Math.max(0, Math.floor((observedAt - record.statusChangedAt) / 1_000)),
         completedAt: record.completedAt ? new Date(record.completedAt).toISOString() : undefined,
         completionAgeSeconds: record.completedAt
           ? Math.max(0, Math.floor((observedAt - record.completedAt) / 1_000))
@@ -89,11 +93,17 @@ export const INSPECT_WORKSPACE_TOOL: ControlToolRegistration = registerControlTo
         task: cleanToolText(record.preview || record.history.at(-1)?.summary || '', 600) || undefined,
         preview: cleanToolText(record.preview || record.history.at(-1)?.summary || '', 600) || undefined,
       }));
+      const workingCount = agents.filter((a) => a.status === 'working').length;
+      const doneCount = agents.filter((a) => a.status === 'done').length;
+      const idleCount = agents.filter((a) => a.status === 'idle').length;
       return {
         ok: true,
         view,
         observedAt: new Date(observedAt).toISOString(),
         count: agents.length,
+        workingCount,
+        doneCount,
+        idleCount,
         agents,
         agentRegistry: environment.listAgentProfiles(),
       };
@@ -214,11 +224,16 @@ function workspaceToolView(
           timestamp: typeof message.sentAt === 'string' ? Date.parse(message.sentAt) : undefined }];
       }),
     };
-    case 'overview': return {
-      kind: 'agent_list',
-      title: 'Agents',
-      items: objectArray(result.agents).slice(0, MAX_VIEW_ITEMS).map(agentViewItem).filter(isViewItem),
-    };
+    case 'overview': {
+      const allAgents = objectArray(result.agents);
+      const items = allAgents.slice(0, MAX_VIEW_ITEMS).map(agentViewItem).filter(isViewItem);
+      const total = resultCount(result) || allAgents.length;
+      return {
+        kind: 'agent_list',
+        title: total > items.length ? `Agents (${items.length}/${total})` : 'Agents',
+        items,
+      };
+    }
     case 'recent': return {
       kind: 'completion_list',
       title: 'Recently completed',
@@ -248,12 +263,16 @@ function agentViewItem(agent: Record<string, unknown> | undefined): VoiceToolVie
   const subtitle = [takeIfDifferent(workspace, name), takeIfDifferent(agentName, name)].filter(Boolean).join(' · ');
   const detail = viewText(agent.task, 600) || viewText(agent.preview, 600);
   const status = viewText(agent.status, 64);
+  const timestamp = status === 'done'
+    ? (dateTimestamp(agent.completedAt) ?? dateTimestamp(agent.statusChangedAt))
+    : dateTimestamp(agent.statusChangedAt);
   return {
     id: sessionId,
     title: name || workspace || agentName || sessionId,
     ...(subtitle ? { subtitle } : {}),
     ...(detail ? { detail } : {}),
     ...(status ? { status } : {}),
+    ...(timestamp !== undefined ? { timestamp } : {}),
     sessionId,
     ...(source ? { source } : {}),
   };

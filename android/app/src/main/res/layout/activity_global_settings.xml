@@ -34,6 +34,25 @@
                 android:layout_width="match_parent" android:layout_height="wrap_content" android:minHeight="52dp"
                 android:gravity="start|center_vertical" android:text="@string/watch_settings" app:icon="@drawable/ic_termbridge_watch" />
             <TextView android:layout_width="match_parent" android:layout_height="wrap_content"
+                android:layout_marginTop="24dp" android:text="@string/appearance_title"
+                android:textSize="18sp" android:textStyle="bold" android:textColor="@color/ink" />
+            <com.google.android.material.button.MaterialButtonToggleGroup android:id="@+id/themeToggleGroup"
+                android:layout_width="match_parent" android:layout_height="wrap_content"
+                android:layout_marginTop="10dp" app:singleSelection="true" app:selectionRequired="true">
+                <com.google.android.material.button.MaterialButton android:id="@+id/themeSystem"
+                    style="@style/Widget.Material3.Button.OutlinedButton"
+                    android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1"
+                    android:minHeight="48dp" android:text="@string/appearance_system" />
+                <com.google.android.material.button.MaterialButton android:id="@+id/themeLight"
+                    style="@style/Widget.Material3.Button.OutlinedButton"
+                    android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1"
+                    android:minHeight="48dp" android:text="@string/appearance_light" />
+                <com.google.android.material.button.MaterialButton android:id="@+id/themeDark"
+                    style="@style/Widget.Material3.Button.OutlinedButton"
+                    android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1"
+                    android:minHeight="48dp" android:text="@string/appearance_dark" />
+            </com.google.android.material.button.MaterialButtonToggleGroup>
+            <TextView android:layout_width="match_parent" android:layout_height="wrap_content"
                 android:layout_marginTop="24dp" android:text="@string/app_update_title"
                 android:textSize="18sp" android:textStyle="bold" android:textColor="@color/ink" />
             <TextView android:id="@+id/currentVersion" android:layout_width="match_parent" android:layout_height="wrap_content"

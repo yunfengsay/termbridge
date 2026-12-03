@@ -14,9 +14,14 @@ import {
 import { resolveLocalAgentTranscriptLinks, type TranscriptLink } from './agentTranscriptLinks.js';
 
 // Protocol 22 (Herdr 0.9.3) was checked against `herdr api schema`: snapshot,
-// pane.read, pane.send_input, pane.close and events.wait keep every field used
-// here. A newer protocol stays rejected until it is checked the same way.
+// workspace.create, tab.create, tab.rename, pane.rename, pane.read,
+// pane.send_input, pane.close and events.wait keep every field used here.
+// A newer protocol stays rejected until it is checked the same way.
 const HERDR_PROTOCOLS = { min: 19, max: 22 };
+export const TERMBRIDGE_HERDR_WORKSPACE = 'TermBridge';
+const DEFAULT_SHELL_READY_TIMEOUT_MS = 1_500;
+const DEFAULT_SHELL_READY_POLL_MS = 60;
+const DEFAULT_SHELL_READY_SETTLE_MS = 80;
 const WAIT_TIMEOUT_MS = 1_500;
 const LOCAL_TIMEOUT_GRACE_MS = 5_000;
 const POLL_INTERVAL_MS = 1_000;
@@ -43,6 +48,7 @@ interface HerdrPaneInfo {
   foreground_cwd?: string | null;
   agent_status: string;
   revision: number;
+  scroll?: { offset_from_bottom?: number; max_offset_from_bottom?: number; viewport_rows?: number } | null;
   agent_session?: HerdrAgentSessionInfo | null;
 }
 
@@ -51,6 +57,8 @@ interface HerdrAgentInfo {
   name?: string;
   agent?: string;
   agent_status?: string;
+  state_change_seq?: number | null;
+  completion_seq?: number | null;
   cwd?: string | null;
   foreground_cwd?: string | null;
   agent_session?: HerdrAgentSessionInfo | null;
@@ -105,13 +113,19 @@ export interface HerdrSession {
   rows: number;
   createdAt: number;
   revision: number;
+  stateChangeSeq?: number;
+  completionSeq?: number;
+  scrollMaxOffset?: number;
+  liveWorking?: boolean;
   viewers: HerdrViewer[];
   watching: boolean;
   lastScreen?: string;
   preview?: string;
   previewRevision?: number;
+  previewFingerprint?: string;
   context?: string;
   contextRevision?: number;
+  contextFingerprint?: string;
 }
 
 export type HerdrPresentation = 'terminal' | 'mobile';
@@ -146,6 +160,49 @@ export interface HerdrBridgeOptions {
   onExit: (session: HerdrSession) => void;
   log?: (message: string) => void;
   resolveTranscriptLinks?: (session: HerdrSession) => Promise<TranscriptLink[]>;
+  shellReadyTimeoutMs?: number;
+  shellReadyPollMs?: number;
+  shellReadySettleMs?: number;
+}
+
+/**
+ * Thrown only when Herdr cannot create a pane *before* any pane has been created
+ * (e.g. Herdr is absent, disabled, or an older server lacks workspace/tab.create).
+ * Safe for callers to fall back to a local PTY without double-spawning an agent.
+ */
+export class HerdrCreateUnavailableError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'HerdrCreateUnavailableError';
+  }
+}
+
+export interface CreateHerdrSessionOptions {
+  label: string;
+  cwd?: string;
+  shellCommand?: string;
+  /**
+   * When true, create the pane without running `shellCommand` yet so the caller
+   * can attach a native `HerdrTerminal` (resizing the pane to the client's real
+   * cols/rows) and then invoke `launchSession(session, shellCommand)`.
+   */
+  deferLaunch?: boolean;
+}
+
+/**
+ * Desktop clients (macOS app, CLI, desktop webviews) run full terminal emulators
+ * and expect live resize/SIGWINCH synchronization via `HerdrTerminal`. Narrow
+ * mobile clients (`android` / `ios`) must not take a native controller lease and
+ * shrink desktop Herdr panes to phone width.
+ */
+export function shouldUseNativeHerdrOnCreate(clientPlatform?: string): boolean {
+  const normalized = (clientPlatform || '').trim().toLowerCase();
+  return normalized !== 'android' && normalized !== 'ios';
+}
+
+function isHerdrUnavailableRpcError(error: unknown): boolean {
+  const detail = error instanceof Error ? error.message : String(error);
+  return /(?:method_not_found|unknown_method|unknown method|unsupported|ENOENT|ECONNREFUSED|EACCES|closed the socket|timed out|protocol \d+ is not supported)/i.test(detail);
 }
 
 function defaultSocketPath(): string {
@@ -160,9 +217,12 @@ export function herdrSessionId(paneId: string): string {
   return `herdr:${paneId}`;
 }
 
-const CLAUDE_TOOL_LINE = /^(?:Update|Read|Write|Edit|Bash|Glob|Grep|Search|Task|TodoWrite|WebFetch|WebSearch|EnterPlanMode|ExitPlanMode)\b/i;
+const CLAUDE_TOOL_LINE = /^(?:Update|Read|Write|Edit|Bash|Glob|Grep|Search|Task|TodoWrite|WebFetch|WebSearch|EnterPlanMode|ExitPlanMode|Used|Ran|Agent|Searched|Explored|Edited|Called|Waiting|Running|Thought|Checked|Listed|Killed)\b/i;
+const AGY_TOOL_OR_PROGRESS_LINE = /\(ctrl\+o to expand\)\s*$|^\[\d{2}:\d{2}:\d{2}\]\s+.*\brunning\s*$|\b(?:Working|Reading file|Running)\s*·\s*\d+[smh]/i;
+const BRAILLE_SPINNER_LINE = /^[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏⢿⣻⣽⣾⣷⣯⣟⡿⣿]\s+\S/;
+const AGY_CHROME_LINE = /^(?:[─━═]{4,}|[>›❯](?:\s.*)?$|ctx\s+[█▓▒░·]|esc to (?:cancel|interrupt)\b|\?\s+for shortcuts\b|…\s+\d+\s+more actions\b|[▸○●]\s*(?:Thought for|Running\s*\(|Used\b|Ran\s*\(|Explored\b|Edited\b|Agent\(|Checked\b|Listed\b|Killed\b)|[⎿✓✔◻○●]\s+|\d+\/\d+\s+steps\b)/i;
 const CODEX_EVENT_LINE = /^(?:Ran|Read|Searched|Explored|Edited|Updated Plan|Called|Used|Waiting|You have)\b/i;
-const TERMINAL_CHROME = /^(?:[›❯]|[─━═]{8,}|\d+ tasks?\b|[◻✔✻✳⏵]|Jump to bottom\b|new task\?|gpt-[\w.-]+\b)/i;
+const TERMINAL_CHROME = /^(?:[›❯]|[─━═]{8,}|\d+ tasks?\b|[◻✔✻✳⏵]|Jump to bottom\b|new task\?|gpt-[\w.-]+\b|ctx\s+[█▓▒░·]|esc to (?:cancel|interrupt)\b)/i;
 
 function cleanPreviewLine(line: string): string {
   return line
@@ -172,15 +232,95 @@ function cleanPreviewLine(line: string): string {
     .trim();
 }
 
+/** Detect unmistakable live execution UI on a pane screen (protects against Herdr quiet-pause done flickers). */
+export function detectPaneWorkingStatus(text: string): boolean {
+  const lines = text.split(/\r?\n/).map(cleanPreviewLine).filter(Boolean);
+  if (lines.length === 0) return false;
+  const tail4 = lines.slice(-4);
+  if (tail4.some((line) => /\besc to (?:cancel|interrupt)\b/i.test(line))) {
+    return true;
+  }
+  // Inspect only lines ABOVE the composer prompt (`>`), so long-lived background
+  // daemons shown below the prompt (`● [02:13:25] server running`) never masquerade
+  // as an active agent turn when the agent itself is idle/done.
+  let composerIndex = lines.length;
+  for (let i = lines.length - 1; i >= Math.max(0, lines.length - 10); i -= 1) {
+    if (/^>\s*$/.test(lines[i])) {
+      composerIndex = i > 0 && /^[─━═]{8,}$/.test(lines[i - 1]) ? i - 1 : i;
+      break;
+    }
+  }
+  const aboveComposer = lines.slice(Math.max(0, composerIndex - 10), composerIndex);
+  return aboveComposer.some((line) =>
+    BRAILLE_SPINNER_LINE.test(line)
+    || /^[○●]\s+Running\s*\(/i.test(line)
+    || /^[●○]?\s*Agent\([^)]*\)\s*·.*\b(?:Working|Reading file|Running|Thinking|Searching)\s*·\s*\d+[smh]/i.test(line),
+  );
+}
+
+function isAgyScreen(lines: string[]): boolean {
+  return lines.some((line) =>
+    /^ctx\s+[█▓▒░·]/i.test(line)
+    || /^esc to cancel\b/i.test(line)
+    || /^[▸○]\s+Thought for\b/i.test(line),
+  );
+}
+
+function extractAgyProsePreview(lines: string[]): string | undefined {
+  // Locate the composer box near the bottom (divider + `>` prompt).
+  let endIndex = lines.length;
+  for (let i = lines.length - 1; i >= Math.max(0, lines.length - 12); i -= 1) {
+    if (/^>\s*$/.test(lines[i])) {
+      endIndex = i > 0 && /^[─━═]{8,}$/.test(lines[i - 1]) ? i - 1 : i;
+      break;
+    }
+  }
+  const block: string[] = [];
+  for (let i = endIndex - 1; i >= 0; i -= 1) {
+    const line = lines[i];
+    if (!line) {
+      if (block.length > 0) break;
+      continue;
+    }
+    if (
+      AGY_CHROME_LINE.test(line)
+      || AGY_TOOL_OR_PROGRESS_LINE.test(line)
+      || BRAILLE_SPINNER_LINE.test(line)
+      || /^[─━═┼┬┴├┤]{4,}$/.test(line)
+    ) {
+      if (block.length > 0) break;
+      continue;
+    }
+    const bulletStripped = line.replace(/^•\s+/, '');
+    block.unshift(bulletStripped);
+    if (line.startsWith('• ')) break;
+    if (block.length >= 2) break;
+  }
+  const joined = block.join(' ').replace(/\s+/g, ' ').trim();
+  return joined ? joined.slice(0, 240) : undefined;
+}
+
 /** Extract the latest human-readable agent reply, excluding terminal and tool UI. */
 export function extractPanePreview(text: string): string | undefined {
   const lines = text.split(/\r?\n/).map(cleanPreviewLine);
 
-  // Claude Code marks assistant prose with ⏺. Tool calls use the same marker,
-  // so reject the public tool names and keep only conversational text.
+  // Agy CLI renders tool calls with ●/○ and assistant prose as plain indented lines
+  // above the ──── / > composer box. Parse Agy prose first when Agy chrome is present.
+  if (isAgyScreen(lines)) {
+    const agyReply = extractAgyProsePreview(lines);
+    if (agyReply) return agyReply;
+  }
+
+  // Claude Code / Agy mark assistant prose with ⏺/●. Tool calls and running
+  // progress rows share the same bullet, so exclude them and keep prose only.
   const claudeReplies = lines
     .map((line) => line.match(/^[⏺●]\s+(.+)$/)?.[1])
-    .filter((line): line is string => typeof line === 'string' && !CLAUDE_TOOL_LINE.test(line));
+    .filter((line): line is string =>
+      typeof line === 'string'
+      && !CLAUDE_TOOL_LINE.test(line)
+      && !AGY_TOOL_OR_PROGRESS_LINE.test(line)
+      && !BRAILLE_SPINNER_LINE.test(line),
+    );
   if (claudeReplies.length) return claudeReplies.at(-1);
 
   // Codex renders a final response as a bullet-led block. Keep the last such
@@ -408,15 +548,28 @@ export class HerdrBridge {
   private pollingAnnounced = false;
   private readonly inputTails = new Map<string, Promise<void>>();
   private readonly inputDecoders = new Map<string, TerminalInputDecoder>();
+  private createTail: Promise<void> = Promise.resolve();
   private readonly resolveTranscriptLinks: (session: HerdrSession) => Promise<TranscriptLink[]>;
+  private readonly shellReadyTimeoutMs: number;
+  private readonly shellReadyPollMs: number;
+  private readonly shellReadySettleMs: number;
 
   constructor(private readonly opts: HerdrBridgeOptions) {
     this.socketPath = opts.socketPath || defaultSocketPath();
     this.resolveTranscriptLinks = opts.resolveTranscriptLinks ?? resolveLocalAgentTranscriptLinks;
+    this.shellReadyTimeoutMs = opts.shellReadyTimeoutMs ?? DEFAULT_SHELL_READY_TIMEOUT_MS;
+    this.shellReadyPollMs = opts.shellReadyPollMs ?? DEFAULT_SHELL_READY_POLL_MS;
+    this.shellReadySettleMs = opts.shellReadySettleMs ?? DEFAULT_SHELL_READY_SETTLE_MS;
   }
 
   get enabled(): boolean {
     return !/^(0|off|false)$/i.test(process.env.TB_HERDR || 'auto');
+  }
+
+  get canCreate(): boolean {
+    return this.enabled
+      && !/^(0|off|false)$/i.test(process.env.TB_HERDR_CREATE || 'auto')
+      && existsSync(this.socketPath);
   }
 
   async init(): Promise<void> {
@@ -462,11 +615,19 @@ export class HerdrBridge {
       const agentSession = agentInfo?.agent_session || pane.agent_session || undefined;
       const agentSessionId = agentSession?.value || undefined;
       const status = agentInfo?.agent_status || pane.agent_status || 'unknown';
+      const stateChangeSeq = typeof agentInfo?.state_change_seq === 'number' ? agentInfo.state_change_seq : undefined;
+      const completionSeq = typeof agentInfo?.completion_seq === 'number' ? agentInfo.completion_seq : undefined;
+      const scrollMaxOffset = typeof pane.scroll?.max_offset_from_bottom === 'number'
+        ? pane.scroll.max_offset_from_bottom
+        : undefined;
       const terminal = pane.title || pane.label || pane.terminal_title_stripped || 'shell';
       const name = explicitName || workspace || terminal;
       const size = sizes.get(pane.pane_id) || { cols: 80, rows: 24 };
+      const completionAdvanced = completionSeq !== undefined
+        && previous?.completionSeq !== undefined
+        && completionSeq > previous.completionSeq;
       const completedAt = status === 'done'
-        ? previous?.status === 'done'
+        ? (previous?.status === 'done' && !completionAdvanced)
           ? previous.completedAt
           : previous
             ? Date.now()
@@ -504,6 +665,9 @@ export class HerdrBridge {
       session.agentSessionRef = agentSession ?? undefined;
       session.status = status;
       session.completedAt = completedAt;
+      session.stateChangeSeq = stateChangeSeq;
+      session.completionSeq = completionSeq;
+      session.scrollMaxOffset = scrollMaxOffset;
       session.cols = size.cols;
       session.rows = size.rows;
       session.revision = Math.max(session.revision, pane.revision);
@@ -607,6 +771,158 @@ export class HerdrBridge {
     return mobile.transcript;
   }
 
+  /**
+   * Create a new background (`focus: false`) pane inside Herdr's dedicated
+   * `TermBridge` workspace (reusing it as tabs when present) so remotely
+   * started agents survive TermBridge Host restarts without disturbing existing
+   * desktop workspaces or focus.
+   */
+  createSession(options: CreateHerdrSessionOptions): Promise<HerdrSession> {
+    const run = this.createTail.catch(() => undefined).then(() => this.createSessionNow(options));
+    this.createTail = run.then(() => undefined, () => undefined);
+    return run;
+  }
+
+  private async createSessionNow(options: CreateHerdrSessionOptions): Promise<HerdrSession> {
+    if (!this.canCreate) {
+      throw new HerdrCreateUnavailableError('Herdr is not available');
+    }
+
+    let snapshot: HerdrSnapshot | undefined;
+    try {
+      const response = await this.request('session.snapshot', {});
+      snapshot = response.result?.snapshot as HerdrSnapshot | undefined;
+    } catch (error) {
+      if (isHerdrUnavailableRpcError(error)) {
+        throw new HerdrCreateUnavailableError((error as Error).message);
+      }
+      throw error;
+    }
+    if (!snapshot) throw new HerdrCreateUnavailableError('Herdr returned no session snapshot');
+    if (!(snapshot.protocol >= HERDR_PROTOCOLS.min && snapshot.protocol <= HERDR_PROTOCOLS.max)) {
+      throw new HerdrCreateUnavailableError(
+        `Herdr protocol ${snapshot.protocol} is not supported (supported ${HERDR_PROTOCOLS.min}-${HERDR_PROTOCOLS.max})`,
+      );
+    }
+
+    const cwd = options.cwd || process.env.HOME || process.cwd();
+    const label = options.label.trim() || 'shell';
+    const existingWorkspace = snapshot.workspaces.find((w) => w.label === TERMBRIDGE_HERDR_WORKSPACE);
+
+    let rootPane: HerdrPaneInfo | undefined;
+    let createdTabId: string | undefined;
+    try {
+      if (existingWorkspace) {
+        const res = await this.request('tab.create', {
+          workspace_id: existingWorkspace.workspace_id,
+          label,
+          cwd,
+          focus: false,
+        });
+        rootPane = res.result?.root_pane as HerdrPaneInfo | undefined;
+      } else {
+        const res = await this.request('workspace.create', {
+          label: TERMBRIDGE_HERDR_WORKSPACE,
+          cwd,
+          focus: false,
+        });
+        rootPane = res.result?.root_pane as HerdrPaneInfo | undefined;
+        const tab = res.result?.tab as { tab_id?: string } | undefined;
+        createdTabId = typeof tab?.tab_id === 'string' ? tab.tab_id : undefined;
+      }
+    } catch (error) {
+      if (isHerdrUnavailableRpcError(error)) {
+        throw new HerdrCreateUnavailableError((error as Error).message);
+      }
+      throw error;
+    }
+
+    if (!rootPane?.pane_id) {
+      throw new HerdrCreateUnavailableError('Herdr did not return a created pane');
+    }
+
+    const paneId = rootPane.pane_id;
+    // Pane exists in Herdr from this point forward: never throw HerdrCreateUnavailableError.
+    if (createdTabId) {
+      await this.request('tab.rename', { tab_id: createdTabId, label }).catch(() => undefined);
+    }
+    await this.request('pane.rename', { pane_id: paneId, label }).catch(() => undefined);
+    await this.refresh();
+
+    const session = this.sessions.get(herdrSessionId(paneId));
+    if (!session) {
+      throw new Error(`Herdr created pane ${paneId} but it did not appear in session.snapshot`);
+    }
+
+    if (options.shellCommand && !options.deferLaunch) {
+      this.enqueueLaunch(session, options.shellCommand);
+    }
+    return session;
+  }
+
+  /** Queue an interactive agent launch into a freshly created Herdr pane. */
+  launchSession(session: HerdrSession, shellCommand: string): void {
+    this.enqueueLaunch(session, shellCommand);
+  }
+
+  private enqueueLaunch(session: HerdrSession, shellCommand: string): void {
+    const previous = this.inputTails.get(session.id) || Promise.resolve();
+    const current = previous
+      .catch(() => undefined)
+      .then(async () => {
+        await this.waitForShellReady(session);
+        if (this.sessions.get(session.id) !== session) return;
+        // Prefix with a space so shells with HIST_IGNORE_SPACE stay clean.
+        await this.writeNow(session, Buffer.from(` ${shellCommand}\r`, 'utf8'), 'launch');
+      })
+      .catch((error) => {
+        this.opts.log?.(`[host] Herdr agent launch failed in ${session.id}: ${(error as Error).message}`);
+      });
+    this.inputTails.set(session.id, current);
+    void current.finally(() => {
+      if (this.inputTails.get(session.id) === current) this.inputTails.delete(session.id);
+    });
+  }
+
+  private async waitForShellReady(session: HerdrSession): Promise<void> {
+    const deadline = Date.now() + this.shellReadyTimeoutMs;
+    let sawOutput = false;
+    while (Date.now() < deadline && this.sessions.get(session.id) === session) {
+      try {
+        const response = await this.request('pane.read', {
+          pane_id: session.paneId,
+          source: 'visible',
+          format: 'text',
+          strip_ansi: true,
+        }, 1_000);
+        const read = response.result?.read as { text?: string } | undefined;
+        if (read?.text && read.text.trim().length > 0) {
+          sawOutput = true;
+          break;
+        }
+      } catch {
+        break;
+      }
+      if (this.shellReadyPollMs > 0) {
+        await new Promise((resolve) => setTimeout(resolve, this.shellReadyPollMs));
+      }
+    }
+    if (sawOutput && this.shellReadySettleMs > 0 && this.sessions.get(session.id) === session) {
+      await new Promise((resolve) => setTimeout(resolve, this.shellReadySettleMs));
+    }
+  }
+
+  removeViewer(session: HerdrSession, clientId: number, sid: number): void {
+    for (const viewer of session.viewers) {
+      if (viewer.clientId === clientId && viewer.sid === sid) {
+        viewer.terminal?.close();
+        viewer.history?.close();
+      }
+    }
+    session.viewers = session.viewers.filter((viewer) => !(viewer.clientId === clientId && viewer.sid === sid));
+    this.inputDecoders.delete(`${session.id}\0client:${clientId}:${sid}`);
+  }
+
   removeViewersForClient(clientId: number): void {
     for (const session of this.sessions.values()) {
       for (const viewer of session.viewers) if (viewer.clientId === clientId) {
@@ -678,8 +994,13 @@ export class HerdrBridge {
     }
   }
 
+  private activityFingerprint(session: HerdrSession): string {
+    return `${session.revision}:${session.stateChangeSeq ?? ''}:${session.completionSeq ?? ''}:${session.scrollMaxOffset ?? ''}:${session.status}`;
+  }
+
   async getPreview(session: HerdrSession): Promise<string | undefined> {
-    if (session.previewRevision === session.revision) return session.preview;
+    const fingerprint = this.activityFingerprint(session);
+    if (session.previewFingerprint === fingerprint && session.status !== 'working') return session.preview;
     try {
       const response = await this.request('pane.read', {
         pane_id: session.paneId,
@@ -691,8 +1012,11 @@ export class HerdrBridge {
       }, 2_000);
       const read = response.result?.read as { text?: string; revision?: number } | undefined;
       if (!read) return session.preview;
-      session.preview = extractPanePreview(read.text || '');
-      session.previewRevision = typeof read.revision === 'number' ? read.revision : session.revision;
+      const text = read.text || '';
+      session.liveWorking = detectPaneWorkingStatus(text);
+      session.preview = extractPanePreview(text);
+      session.previewRevision = typeof read.revision === 'number' && read.revision > 0 ? read.revision : session.revision;
+      session.previewFingerprint = fingerprint;
       return session.preview;
     } catch {
       return session.preview;
@@ -701,7 +1025,8 @@ export class HerdrBridge {
 
   /** Capture the current viewport without driving the running Agent's UI. */
   async getContext(session: HerdrSession): Promise<string | undefined> {
-    if (session.contextRevision === session.revision) return session.context;
+    const fingerprint = this.activityFingerprint(session);
+    if (session.contextFingerprint === fingerprint && session.status !== 'working') return session.context;
     try {
       const response = await this.request('pane.read', {
         pane_id: session.paneId,
@@ -711,12 +1036,16 @@ export class HerdrBridge {
       }, 3_000);
       const read = response.result?.read as { text?: string; revision?: number } | undefined;
       if (!read) return session.context;
-      const text = (read.text || '').trim();
+      const rawText = read.text || '';
+      const text = rawText.trim();
+      session.liveWorking = detectPaneWorkingStatus(rawText);
       session.context = text.length <= 16_000 ? text : text.slice(text.length - 16_000);
-      session.contextRevision = typeof read.revision === 'number' ? read.revision : session.revision;
+      session.contextRevision = typeof read.revision === 'number' && read.revision > 0 ? read.revision : session.revision;
+      session.contextFingerprint = fingerprint;
       if (text) {
-        session.preview = extractPanePreview(text) || session.preview;
+        session.preview = extractPanePreview(rawText) || session.preview;
         session.previewRevision = session.contextRevision;
+        session.previewFingerprint = fingerprint;
       }
       return session.context;
     } catch {

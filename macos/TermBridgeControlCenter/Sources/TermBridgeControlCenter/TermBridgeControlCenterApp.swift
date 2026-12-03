@@ -4,9 +4,12 @@ import SwiftUI
 @main
 struct TermBridgeControlCenterApp: App {
     @NSApplicationDelegateAdaptor(MacNotificationAppDelegate.self) private var appDelegate
-    @StateObject private var model = ControlCenterModel()
+    @StateObject private var model: ControlCenterModel
 
     init() {
+        let sharedModel = ControlCenterModel()
+        _model = StateObject(wrappedValue: sharedModel)
+        MacNotificationAppDelegate.menuBarModel = sharedModel
         TermbridgeClient.setDiagnosticHandler { AppDiagnostics.shared.record($0, $1) }
         AppDiagnostics.shared.record("app.started", [
             "version": Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "development",
@@ -16,6 +19,7 @@ struct TermBridgeControlCenterApp: App {
     var body: some Scene {
         WindowGroup("TermBridge", id: "sessions") {
             ControlCenterView(model: model)
+                .background(WindowOpenerBridge(model: model))
         }
         .windowResizability(.contentSize)
         .commands {
@@ -41,6 +45,9 @@ struct TermBridgeControlCenterApp: App {
             // where the conversation cannot be shown and the user needs the
             // terminal for *this* session rather than whichever Host is current.
             CommandGroup(after: .toolbar) {
+                Button("全局 Agent 悬浮对话", action: model.toggleGlobalAgent)
+                    .keyboardShortcut("k", modifiers: [.command, .shift])
+                Divider()
                 Button("打开当前 Host 的远程桌面", action: model.openDesktop)
                     .keyboardShortcut("r", modifiers: [.command, .shift])
                 Button("打开当前 Host 的代理浏览器", action: model.openProxyBrowser)
@@ -81,15 +88,22 @@ struct TermBridgeControlCenterApp: App {
         }.windowResizability(.contentSize)
         Window("设置", id: "connection-settings") {
             ConnectionSettingsView(model: model)
-        }.windowResizability(.contentSize)
+        }.windowResizability(.contentMinSize)
         Settings {
             ConnectionSettingsView(model: model)
         }
-        MenuBarExtra {
-            ControlCenterView(model: model)
-        } label: {
-            Label(model.menuTitle, systemImage: model.attentionCount > 0 ? "exclamationmark.circle.fill" : "point.3.connected.trianglepath.dotted")
-        }
-        .menuBarExtraStyle(.window)
+    }
+}
+
+private struct WindowOpenerBridge: View {
+    let model: ControlCenterModel
+    @Environment(\.openWindow) private var openWindow
+
+    var body: some View {
+        Color.clear
+            .frame(width: 0, height: 0)
+            .onAppear {
+                model.openSwiftUIWindow = { id in openWindow(id: id) }
+            }
     }
 }

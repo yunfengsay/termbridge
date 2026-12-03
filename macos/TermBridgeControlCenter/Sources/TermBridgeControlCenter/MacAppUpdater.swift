@@ -19,8 +19,7 @@ final class MacAppUpdater: NSObject, ObservableObject, SPUUpdaterDelegate {
     private var controller: SPUStandardUpdaterController?
 
     override init() {
-        let info = Bundle.main.infoDictionary ?? [:]
-        version = "\(info["CFBundleShortVersionString"] as? String ?? "开发版") (\(info["CFBundleVersion"] as? String ?? "—"))"
+        version = SettingsAppIdentity.fullVersion
         super.init()
     }
 
@@ -70,6 +69,89 @@ final class MacAppUpdater: NSObject, ObservableObject, SPUUpdaterDelegate {
     }
 }
 
+/// Standalone styled Settings page used by the refactored macOS Settings sidebar.
+struct AppUpdateSettingsPage: View {
+    @ObservedObject var updater: MacAppUpdater
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        SettingsPageScaffold(
+            title: "软件更新",
+            subtitle: "基于 Sparkle 签名校验的应用内更新；更新只替换桌面 App，不影响运行中的 Host 与远端会话。"
+        ) {
+            SettingsCardSection {
+                HStack(alignment: .center, spacing: 14) {
+                    SettingsAppIconBadge(size: 44)
+
+                    VStack(alignment: .leading, spacing: 3) {
+                        HStack(spacing: 8) {
+                            Text("TermBridge")
+                                .font(.system(size: 14.5, weight: .semibold))
+                            SettingsStatusLabel(text: "版本 \(updater.version)", tone: .active)
+                        }
+                        Text(updater.status)
+                            .font(.system(size: 12))
+                            .foregroundStyle(updater.failed ? SettingsPalette.warning(colorScheme) : .secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .accessibilityIdentifier("app-update-status")
+                        if let date = updater.lastChecked {
+                            Text("上次检查：\(date.formatted(date: .abbreviated, time: .shortened))")
+                                .font(.system(size: 11))
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+
+                    Spacer(minLength: 12)
+
+                    VStack(alignment: .trailing, spacing: 6) {
+                        Button("检查更新…") { updater.check() }
+                            .buttonStyle(.borderedProminent)
+                            .disabled(!updater.canCheck)
+                            .accessibilityIdentifier("check-app-update")
+                        Link("打开下载页", destination: MacAppUpdater.downloadURL)
+                            .font(.system(size: 11.5))
+                    }
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 16)
+            }
+
+            SettingsCardSection(
+                "更新策略",
+                footer: "手动更新可立即安装并重启 App；自动安装默认关闭。更新只影响此 App，Host 和远端会话继续运行。"
+            ) {
+                SettingsFormRow(
+                    "自动检查更新",
+                    subtitle: "定期在后台检查新版本并提示",
+                    icon: "arrow.clockwise"
+                ) {
+                    Toggle("", isOn: Binding(get: { updater.automaticChecks }, set: updater.setAutomaticChecks))
+                        .labelsHidden()
+                        .toggleStyle(.switch)
+                        .controlSize(.small)
+                        .accessibilityLabel("自动检查更新")
+                }
+
+                SettingsRowDivider(leadingInset: 56)
+
+                SettingsFormRow(
+                    "自动下载并在退出时安装",
+                    subtitle: "下载新版本并在你退出 TermBridge 时静默完成替换",
+                    icon: "square.and.arrow.down"
+                ) {
+                    Toggle("", isOn: Binding(get: { updater.automaticInstallation }, set: updater.setAutomaticInstallation))
+                        .labelsHidden()
+                        .toggleStyle(.switch)
+                        .controlSize(.small)
+                        .disabled(!updater.automaticChecks)
+                        .accessibilityLabel("自动下载并在退出时安装")
+                }
+            }
+        }
+    }
+}
+
+/// Form-compatible section preserved for existing Form-based callers and layout tests.
 struct AppUpdateSettingsView: View {
     @ObservedObject var updater: MacAppUpdater
     var body: some View {
