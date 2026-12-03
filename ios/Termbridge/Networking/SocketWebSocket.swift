@@ -575,7 +575,8 @@ final class SocketWebSocket: DirectRelayWebSocket, @unchecked Sendable {
     if count < 126 {
       frame.append(0x80 | UInt8(count))
     } else if count <= 0xFFFF {
-      frame.append(contentsOf: [0x80 | 126, UInt8(count >> 8), UInt8(count & 0xFF)])
+      frame.append(0x80 | 126)
+      frame.append(contentsOf: [UInt8(count >> 8), UInt8(count & 0xFF)])
     } else {
       frame.append(0x80 | 127)
       frame.append(contentsOf: (0..<8).reversed().map { UInt8(truncatingIfNeeded: UInt64(count) >> (UInt64($0) * 8)) })
