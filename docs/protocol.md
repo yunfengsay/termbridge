@@ -642,8 +642,9 @@ with eight zero bytes. AAD binds protocol version, session, direction and sequen
 Reconnect generates new keys. Decryption failure invalidates the session.
 
 Decrypted byte 0 selects the payload: `0` is a fragment of an RFB 3.8 byte stream;
-`1` is one bounded UTF-8 JSON command/event. Commands: start, display, text, key,
-scroll, space, release, ping, close, ack, stream, viewport. `start.backend` selects auto/native/system.
+`1` is one bounded UTF-8 JSON command/event; `2` is a fragment of a length-prefixed
+hardware video frame stream (`desktop-video-v1`). Commands: start, display, pointer, text, key,
+scroll, space, release, ping, close, ack, stream, viewport, fps, keyframe, resize. `start.backend` selects auto/native/system.
 Events: backend, display, displays, attention, pong, error. The native backend's
 RFB uses Tight JPEG and DesktopSize with no separate password negotiation because
 it exists only inside this authenticated encrypted channel. The system backend
@@ -681,6 +682,24 @@ rectangle; pan/zoom sends a nonincremental refresh for newly visible content.
 In-flight older requests may finish, but output is intersected with the latest
 viewport before compression. System quality adapts to downstream delivery time.
 The native capture path caches visible tile hashes and sends only changed tiles.
+
+### Desktop hardware video capability 2 (`desktop-video-v1`)
+
+Viewers with hardware WebCodecs `VideoDecoder` support advertise ordered codecs in `start.video`
+(e.g. `["hevc", "h264"]`) along with `fps` (`1..60`) and `maxWidth` (`320..4096`). When
+`start.backend` is `auto` and the Mac is unlocked with Screen Recording granted, Host prefers
+Direct hardware video (`ScreenCaptureKit` NV12 `IOSurface` zero-copy into `VTCompressionSession`
+with `RealTime`, `AllowFrameReordering=false`, `EnableLowLatencyRateControl`, and `DataRateLimits`)
+and falls back to System Sharing when the Mac is locked or lacks Screen Recording permission.
+
+When hardware video is active, `backend` echoes `video: 1`, `codec` (`hevc`/`h264`), and `fps`.
+No RFB session is started: frames travel as encrypted `kind=2` packets containing `[uint32BE len, frame]`
+where `frame` uses a 22-byte header (`version=1`, `codec`, `flags` [bit0=keyframe, bit1=hasConfig],
+`generation`, `width`, `height`, `frameSeq`, `ptsUs`, `codecStrLen`, `descLen`), followed by optional
+RFC 6381 codec string + `hvcC`/`avcC` decoder configuration bytes on keyframes, and raw AVCC/HVCC NAL
+sample bytes. Input (`pointer`, `key`, `text`, `scroll`, `space`, `release`) and live stream controls
+(`fps`, `resize`, `keyframe`) travel as `kind=1` JSON commands; Host dynamically adjusts bitrate (ABR)
+from ACK RTT and sheds stale delta frames under congestion with automatic IDR recovery.
 
 ## 内网中转与实时拓扑
 

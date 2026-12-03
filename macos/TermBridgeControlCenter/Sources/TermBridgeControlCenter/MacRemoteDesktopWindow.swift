@@ -51,10 +51,10 @@ private struct MacRemoteDesktopView: View {
                 Button("\(session.zoom)%") { session.send("fit") }.help("适合窗口").disabled(!session.connected)
                 Button { session.send("zoom", min(600, session.zoom + 25)) } label: { Image(systemName: "plus.magnifyingglass") }
                     .help("放大；按住 Option 滚动可移动画面").disabled(!session.connected || session.zoom >= 600)
-                Picker("刷新率", selection: Binding(get: { session.fps }, set: { session.send("fps", $0) })) {
-                    Text("10 FPS · 省流").tag(10)
-                    Text("20 FPS · 均衡").tag(20)
-                    Text("30 FPS · 流畅").tag(30)
+                Picker("刷新率", selection: Binding(get: { [15, 30, 60].contains(session.fps) ? session.fps : 60 }, set: { session.send("fps", $0) })) {
+                    Text("15 FPS · 省流").tag(15)
+                    Text("30 FPS · 均衡").tag(30)
+                    Text("60 FPS · 极速").tag(60)
                 }.labelsHidden().frame(width: 135)
                 Menu {
                     Picker("连接方式", selection: Binding(get: { session.backend }, set: { session.send("backend", $0) })) {

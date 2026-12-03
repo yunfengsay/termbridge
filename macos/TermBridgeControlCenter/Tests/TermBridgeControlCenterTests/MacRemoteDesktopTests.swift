@@ -71,6 +71,44 @@ final class MacRemoteDesktopTests: XCTestCase {
     }
 
     @MainActor
+    func testEncryptedHardwareVideoViewerDecodesHEVCAndRoutesDirectInput() async throws {
+        let env = ProcessInfo.processInfo.environment
+        guard let relay = env["TB_MACOS_DESKTOP_RELAY"], let audit = env["TB_MACOS_DESKTOP_VIDEO_AUDIT"] else {
+            throw XCTSkip("Run scripts/test-remote-desktop.ts for a synthetic hardware video Host")
+        }
+        _ = NSApplication.shared
+        let previousFPS = UserDefaults.standard.object(forKey: "desktopFrameRate")
+        defer {
+            if let previousFPS { UserDefaults.standard.set(previousFPS, forKey: "desktopFrameRate") }
+            else { UserDefaults.standard.removeObject(forKey: "desktopFrameRate") }
+        }
+        let profile = ConnectionSettings(relayURL: relay, hostID: "desktop-video", secret: "mac-desktop-fixture-secret", tlsFingerprint: "")
+        let window = MacRemoteDesktopWindow(profile: profile), session = window.session
+        window.present()
+        defer { window.close() }
+        try await until { session.connected }
+        XCTAssertTrue(session.status.contains("HEVC"), "Expected HEVC hardware video status, got: \(session.status)")
+        let pixel = try await session.web.evaluateJavaScript("Array.from(document.querySelector('#screen canvas.video-canvas').getContext('2d').getImageData(640,360,1,1).data)") as? [Int]
+        XCTAssertEqual(pixel?.count, 4)
+        XCTAssertEqual(pixel?.last, 255, "Decoded HEVC frame must be opaque")
+        XCTAssertGreaterThan(pixel?[2] ?? 0, 150, "Decoded HEVC blue channel should match #2383c5, got \(String(describing: pixel))")
+
+        session.send("fps", 30)
+        session.send("text", "HEVC 硬件桌面输入")
+        func records() -> [[String: Any]] {
+            (try? String(contentsOfFile: audit, encoding: .utf8))?.split(separator: "\n").compactMap {
+                (try? JSONSerialization.jsonObject(with: Data($0.utf8))) as? [String: Any]
+            } ?? []
+        }
+        try await until {
+            records().contains { ($0["op"] as? String) == "fps" && (($0["args"] as? [String: Any])?["fps"] as? Int) == 30 } &&
+            records().contains { ($0["args"] as? [String: Any])?["text"] as? String == "HEVC 硬件桌面输入" }
+        }
+        window.close()
+        try await until { records().contains { ($0["op"] as? String) == "stop" } }
+    }
+
+    @MainActor
     func testDesktopBundleIncludesViewerAndCorrespondingSource() throws {
         let folder = try XCTUnwrap(MacRemoteDesktopSession.resourceURL).deletingLastPathComponent()
         for file in ["desktop.js", "desktop.css", "THIRD_PARTY_LICENSES.txt", "novnc-source/LICENSE.txt"] {

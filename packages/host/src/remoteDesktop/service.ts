@@ -5,13 +5,39 @@ import { DesktopRfb } from './rfb.js';
 import { SystemSharing } from './systemSharing.js';
 import { randomUUID } from 'node:crypto';
 
+type NativeDesktopLike = Pick<NativeDesktop, 'request' | 'onEvent' | 'close' | 'reset'> & {
+  onBinaryFrame?: (frame: Buffer) => void;
+};
+
 type Session = {
   clientId: number; deviceId: string; id: string; cipher: DesktopCipher; receive: Promise<void>; send: Promise<void>;
   system?: SystemSharing; rfb?: DesktopRfb; generation?: number; displayId?: number; pendingFrame?: DesktopEvent;
   queuedIn: number; queuedOut: number; lastSeen: number; started: boolean;
-  streaming?: boolean; flowControl?: boolean; acks: Map<number, { resolve: () => void; reject: (error: Error) => void; timer: NodeJS.Timeout }>;
+  streaming?: boolean; flowControl?: boolean;
+  videoMode?: boolean; videoCodec?: 'hevc' | 'h264'; videoFps?: number; videoMaxWidth?: number; videoBitrate?: number;
+  videoInFlight: number; videoNeedsKeyframe: boolean; videoKeyframeRequested: boolean;
+  videoDrops: number; smoothedRttMs: number; lastAbrAt: number;
+  pointerMoveInFlight: boolean; pendingPointerMove?: { x: number; y: number };
+  acks: Map<number, { resolve: () => void; reject: (error: Error) => void; timer: NodeJS.Timeout; sentAt: number }>;
 };
 const encoder = new TextEncoder();
+
+function parseRequestedCodecs(raw: unknown): Array<'hevc' | 'h264'> {
+  if (!Array.isArray(raw)) return [];
+  const out: Array<'hevc' | 'h264'> = [];
+  for (const item of raw) {
+    if (item === 'hevc' || item === 'h264') {
+      if (!out.includes(item)) out.push(item);
+    }
+  }
+  return out;
+}
+
+function clampInt(value: unknown, fallback: number, min: number, max: number): number {
+  const n = typeof value === 'number' && Number.isFinite(value) ? Math.round(value) : fallback;
+  return Math.max(min, Math.min(max, n));
+}
+
 /** One input owner. Serial queues are bounded; retirement invalidates state before awaiting native teardown. */
 export class RemoteDesktopService {
   private session?: Session;
@@ -24,12 +50,13 @@ export class RemoteDesktopService {
   private watchdog: NodeJS.Timeout;
   private attention?: { id: string; title: string; displayId: number; region: Record<string, number>; expiresAt: number; deviceId?: string; shown?: boolean; notified?: boolean };
   private subscribers = new Map<number, { deviceId: string; foreground: boolean }>();
-  constructor(private readonly native: Pick<NativeDesktop, 'request' | 'onEvent' | 'close' | 'reset'>, private readonly options: {
+  constructor(private readonly native: NativeDesktopLike, private readonly options: {
     systemSharing?: () => SystemSharing; hostId: string; secret: () => string | undefined; send: (clientId: number, message: ControlMessage) => void;
     /** Resolves only after the transport accepts this packet, propagating backpressure to capture. */
     sendData?: (clientId: number, message: DesktopPacket) => Promise<void>;
   }) {
     native.onEvent = event => this.onNative(event);
+    native.onBinaryFrame = frame => this.onNativeVideo(frame);
     this.watchdog = setInterval(() => {
       if (this.session && Date.now() - this.session.lastSeen > 20_000) this.drop(this.session.clientId, 'Desktop connection expired');
     }, 5_000); this.watchdog.unref();
@@ -101,7 +128,14 @@ export class RemoteDesktopService {
       const { ready, cipher } = await acceptDesktop(this.options.secret() ?? '', this.options.hostId, message);
       if (epoch !== this.epoch || this.closed) { cipher.close(); return; }
       this.seen.set(message.id, now + 300_000);
-      const session: Session = { clientId, deviceId: message.deviceId, id: message.id, cipher, receive: Promise.resolve(), send: Promise.resolve(), queuedIn: 0, queuedOut: 0, lastSeen: now, started: false, acks: new Map() };
+      const session: Session = {
+        clientId, deviceId: message.deviceId, id: message.id, cipher,
+        receive: Promise.resolve(), send: Promise.resolve(),
+        queuedIn: 0, queuedOut: 0, lastSeen: now, started: false,
+        videoInFlight: 0, videoNeedsKeyframe: false, videoKeyframeRequested: false,
+        videoDrops: 0, smoothedRttMs: 40, lastAbrAt: now,
+        pointerMoveInFlight: false, acks: new Map(),
+      };
       this.session = session;
       this.options.send(clientId, ready);
     } catch {
@@ -111,73 +145,168 @@ export class RemoteDesktopService {
     finally { this.opening = false; this.openingClient = undefined; }
   }
 
+  private async pickHardwareVideoCodec(requested: Array<'hevc' | 'h264'>, backend: string): Promise<{ useVideo: boolean; codec?: 'hevc' | 'h264'; preferNativeInAuto: boolean }> {
+    if (!requested.length) return { useVideo: false, preferNativeInAuto: false };
+    const status = await this.native.request('status');
+    if (!status.ok || !status.data || typeof status.data !== 'object') {
+      return { useVideo: false, preferNativeInAuto: false };
+    }
+    const info = status.data as { screenRecording?: boolean; screenLocked?: boolean; videoCodecs?: unknown };
+    const supported = parseRequestedCodecs(info.videoCodecs);
+    const chosen = requested.find(c => supported.includes(c));
+    if (!chosen) return { useVideo: false, preferNativeInAuto: false };
+    const canCaptureDirect = info.screenRecording === true && info.screenLocked !== true;
+    if (backend === 'auto') {
+      // Prefer hardware-encoded direct video when unlocked & Screen Recording is granted;
+      // fall back to System Sharing when the Mac is locked or lacks Screen Recording permission.
+      return { useVideo: canCaptureDirect, codec: chosen, preferNativeInAuto: canCaptureDirect };
+    }
+    return { useVideo: true, codec: chosen, preferNativeInAuto: false };
+  }
+
   private async command(session: Session, command: Record<string, unknown>): Promise<void> {
     if (command.op === 'ack') {
       if (!session.flowControl || !Number.isInteger(command.sequence)) throw new Error('Invalid desktop acknowledgement');
       const sequence = command.sequence as number;
       const ack = session.acks.get(sequence);
       if (!ack || sequence !== session.acks.keys().next().value) throw new Error('Unexpected desktop acknowledgement');
-      session.acks.delete(sequence); clearTimeout(ack.timer); ack.resolve(); return;
+      const sampleRtt = Math.max(1, Date.now() - ack.sentAt);
+      session.smoothedRttMs = session.smoothedRttMs * 0.8 + sampleRtt * 0.2;
+      session.acks.delete(sequence); clearTimeout(ack.timer); ack.resolve();
+      if (session.videoMode) this.maybeAdjustBitrate(session);
+      return;
     }
     if (command.op === 'ping') { this.json(session, { event: 'pong' }); return; }
     if (command.op === 'close') { this.drop(session.clientId, 'Desktop closed'); return; }
     if (command.op === 'start' || command.op === 'display') {
       if (command.op === 'start' && session.started) throw new Error('Desktop already started');
-      if (command.op === 'start') { session.streaming = command.streaming === 1; session.flowControl = command.flowControl === 1; }
-      if (command.backend === 'system' && !this.options.systemSharing) { this.json(session, { event: 'error', error: '当前 Host 不支持 macOS 系统屏幕共享' }); return; }
-      if (command.op === 'start' && this.options.systemSharing && ['auto', 'system'].includes(String(command.backend))) {
-        const sharing = this.options.systemSharing(); session.system = sharing;
-        // Announce before the server's first RFB bytes, so the viewer routes all
-        // input to the same system-owned session (including the lock screen).
-        this.json(session, { event: 'backend', mode: 'system', streaming: session.streaming ? 1 : 0, flowControl: session.flowControl ? 1 : 0 });
-        const available = await sharing.connect(bytes => this.send(session, 0, bytes), () => this.drop(session.clientId, '系统屏幕共享连接已结束'));
-        if (this.session !== session) { sharing.close(); return; }
-        if (available) {
-          session.started = true;
-          this.json(session, { event: 'displays', displays: [{ id: 0, name: 'Mac 屏幕' }] });
-          return;
+      const backendPref = String(command.backend ?? 'auto');
+      let chosenVideoCodec: 'hevc' | 'h264' | undefined = session.videoCodec;
+      let useVideo = session.videoMode === true;
+
+      if (command.op === 'start') {
+        session.streaming = command.streaming === 1;
+        session.flowControl = command.flowControl === 1;
+        const requestedCodecs = parseRequestedCodecs(command.video);
+        let preferNativeInAuto = false;
+        if (backendPref !== 'system' && requestedCodecs.length > 0) {
+          const decision = await this.pickHardwareVideoCodec(requestedCodecs, backendPref);
+          if (this.session !== session) return;
+          useVideo = decision.useVideo;
+          chosenVideoCodec = decision.codec;
+          preferNativeInAuto = decision.preferNativeInAuto;
         }
-        sharing.close(); session.system = undefined;
-        this.json(session, { event: 'backend', mode: 'native', streaming: session.streaming ? 1 : 0, flowControl: session.flowControl ? 1 : 0 });
-        if (command.backend === 'system') {
-          this.json(session, { event: 'error', error: '请在 Mac 的系统设置 → 通用 → 共享中开启屏幕共享，允许你的账户访问，再重新连接。' });
-          return;
+        if (backendPref === 'system' && !this.options.systemSharing) {
+          this.json(session, { event: 'error', error: '当前 Host 不支持 macOS 系统屏幕共享' }); return;
+        }
+        if (this.options.systemSharing && (backendPref === 'system' || (backendPref === 'auto' && !preferNativeInAuto))) {
+          const sharing = this.options.systemSharing(); session.system = sharing;
+          // Announce before the server's first RFB bytes, so the viewer routes all
+          // input to the same system-owned session (including the lock screen).
+          this.json(session, { event: 'backend', mode: 'system', streaming: session.streaming ? 1 : 0, flowControl: session.flowControl ? 1 : 0, video: 0 });
+          const available = await sharing.connect(bytes => this.send(session, 0, bytes), () => this.drop(session.clientId, '系统屏幕共享连接已结束'));
+          if (this.session !== session) { sharing.close(); return; }
+          if (available) {
+            session.started = true;
+            this.json(session, { event: 'displays', displays: [{ id: 0, name: 'Mac 屏幕' }] });
+            return;
+          }
+          sharing.close(); session.system = undefined;
+          if (backendPref === 'system') {
+            this.json(session, { event: 'backend', mode: 'native', streaming: session.streaming ? 1 : 0, flowControl: session.flowControl ? 1 : 0, video: 0 });
+            this.json(session, { event: 'error', error: '请在 Mac 的系统设置 → 通用 → 共享中开启屏幕共享，允许你的账户访问，再重新连接。' });
+            return;
+          }
+          // System sharing unavailable in auto mode -> try direct hardware video if supported!
+          if (!useVideo && requestedCodecs.length > 0) {
+            const fallback = await this.pickHardwareVideoCodec(requestedCodecs, 'native');
+            if (this.session !== session) return;
+            useVideo = fallback.useVideo;
+            chosenVideoCodec = fallback.codec;
+          }
         }
       }
+
       if (session.system) {
         this.json(session, { event: 'error', error: '系统共享使用 Mac 提供的完整画面；可缩放和平移查看。' }); return;
       }
-      if (command.op === 'start') this.json(session, { event: 'backend', mode: 'native', streaming: session.streaming ? 1 : 0, flowControl: session.flowControl ? 1 : 0 });
+
       session.generation = undefined; session.pendingFrame = undefined;
+      session.videoInFlight = 0; session.videoNeedsKeyframe = false; session.videoKeyframeRequested = false;
       session.rfb?.discardFrame();
+
       const pendingDisplay = this.attentionFor(session)?.displayId;
-      // Capture ceiling; the viewer paces RFB requests and the existing ACK window bounds production.
-      const result = await this.native.request('start', { displayId: command.displayId ?? pendingDisplay, maxWidth: command.maxWidth ?? 1920, fps: 30 });
+      const maxWidth = clampInt(command.maxWidth, session.videoMaxWidth ?? 1920, 320, 4096);
+      const targetFps = clampInt(command.fps, session.videoFps ?? (useVideo ? 60 : 30), 1, 60);
+      const startBitrate = clampInt(command.bitrate, session.videoBitrate ?? (chosenVideoCodec === 'hevc' ? 4_000_000 : 5_000_000), 500_000, 20_000_000);
+
+      const startArgs: Record<string, unknown> = {
+        displayId: command.displayId ?? pendingDisplay,
+        maxWidth,
+        fps: useVideo ? targetFps : 30,
+      };
+      if (useVideo && chosenVideoCodec) {
+        startArgs.mode = 'video';
+        startArgs.codec = chosenVideoCodec;
+        startArgs.bitrate = startBitrate;
+      }
+
+      const result = await this.native.request('start', startArgs);
       if (this.session !== session) return;
-      if (!result.ok) { this.json(session, { event: 'error', error: result.error }); return; }
-      const data = result.data as { width: number; height: number; generation: number; displayId: number };
-      session.started = true; session.generation = data.generation; session.displayId = data.displayId;
+      if (!result.ok) {
+        if (command.op === 'start') {
+          this.json(session, { event: 'backend', mode: 'native', streaming: session.streaming ? 1 : 0, flowControl: session.flowControl ? 1 : 0, video: 0 });
+        }
+        this.json(session, { event: 'error', error: result.error }); return;
+      }
+
+      const data = result.data as { width: number; height: number; generation: number; displayId: number; mode?: string; codec?: string; fps?: number; bitrate?: number };
+      const activeVideo = data.mode === 'video' && (data.codec === 'hevc' || data.codec === 'h264');
+      session.started = true;
+      session.generation = data.generation;
+      session.displayId = data.displayId;
+      session.videoMode = activeVideo;
+      if (activeVideo) {
+        session.videoCodec = data.codec as 'hevc' | 'h264';
+        session.videoFps = data.fps ?? targetFps;
+        session.videoMaxWidth = maxWidth;
+        session.videoBitrate = data.bitrate ?? startBitrate;
+      }
+
+      if (command.op === 'start') {
+        this.json(session, {
+          event: 'backend',
+          mode: 'native',
+          streaming: session.streaming ? 1 : 0,
+          flowControl: session.flowControl ? 1 : 0,
+          video: activeVideo ? 1 : 0,
+          ...(activeVideo ? { codec: session.videoCodec, fps: session.videoFps } : {}),
+        });
+      }
       this.json(session, { event: 'display', ...data });
-      if (!session.rfb) session.rfb = new DesktopRfb(data.width, data.height, {
-        send: bytes => { void this.send(session, 0, bytes); },
-        sendFrame: bytes => this.send(session, 0, bytes), streaming: session.streaming,
-        input: event => {
-          if (this.session !== session || session.generation === undefined) return;
-          const generation = session.generation;
-          // Native requests preserve pipe order, including multi-event drags. Failure invalidates the owner.
-          void this.native.request(event.op, { ...event.args, generation, displayId: session.displayId })
-            .then(result => { if (!result.ok && this.session === session && session.generation === generation) this.drop(session.clientId, result.error ?? 'Desktop input failed'); });
-        },
-        close: reason => this.drop(session.clientId, reason),
-      });
-      const frame = session.pendingFrame; session.pendingFrame = undefined;
-      if (frame) this.onNative(frame);
+
+      if (!activeVideo) {
+        if (!session.rfb) session.rfb = new DesktopRfb(data.width, data.height, {
+          send: bytes => { void this.send(session, 0, bytes); },
+          sendFrame: bytes => this.send(session, 0, bytes), streaming: session.streaming,
+          input: event => {
+            if (this.session !== session || session.generation === undefined) return;
+            const generation = session.generation;
+            void this.native.request(event.op, { ...event.args, generation, displayId: session.displayId })
+              .then(res => { if (!res.ok && this.session === session && session.generation === generation) this.drop(session.clientId, res.error ?? 'Desktop input failed'); });
+          },
+          close: reason => this.drop(session.clientId, reason),
+        });
+        const frame = session.pendingFrame; session.pendingFrame = undefined;
+        if (frame) this.onNative(frame);
+      }
       const displays = await this.native.request('displays');
       this.json(session, { event: 'displays', ...(displays.data as object) });
       const attention = this.attentionFor(session);
       if (attention && attention.displayId === data.displayId) { attention.shown = true; this.json(session, { event: 'attention', ...attention }); }
       return;
     }
+
     if (!session.started) throw new Error('Desktop not started');
     if (command.op === 'stream' && session.streaming && session.system) {
       session.system.enableFrames(Number(command.width), Number(command.height)); return;
@@ -188,17 +317,148 @@ export class RemoteDesktopService {
       session.system?.setViewport({ x: Number(x), y: Number(y), width: Number(width), height: Number(height) }); return;
     }
     if (session.system) { if (command.op === 'release') return; throw new Error('System sharing input must use RFB'); }
+
+    if (session.videoMode) {
+      if (command.op === 'keyframe') {
+        void this.native.request('keyframe');
+        return;
+      }
+      if (command.op === 'fps') {
+        const fps = clampInt(command.fps, 60, 1, 60);
+        session.videoFps = fps;
+        void this.native.request('fps', { fps });
+        return;
+      }
+      if (command.op === 'resize') {
+        const maxWidth = clampInt(command.maxWidth, 1920, 320, 4096);
+        session.videoMaxWidth = maxWidth;
+        void this.native.request('resize', { maxWidth });
+        return;
+      }
+      if (command.op === 'pointer') {
+        const action = String(command.action ?? 'move');
+        const x = Number(command.x), y = Number(command.y);
+        if (!Number.isFinite(x) || !Number.isFinite(y) || x < 0 || x > 1 || y < 0 || y > 1) return;
+        if (action === 'move') {
+          this.dispatchCoalescedPointerMove(session, x, y);
+          return;
+        }
+        session.pendingPointerMove = undefined;
+        const generation = session.generation;
+        const result = await this.native.request('pointer', {
+          action, x, y,
+          button: clampInt(command.button, 0, 0, 2),
+          generation,
+          displayId: session.displayId,
+        });
+        if (!result.ok && this.session === session && session.generation === generation) {
+          this.json(session, { event: 'error', error: result.error });
+        }
+        return;
+      }
+    }
+
     if (!['text', 'key', 'space', 'release', 'scroll'].includes(String(command.op))) throw new Error('Unsupported desktop command');
-    if (command.op === 'release' || command.op === 'space') session.rfb?.resetInput();
+    if (command.op === 'release' || command.op === 'space') {
+      session.pendingPointerMove = undefined;
+      session.rfb?.resetInput();
+    }
     const result = await this.native.request(String(command.op), { ...command, generation: session.generation });
     if (!result.ok) this.json(session, { event: 'error', error: result.error });
+  }
+
+  private dispatchCoalescedPointerMove(session: Session, x: number, y: number): void {
+    if (session.pointerMoveInFlight) {
+      session.pendingPointerMove = { x, y };
+      return;
+    }
+    session.pointerMoveInFlight = true;
+    const generation = session.generation;
+    void this.native.request('pointer', { action: 'move', x, y, generation, displayId: session.displayId })
+      .finally(() => {
+        if (this.session !== session) return;
+        session.pointerMoveInFlight = false;
+        const next = session.pendingPointerMove;
+        if (next && session.generation === generation) {
+          session.pendingPointerMove = undefined;
+          this.dispatchCoalescedPointerMove(session, next.x, next.y);
+        }
+      });
+  }
+
+  private onNativeVideo(frame: Buffer): void {
+    const session = this.session;
+    if (!session || !session.videoMode || session.generation === undefined) return;
+    if (frame.length < 22 || frame[0] !== 1) return;
+    const generation = frame.readUInt16BE(4);
+    if (generation !== session.generation) return;
+
+    const isKeyframe = (frame[2] & 1) !== 0;
+    const ackNative = () => {
+      if (this.session === session && session.generation === generation) {
+        void this.native.request('ack', { generation });
+      }
+    };
+
+    // Shed stale delta frames under congestion so interactive latency never builds up.
+    const congested = session.videoInFlight >= 3 || session.queuedOut > 384 * 1024;
+    if (!isKeyframe && (congested || session.videoNeedsKeyframe)) {
+      session.videoDrops++;
+      session.videoNeedsKeyframe = true;
+      ackNative();
+      if (!session.videoKeyframeRequested && session.videoInFlight <= 1) {
+        session.videoKeyframeRequested = true;
+        void this.native.request('keyframe');
+      }
+      this.maybeAdjustBitrate(session);
+      return;
+    }
+    if (isKeyframe) {
+      session.videoNeedsKeyframe = false;
+      session.videoKeyframeRequested = false;
+    }
+
+    // Frame length prefix allows kind=2 payloads > 65535 bytes (e.g., high-res IDRs) to reassemble cleanly.
+    const framed = Buffer.allocUnsafe(4 + frame.length);
+    framed.writeUInt32BE(frame.length, 0);
+    frame.copy(framed, 4);
+
+    session.videoInFlight++;
+    void this.send(session, 2, framed).finally(() => {
+      if (this.session !== session) return;
+      session.videoInFlight = Math.max(0, session.videoInFlight - 1);
+      ackNative();
+      if (session.videoNeedsKeyframe && !session.videoKeyframeRequested && session.videoInFlight <= 1) {
+        session.videoKeyframeRequested = true;
+        void this.native.request('keyframe');
+      }
+    });
+  }
+
+  private maybeAdjustBitrate(session: Session): void {
+    const now = Date.now();
+    if (now - session.lastAbrAt < 1200 || !session.videoBitrate) return;
+    session.lastAbrAt = now;
+    const maxBitrate = session.videoCodec === 'hevc' ? 8_000_000 : 12_000_000;
+    const minBitrate = 800_000;
+    let next = session.videoBitrate;
+    if (session.videoDrops > 0 || session.smoothedRttMs > 180) {
+      next = Math.max(minBitrate, Math.round(session.videoBitrate * 0.72));
+    } else if (session.smoothedRttMs < 75 && session.videoInFlight <= 1 && session.videoBitrate < maxBitrate) {
+      next = Math.min(maxBitrate, Math.round(session.videoBitrate * 1.18));
+    }
+    session.videoDrops = 0;
+    if (Math.abs(next - session.videoBitrate) >= 150_000) {
+      session.videoBitrate = next;
+      void this.native.request('bitrate', { bitrate: next });
+    }
   }
 
   private onNative(event: DesktopEvent): void {
     const session = this.session;
     if (!session || session.system) return;
     if (event.event === 'closed' || (event.event === 'error' && event.generation === session.generation)) { this.drop(session.clientId, 'Desktop capture stopped'); return; }
-    if (event.event !== 'frame') return;
+    if (event.event !== 'frame' || session.videoMode) return;
     if (session.generation === undefined) {
       if (Number(event.generation) >= Number(session.pendingFrame?.generation ?? -1)) session.pendingFrame = event;
       return;
@@ -256,13 +516,13 @@ export class RemoteDesktopService {
         const payload = new Uint8Array(Math.min(65535, data.length - offset) + 1); payload[0] = kind; payload.set(data.subarray(offset, offset + 65535), 1);
         const packet = await session.cipher.seal(payload);
         if (this.session === session) {
+          const sentAt = Date.now();
           const acknowledged = session.flowControl ? new Promise<void>((resolve, reject) => {
             const timer = setTimeout(() => { session.acks.delete(packet.sequence); reject(new Error('Desktop viewer stalled')); }, 15_000); timer.unref();
-            session.acks.set(packet.sequence, { resolve, reject, timer });
+            session.acks.set(packet.sequence, { resolve, reject, timer, sentAt });
           }) : Promise.resolve();
           // Keep writes ordered, but pipeline up to eight encrypted fragments
           // (512 KiB). Waiting per fragment multiplies WAN RTT by frame size.
-          // Observe rejection immediately, including retirement during a write.
           void acknowledged.catch(() => {});
           pending.push(acknowledged);
           await (this.options.sendData ? this.options.sendData(session.clientId, packet) : this.options.send(session.clientId, packet));

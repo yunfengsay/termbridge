@@ -14,7 +14,7 @@ The WebView owns desktop pixels and gestures, not app/system chrome.
 
 The More menu offers Automatic, Direct desktop and System sharing:
 
-- Direct desktop uses ScreenCaptureKit, Accessibility and CGEvent. Grant Screen
+- Direct desktop uses ScreenCaptureKit, VideoToolbox hardware H.264/HEVC encoding (zero-copy NV12 up to 60 FPS with dynamic ABR and WebCodecs hardware decoding), Accessibility and CGEvent. Grant Screen
   Recording and Accessibility to the actual Host process identity. This mode
   supports physical-display selection and AI region highlighting. It must not
   be claimed to unlock macOS's secure login window merely because input was posted.
@@ -26,9 +26,10 @@ The More menu offers Automatic, Direct desktop and System sharing:
   ordinary lock-screen interaction when allowed by macOS. The system service
   decides its framebuffer layout; native display cropping/highlighting is not
   offered on this mode.
-- Automatic prefers system sharing if its local service is reachable, otherwise
-  uses direct capture. A service authentication failure does not silently fall
-  back to a less restrictive authentication path.
+- Automatic prefers direct hardware video when the Mac is unlocked with Screen Recording
+  granted and both ends support hardware H.264/HEVC; when the Mac is locked or direct
+  capture is unavailable, it automatically falls back to system sharing for lock-screen login.
+  A service authentication failure does not silently fall back to a less restrictive authentication path.
 
 Run `tb screen permissions sharing` to open System Settings → General → Sharing.
 Enable Screen Sharing and restrict access to your own permitted account. Existing

@@ -251,5 +251,104 @@ test('a frame uses bounded pipelining instead of paying one network round trip p
   service.drop(7);
   await blocked;
   assert.equal(sent.filter(m => m.t === 'desktop_closed').length, 1, 'Closing releases every outstanding acknowledgement');
+});
 
+test('hardware video mode negotiates HEVC over auto when unlocked, streams kind=2 binary frames, and falls back to system sharing when locked', async t => {
+  const { SystemSharing } = await import('./systemSharing.js');
+  let systemConnected = 0;
+  class Sharing extends SystemSharing {
+    override async connect() { systemConnected++; return true; }
+  }
+
+  // Case 1: Unlocked Mac with Screen Recording -> auto chooses native hardware HEVC video!
+  const sent: ControlMessage[] = [];
+  const calls: Array<{ op: string; args?: Record<string, unknown> }> = [];
+  let emitVideo: ((frame: Buffer) => void) | undefined;
+  const native = {
+    onEvent: undefined as ((event: DesktopEvent) => void) | undefined,
+    set onBinaryFrame(fn: ((frame: Buffer) => void) | undefined) { emitVideo = fn; },
+    async request(op: string, args?: Record<string, unknown>) {
+      calls.push({ op, args });
+      if (op === 'status') return { ok: true, data: { screenRecording: true, screenLocked: false, videoCodecs: ['hevc', 'h264'] } };
+      if (op === 'start') return { ok: true, data: { generation: 2, displayId: 1, width: 1920, height: 1080, mode: 'video', codec: 'hevc', fps: 60, bitrate: 4_000_000 } };
+      if (op === 'displays') return { ok: true, data: { displays: [{ id: 1, name: 'Built-in' }] } };
+      return { ok: true, data: {} };
+    },
+    async close() {},
+    async reset() {},
+  };
+  const service = new RemoteDesktopService(native, {
+    hostId: 'host', secret: () => secret, systemSharing: () => new Sharing(), send: (_, m) => sent.push(m),
+  });
+  t.after(() => service.close());
+
+  const open = await openDesktop(secret, 'host');
+  service.handle(7, open.open);
+  await eventually(() => sent.some(m => m.t === 'desktop_ready'));
+  const cipher = await open.finish(sent.find(m => m.t === 'desktop_ready') as DesktopReady);
+  const sendCmd = async (v: object) => service.handle(7, await cipher.seal(Buffer.concat([Buffer.from([1]), Buffer.from(JSON.stringify(v))])));
+  await sendCmd({ op: 'start', backend: 'auto', streaming: 1, flowControl: 0, video: ['hevc', 'h264'], fps: 60, maxWidth: 1920 });
+  await eventually(() => calls.some(c => c.op === 'displays'));
+  assert.equal(systemConnected, 0, 'Unlocked Mac with video capability should prefer native hardware video over system VNC');
+  const startCall = calls.find(c => c.op === 'start');
+  assert.equal(startCall?.args?.mode, 'video');
+  assert.equal(startCall?.args?.codec, 'hevc');
+  assert.equal(startCall?.args?.fps, 60);
+
+  // Emit a 70 KiB keyframe (splits across 2 encrypted kind=2 packets) + verify reassembly!
+  const sample = Buffer.alloc(70_000, 0x5a);
+  const frame = Buffer.alloc(22 + sample.length);
+  frame[0] = 1; frame[1] = 2; frame[2] = 3;
+  frame.writeUInt16BE(2, 4); frame.writeUInt16BE(1920, 6); frame.writeUInt16BE(1080, 8);
+  frame.writeUInt32BE(1, 10);
+  sample.copy(frame, 22);
+  emitVideo!(frame);
+  await eventually(() => calls.some(c => c.op === 'ack'));
+
+  // Test direct pointer + fps + keyframe control in video mode
+  await sendCmd({ op: 'pointer', action: 'down', x: 0.5, y: 0.5, button: 0 });
+  await sendCmd({ op: 'fps', fps: 30 });
+  await sendCmd({ op: 'keyframe' });
+  await eventually(() => calls.some(c => c.op === 'keyframe'));
+  assert.ok(calls.some(c => c.op === 'pointer' && c.args?.action === 'down'));
+  assert.ok(calls.some(c => c.op === 'fps' && c.args?.fps === 30));
+
+  const kind2Chunks: Buffer[] = [];
+  let sawVideoBackend = false;
+  for (const m of sent) {
+    if (m.t !== 'desktop_data') continue;
+    const plain = await cipher.open(m as DesktopPacket);
+    if (plain[0] === 1) {
+      const ev = JSON.parse(Buffer.from(plain.subarray(1)).toString('utf8')) as Record<string, unknown>;
+      if (ev.event === 'backend' && ev.video === 1 && ev.codec === 'hevc') sawVideoBackend = true;
+    } else if (plain[0] === 2) {
+      kind2Chunks.push(Buffer.from(plain.subarray(1)));
+    }
+  }
+  assert.equal(sawVideoBackend, true);
+  const combined = Buffer.concat(kind2Chunks);
+  assert.equal(combined.readUInt32BE(0), frame.length);
+  assert.deepEqual(combined.subarray(4), frame);
+
+  // Case 2: Locked Mac -> auto falls back to System Sharing!
+  service.drop(7);
+  const sent2: ControlMessage[] = [];
+  const lockedNative = {
+    async request(op: string) {
+      if (op === 'status') return { ok: true, data: { screenRecording: true, screenLocked: true, videoCodecs: ['hevc', 'h264'] } };
+      return { ok: true, data: {} };
+    },
+    async close() {}, async reset() {},
+  };
+  const service2 = new RemoteDesktopService(lockedNative, {
+    hostId: 'host', secret: () => secret, systemSharing: () => new Sharing(), send: (_, m) => sent2.push(m),
+  });
+  t.after(() => service2.close());
+  const open2 = await openDesktop(secret, 'host');
+  service2.handle(8, open2.open);
+  await eventually(() => sent2.some(m => m.t === 'desktop_ready'));
+  const cipher2 = await open2.finish(sent2.find(m => m.t === 'desktop_ready') as DesktopReady);
+  service2.handle(8, await cipher2.seal(Buffer.concat([Buffer.from([1]), Buffer.from(JSON.stringify({ op: 'start', backend: 'auto', video: ['hevc', 'h264'] }))])));
+  await eventually(() => systemConnected === 1);
+  assert.equal(systemConnected, 1, 'Locked Mac must fall back to System Sharing for lock-screen login');
 });

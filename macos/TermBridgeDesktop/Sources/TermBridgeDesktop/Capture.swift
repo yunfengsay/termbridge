@@ -1,7 +1,10 @@
 import AppKit
-import ScreenCaptureKit
+import CoreGraphics
 import CoreImage
+import CoreMedia
+import CoreVideo
 import ImageIO
+import ScreenCaptureKit
 import UniformTypeIdentifiers
 
 func jpeg(_ image: CGImage, quality: Double = 0.7) throws -> Data {
@@ -14,7 +17,7 @@ func jpeg(_ image: CGImage, quality: Double = 0.7) throws -> Data {
     return bytes as Data
 }
 
-/// One frame may be outstanding. Host acknowledges it after downstream consumption.
+/// Legacy single-frame JPEG sink used for non-video RFB fallback clients.
 final class DesktopFrameSink: NSObject, SCStreamOutput {
     private let lock = NSLock()
     private var active = true
@@ -33,8 +36,52 @@ final class DesktopFrameSink: NSObject, SCStreamOutput {
         guard eligible else { return }
         let ci = CIImage(cvPixelBuffer: buffer)
         guard let image = context.createCGImage(ci, from: ci.extent) else { acknowledge(); return }
-        // No shared-state lock is held while encoding/writing to the Host pipe.
         emit(image)
+    }
+}
+
+/// Zero-copy NV12 -> VideoToolbox sink with sliding-window backpressure & automatic IDR recovery on drops.
+final class DesktopVideoSink: NSObject, SCStreamOutput {
+    private let lock = NSLock()
+    private var active = true
+    private var inFlight = 0
+    private let maxInFlight = 4
+    private let encoder: HardwareVideoEncoder
+
+    init(encoder: HardwareVideoEncoder) {
+        self.encoder = encoder
+    }
+
+    func acknowledge() {
+        lock.lock()
+        if inFlight > 0 { inFlight -= 1 }
+        lock.unlock()
+    }
+
+    func stop() {
+        lock.lock()
+        active = false
+        lock.unlock()
+        encoder.close()
+    }
+
+    func stream(_ stream: SCStream, didOutputSampleBuffer sample: CMSampleBuffer, of type: SCStreamOutputType) {
+        guard type == .screen, sample.isValid,
+              let attachments = CMSampleBufferGetSampleAttachmentsArray(sample, createIfNecessary: false) as? [[SCStreamFrameInfo: Any]],
+              let status = attachments.first?[.status] as? Int, status == SCFrameStatus.complete.rawValue,
+              let buffer = sample.imageBuffer else { return }
+        lock.lock()
+        guard active else { lock.unlock(); return }
+        if inFlight >= maxInFlight {
+            // Drop stale frame and mark next admitted frame as IDR to prevent decoder drift.
+            lock.unlock()
+            encoder.requestKeyframe()
+            return
+        }
+        inFlight += 1
+        lock.unlock()
+        let pts = CMSampleBufferGetPresentationTimeStamp(sample)
+        encoder.encode(imageBuffer: buffer, presentationTimeStamp: pts)
     }
 }
 
@@ -46,10 +93,22 @@ final class DesktopStreamDelegate: NSObject, SCStreamDelegate {
 
 @MainActor final class DesktopCapture {
     private var stream: SCStream?
-    private var sink: DesktopFrameSink?
+    private var jpegSink: DesktopFrameSink?
+    private var videoSink: DesktopVideoSink?
+    private var videoEncoder: HardwareVideoEncoder?
     private var delegate: DesktopStreamDelegate?
+    private var currentDisplay: SCDisplay?
+    private var currentConfig: SCStreamConfiguration?
+    private var currentMode = "jpeg"
     private(set) var geometry: DesktopGeometry?
     private(set) var generation = 0
+
+    func isScreenLocked() -> Bool {
+        guard let dict = CGSessionCopyCurrentDictionary() as? [String: Any] else { return false }
+        if let locked = dict["CGSSessionScreenIsLocked"] as? Bool { return locked }
+        if let lockedNum = dict["CGSSessionScreenIsLocked"] as? NSNumber { return lockedNum.boolValue }
+        return false
+    }
 
     func displays() -> [[String: Any]] {
         NSScreen.screens.compactMap { screen in
@@ -61,7 +120,19 @@ final class DesktopStreamDelegate: NSObject, SCStreamDelegate {
         }
     }
 
-    private func configuration(displayID: UInt32?, maxWidth: Int, fps: Int) async throws -> (SCContentFilter, SCStreamConfiguration, SCDisplay) {
+    private func scaledSize(displayID: CGDirectDisplayID, maxWidth: Int, evenAlign: Bool) -> (Int, Int) {
+        let pixels = max(2, CGDisplayPixelsWide(displayID))
+        let height = max(2, CGDisplayPixelsHigh(displayID))
+        var w = min(pixels, maxWidth)
+        var h = max(2, Int((Double(height) * Double(w) / Double(pixels)).rounded()))
+        if evenAlign {
+            w = max(2, w & ~1)
+            h = max(2, h & ~1)
+        }
+        return (w, h)
+    }
+
+    private func configuration(displayID: UInt32?, maxWidth: Int, fps: Int, videoMode: Bool) async throws -> (SCContentFilter, SCStreamConfiguration, SCDisplay) {
         guard CGPreflightScreenCaptureAccess() else { throw DesktopFailure("Screen Recording permission is required for TermBridge Desktop") }
         let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
         guard let display = content.displays.first(where: { $0.displayID == (displayID ?? CGMainDisplayID()) }) else {
@@ -69,17 +140,23 @@ final class DesktopStreamDelegate: NSObject, SCStreamDelegate {
         }
         let filter = SCContentFilter(display: display, excludingWindows: [])
         let config = SCStreamConfiguration()
-        let pixels = max(1, CGDisplayPixelsWide(display.displayID)), height = max(1, CGDisplayPixelsHigh(display.displayID))
-        config.width = min(pixels, maxWidth)
-        config.height = max(1, Int(Double(height) * Double(config.width) / Double(pixels)))
-        config.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(fps))
-        config.queueDepth = 3; config.showsCursor = true; config.capturesAudio = false
+        let (w, h) = scaledSize(displayID: display.displayID, maxWidth: maxWidth, evenAlign: videoMode)
+        config.width = w
+        config.height = h
+        config.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(max(1, fps)))
+        config.queueDepth = videoMode ? 2 : 3
+        config.showsCursor = true
+        config.capturesAudio = false
+        if videoMode {
+            config.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+            config.scalesToFit = true
+        }
         return (filter, config, display)
     }
 
     func snapshot(displayID: UInt32?, maxWidth: Int) async throws -> [String: Any] {
         let requestedGeneration = generation
-        let (filter, config, display) = try await configuration(displayID: displayID, maxWidth: maxWidth, fps: 1)
+        let (filter, config, display) = try await configuration(displayID: displayID, maxWidth: maxWidth, fps: 1, videoMode: false)
         guard generation == requestedGeneration else { throw DesktopFailure("Desktop capture cancelled") }
         let image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
         guard generation == requestedGeneration else { throw DesktopFailure("Desktop capture cancelled") }
@@ -87,35 +164,122 @@ final class DesktopStreamDelegate: NSObject, SCStreamDelegate {
                 "mime": "image/jpeg", "data": try jpeg(image).base64EncodedString()]
     }
 
-    func start(displayID: UInt32?, maxWidth: Int, fps: Int, emit: @escaping ([String: Any]) -> Void) async throws -> [String: Any] {
+    func start(
+        displayID: UInt32?,
+        maxWidth: Int,
+        fps: Int,
+        mode: String = "jpeg",
+        codec: DesktopVideoCodec = .h264,
+        bitrate: Int = 4_000_000,
+        emit: @escaping ([String: Any]) -> Void,
+        emitBinary: @escaping @Sendable (Data) -> Void
+    ) async throws -> [String: Any] {
         let requestedGeneration = generation + 1
         await stop()
         guard generation == requestedGeneration else { throw DesktopFailure("Desktop capture cancelled") }
-        let (filter, config, display) = try await configuration(displayID: displayID, maxWidth: maxWidth, fps: fps)
+        let videoMode = (mode == "video")
+        let (filter, config, display) = try await configuration(displayID: displayID, maxWidth: maxWidth, fps: fps, videoMode: videoMode)
         guard generation == requestedGeneration else { throw DesktopFailure("Desktop capture cancelled") }
         generation += 1
         let gen = generation
         geometry = DesktopGeometry(displayID: display.displayID, bounds: CGDisplayBounds(display.displayID))
-        let output = DesktopFrameSink { image in
-            do {
-                let bytes = try jpeg(image)
-                emit(["event": "frame", "generation": gen, "displayId": display.displayID,
-                      "width": image.width, "height": image.height, "mime": "image/jpeg", "data": bytes.base64EncodedString()])
-            } catch { emit(["event": "error", "generation": gen, "error": String(describing: error)]) }
-        }
+        currentDisplay = display
+        currentConfig = config
+        currentMode = videoMode ? "video" : "jpeg"
+
         let delegate = DesktopStreamDelegate { emit(["event": "error", "generation": gen, "error": "Screen capture stopped; unlock the Mac and check permission"]) }
         let next = SCStream(filter: filter, configuration: config, delegate: delegate)
-        try next.addStreamOutput(output, type: .screen, sampleHandlerQueue: DispatchQueue(label: "tb.desktop.frames", qos: .userInitiated))
-        stream = next; sink = output; self.delegate = delegate
+        let queue = DispatchQueue(label: "tb.desktop.frames", qos: .userInteractive)
+
+        var activeCodecName: String?
+        if videoMode {
+            let encoder = try HardwareVideoEncoder(
+                width: config.width,
+                height: config.height,
+                fps: fps,
+                bitrate: bitrate,
+                preferredCodec: codec,
+                generation: gen,
+                onFrame: emitBinary
+            )
+            let sink = DesktopVideoSink(encoder: encoder)
+            try next.addStreamOutput(sink, type: .screen, sampleHandlerQueue: queue)
+            videoEncoder = encoder
+            videoSink = sink
+            activeCodecName = encoder.codec.name
+        } else {
+            let output = DesktopFrameSink { image in
+                do {
+                    let bytes = try jpeg(image)
+                    emit(["event": "frame", "generation": gen, "displayId": display.displayID,
+                          "width": image.width, "height": image.height, "mime": "image/jpeg", "data": bytes.base64EncodedString()])
+                } catch { emit(["event": "error", "generation": gen, "error": String(describing: error)]) }
+            }
+            try next.addStreamOutput(output, type: .screen, sampleHandlerQueue: queue)
+            jpegSink = output
+        }
+
+        stream = next
+        self.delegate = delegate
         do { try await next.startCapture() } catch { await stop(); throw error }
         guard generation == gen else { try? await next.stopCapture(); throw DesktopFailure("Desktop capture cancelled") }
-        return ["generation": gen, "displayId": display.displayID, "width": config.width, "height": config.height]
+        var info: [String: Any] = [
+            "generation": gen,
+            "displayId": display.displayID,
+            "width": config.width,
+            "height": config.height,
+            "mode": currentMode,
+            "fps": fps,
+        ]
+        if let activeCodecName {
+            info["codec"] = activeCodecName
+            info["bitrate"] = bitrate
+        }
+        return info
     }
 
-    func acknowledge(_ value: Int) { if value == generation { sink?.acknowledge() } }
+    func updateFPS(_ fps: Int) async throws -> [String: Any] {
+        guard let stream, let config = currentConfig else { return ["fps": fps] }
+        let clamped = max(1, min(60, fps))
+        config.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(clamped))
+        videoEncoder?.updateFPS(clamped)
+        try await stream.updateConfiguration(config)
+        return ["fps": clamped]
+    }
+
+    func updateMaxWidth(_ maxWidth: Int) async throws -> [String: Any] {
+        guard let stream, let display = currentDisplay, let config = currentConfig else { return [:] }
+        let (w, h) = scaledSize(displayID: display.displayID, maxWidth: maxWidth, evenAlign: currentMode == "video")
+        if w == config.width && h == config.height {
+            return ["width": w, "height": h]
+        }
+        config.width = w
+        config.height = h
+        try await stream.updateConfiguration(config)
+        videoEncoder?.requestKeyframe()
+        return ["width": w, "height": h]
+    }
+
+    func updateBitrate(_ bitrate: Int) {
+        videoEncoder?.updateBitrate(bitrate)
+    }
+
+    func requestKeyframe() {
+        videoEncoder?.requestKeyframe()
+    }
+
+    func acknowledge(_ value: Int) {
+        guard value == generation else { return }
+        jpegSink?.acknowledge()
+        videoSink?.acknowledge()
+    }
+
     func stop() async {
         generation += 1
-        let old = stream; sink?.stop(); stream = nil; sink = nil; geometry = nil
+        let old = stream
+        jpegSink?.stop(); videoSink?.stop()
+        stream = nil; jpegSink = nil; videoSink = nil; videoEncoder = nil
+        geometry = nil; currentDisplay = nil; currentConfig = nil
         try? await old?.stopCapture()
         delegate = nil
     }

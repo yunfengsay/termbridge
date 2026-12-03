@@ -1,3 +1,10 @@
+## TermBridge 0.3.56
+
+- **远程桌面全面升级阶段二：Apple Silicon VideoToolbox 硬件 H.264/HEVC 60 FPS 视频流（macOS + Android + iOS 全端生效）**：
+  - **Host 零拷贝硬件编码**：`ScreenCaptureKit` 改输出原生 `NV12 IOSurface` 零拷贝直喂 `VTCompressionSession`（优先 **HEVC**，兼容回落 **H.264**），开启 `RealTime`、`EnableLowLatencyRateControl`、零 B 帧与 `DataRateLimits` 防滚屏码率突刺，通过无 Base64 的二进制帧管道直连 Host，彻底淘汰旧版双重 JPEG 编解码与 CPU 瓦片 Hash 瓶颈。
+  - **动态码率（ABR）与拥塞丢帧恢复**：基于加密通道 ACK RTT 自动平滑调节码率（800 Kbps – 12 Mbps），网络拥塞时主动丢弃过时 P 帧并立刻触发 IDR 关键帧恢复，避免延迟堆积；直接桌面模式下的鼠标移动合并节流、硬件键盘与实时帧率/分辨率调节不再依赖 noVNC。
+  - **智能自动连接与全端硬件解码**：macOS / Android / iOS 共享查看器接入硬件 **WebCodecs `VideoDecoder`**（`prefer-hardware` + `optimizeForLatency` + 最新帧渲染），刷新率升级为 **`15 / 30 / 60 FPS`**（默认 `60 FPS`，画面静止零带宽），并按窗口/屏幕分辨率自适应请求清晰度；`自动连接` 在 Mac 未锁屏且已授权屏幕录制时优先走 60 FPS 硬件视频流，锁屏或未授权时自动回落系统屏幕共享（noVNC 锁屏登录）。
+
 ## TermBridge 0.3.55
 
 - **彻底消除菜单栏「会话列表 ↔ 全局对话」切换卡顿**：

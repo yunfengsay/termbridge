@@ -4,17 +4,20 @@ import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
 import { desktopGeometry, sourcePoint, zoomAround } from './geometry.js';
 import { DesktopRequests } from './rfbRequests.js';
+import { DesktopVideoAssembler, DesktopVideoPlayer, mapDomKeyToMacKeyCode, parseVideoFrame } from './videoPlayer.js';
 
 /** Exercise the production viewer, including native-dialog blur, without touching a real desktop. */
-function fixture(animationFrames = true) {
+function fixture(animationFrames = true, options: { videoCodecs?: string[]; videoDecoder?: any } = {}) {
   const nodes = new Map<string, any>(), events = new Map<string, Function>();
   const messages: any[] = [], sent: number[][] = [], viewers: any[] = [];
   const intervals = new Map<number, Function>(); let alpha = 0;
   const timers = new Map<number, Function>(); let timer = 0, sequence = 0;
   function element(id: string) {
     if (!nodes.has(id)) nodes.set(id, { clientWidth: 412, clientHeight: 700, style: { setProperty() {} },
-      classList: { toggle() {} }, textContent: '', value: '', addEventListener(type: string, fn: Function) { events.set(`${id}:${type}`, fn); }, replaceChildren() {},
-      querySelector() { return { width: 1280, height: 720, getContext() { return { getImageData() { return { data: [0, 0, 0, alpha] }; } }; } }; }, setPointerCapture() {},
+      classList: { toggle() {} }, textContent: '', value: '', addEventListener(type: string, fn: Function) { events.set(`${id}:${type}`, fn); }, replaceChildren() {}, appendChild() {}, remove() {},
+      querySelector() { return { width: 1280, height: 720, getContext() { return { drawImage() {}, getImageData() { return { data: [0, 0, 0, alpha] }; } }; } }; },
+      getContext() { return { drawImage() {}, getImageData() { return { data: [0, 0, 0, alpha] }; } }; },
+      setPointerCapture() {},
       getBoundingClientRect() { return { left: 0, top: 0, width: 412, height: 700 }; } });
     return nodes.get(id);
   }
@@ -28,7 +31,7 @@ function fixture(animationFrames = true) {
     sendKey(...args: any[]) { this.keys.push(args); }
     focus() {}
   }
-  const window: any = { DesktopNative: { postMessage(raw: string) { messages.push(JSON.parse(raw)); } }, addEventListener(type: string, fn: Function) { events.set(type, fn); } };
+  const window: any = { devicePixelRatio: 2, DesktopNative: { postMessage(raw: string) { messages.push(JSON.parse(raw)); } }, addEventListener(type: string, fn: Function) { events.set(type, fn); } };
   const context = vm.createContext({ window, document: { getElementById: element, createElement: element,
     body: element('body'), documentElement: element('root'), addEventListener() {} }, RFB,
     openDesktop: async () => ({ open: { t: 'desktop_open', id: `request-${++sequence}` }, finish: async () => ({
@@ -37,7 +40,11 @@ function fixture(animationFrames = true) {
     }) }), MutationObserver: class { observe() {} },
     setTimeout(fn: Function) { timers.set(++timer, fn); return timer; }, clearTimeout(id: number) { timers.delete(id); },
     setInterval(fn: Function) { intervals.set(++timer, fn); return timer; }, clearInterval(id: number) { intervals.delete(id); }, requestAnimationFrame(fn: Function) { if (animationFrames) fn(); return 1; }, cancelAnimationFrame() {},
-    TextEncoder, TextDecoder, Uint8Array, console, desktopGeometry, sourcePoint, zoomAround, DesktopRequests });
+    TextEncoder, TextDecoder, Uint8Array, DataView, console, desktopGeometry, sourcePoint, zoomAround, DesktopRequests,
+    DesktopVideoPlayer, mapDomKeyToMacKeyCode,
+    detectHardwareVideoCodecs: async () => options.videoCodecs ?? [],
+    ...(options.videoDecoder ? { VideoDecoder: options.videoDecoder.VideoDecoder, EncodedVideoChunk: options.videoDecoder.EncodedVideoChunk } : {}),
+  });
   const source = readFileSync(new URL('./viewer.js', import.meta.url), 'utf8').replace(/^import .*;\n/gm, '');
   vm.runInContext(source, context);
   const flush = () => new Promise(resolve => setImmediate(resolve));
@@ -162,4 +169,128 @@ test('ongoing frame bytes renew the first-frame timeout, while heartbeat message
   const newTimers = [...f.timers.keys()];
   f.window.Desktop.receive({ t: 'desktop_data', id, bytes: new Uint8Array([1, ...new TextEncoder().encode('{"event":"pong"}')]) }); await f.flush();
   assert.deepEqual([...f.timers.keys()], newTimers);
+});
+
+test('DesktopVideoAssembler reassembles single-chunk and fragmented kind=2 binary frames cleanly', () => {
+  const frames: Uint8Array[] = [];
+  const asm = new DesktopVideoAssembler(f => frames.push(f));
+  const f1 = new Uint8Array([1, 2, 3, 4, 5]);
+  const p1 = new Uint8Array(4 + f1.length);
+  new DataView(p1.buffer).setUint32(0, f1.length);
+  p1.set(f1, 4);
+  asm.push(p1);
+  assert.equal(frames.length, 1);
+  assert.deepEqual([...frames[0]], [1, 2, 3, 4, 5]);
+
+  const f2 = new Uint8Array([9, 8, 7, 6, 5, 4]);
+  const p2 = new Uint8Array(4 + f2.length);
+  new DataView(p2.buffer).setUint32(0, f2.length);
+  p2.set(f2, 4);
+  asm.push(p2.subarray(0, 3));
+  asm.push(p2.subarray(3, 7));
+  asm.push(p2.subarray(7));
+  assert.equal(frames.length, 2);
+  assert.deepEqual([...frames[1]], [9, 8, 7, 6, 5, 4]);
+});
+
+test('parseVideoFrame decodes desktop-video-v1 header, codec string, description, and sample', () => {
+  const codecBytes = new TextEncoder().encode('hvc1.1.6.L120.90');
+  const desc = new Uint8Array([1, 2, 3, 4]);
+  const sample = new Uint8Array([0, 0, 0, 2, 0x26, 0x01]);
+  const buf = new Uint8Array(22 + codecBytes.length + desc.length + sample.length);
+  const v = new DataView(buf.buffer);
+  buf[0] = 1; buf[1] = 2; buf[2] = 3;
+  v.setUint16(4, 9); v.setUint16(6, 1920); v.setUint16(8, 1080);
+  v.setUint32(10, 42); v.setUint32(14, 16667);
+  v.setUint16(18, codecBytes.length); v.setUint16(20, desc.length);
+  buf.set(codecBytes, 22); buf.set(desc, 22 + codecBytes.length); buf.set(sample, 22 + codecBytes.length + desc.length);
+  const parsed = parseVideoFrame(buf)!;
+  assert.equal(parsed.codec, 'hevc');
+  assert.equal(parsed.isKeyframe, true);
+  assert.equal(parsed.hasConfig, true);
+  assert.equal(parsed.generation, 9);
+  assert.equal(parsed.width, 1920);
+  assert.equal(parsed.height, 1080);
+  assert.equal(parsed.frameSeq, 42);
+  assert.equal(parsed.codecString, 'hvc1.1.6.L120.90');
+  assert.deepEqual([...parsed.description!], [1, 2, 3, 4]);
+  assert.deepEqual([...parsed.sample], [0, 0, 0, 2, 0x26, 0x01]);
+});
+
+test('viewer negotiates hardware video mode without creating RFB and routes direct input & FPS commands', async () => {
+  const decodedConfigs: any[] = [], decodedChunks: any[] = [];
+  class MockVideoDecoder {
+    state = 'unconfigured';
+    decodeQueueSize = 0;
+    private out: Function;
+    constructor(init: any) { this.out = init.output; }
+    configure(cfg: any) { this.state = 'configured'; decodedConfigs.push(cfg); }
+    decode(chunk: any) {
+      decodedChunks.push(chunk);
+      this.out({ displayWidth: 1920, displayHeight: 1080, close() {} });
+    }
+    close() { this.state = 'closed'; }
+  }
+  class MockEncodedVideoChunk {
+    type: string; timestamp: number; data: Uint8Array;
+    constructor(init: any) { this.type = init.type; this.timestamp = init.timestamp; this.data = init.data; }
+  }
+  (globalThis as any).VideoDecoder = MockVideoDecoder;
+  (globalThis as any).EncodedVideoChunk = MockEncodedVideoChunk;
+  const origDocument = (globalThis as any).document;
+  try {
+    const f = fixture(true, { videoCodecs: ['hevc', 'h264'] });
+    (globalThis as any).document = { createElement: () => f.element('video-canvas') };
+    await f.window.Desktop.start({});
+    const id = f.messages.filter(m => m.t === 'desktop_open').at(-1).id;
+    f.window.Desktop.receive({ t: 'desktop_ready', id }); await f.flush();
+
+    const startCmds = f.sent.filter(b => b[0] === 1).map(b => JSON.parse(new TextDecoder().decode(new Uint8Array(b.slice(1)))));
+    const startCmd = startCmds.find(c => c.op === 'start');
+    assert.deepEqual(startCmd.video, ['hevc', 'h264']);
+    assert.equal(startCmd.fps, 60);
+
+    // Host accepts hardware HEVC video mode
+    f.window.Desktop.receive({ t: 'desktop_data', id, bytes: new Uint8Array([1, ...new TextEncoder().encode(JSON.stringify({ event: 'backend', mode: 'native', streaming: 1, flowControl: 0, video: 1, codec: 'hevc', fps: 60 }))]) });
+    await f.flush();
+    assert.equal(f.viewers.length, 0, 'Hardware video mode must not instantiate noVNC RFB');
+
+    // Deliver a kind=2 keyframe
+    const codecBytes = new TextEncoder().encode('hvc1.1.6.L120.90');
+    const desc = new Uint8Array([1, 1, 96, 0, 0, 0, 144, 0, 0, 0, 0, 0, 120]);
+    const sample = new Uint8Array([0, 0, 0, 4, 0x26, 0x01, 0xaf, 0x00]);
+    const body = new Uint8Array(22 + codecBytes.length + desc.length + sample.length);
+    const dv = new DataView(body.buffer);
+    body[0] = 1; body[1] = 2; body[2] = 3;
+    dv.setUint16(4, 1); dv.setUint16(6, 1920); dv.setUint16(8, 1080);
+    dv.setUint32(10, 1); dv.setUint32(14, 0);
+    dv.setUint16(18, codecBytes.length); dv.setUint16(20, desc.length);
+    body.set(codecBytes, 22); body.set(desc, 22 + codecBytes.length); body.set(sample, 22 + codecBytes.length + desc.length);
+    const packet = new Uint8Array(1 + 4 + body.length);
+    packet[0] = 2;
+    new DataView(packet.buffer).setUint32(1, body.length);
+    packet.set(body, 5);
+
+    f.window.Desktop.receive({ t: 'desktop_data', id, bytes: packet }); await f.flush();
+    assert.equal(decodedConfigs.length, 1);
+    assert.equal(decodedConfigs[0].codec, 'hvc1.1.6.L120.90');
+    assert.equal(decodedChunks.length, 1);
+    assert.equal(f.element('empty').hidden, true);
+    assert.match(f.element('status').textContent, /HEVC/);
+
+    // Direct pointer & live FPS switch without RFB
+    const before = f.sent.length;
+    f.element('touch').onpointerdown({ pointerType: 'mouse', pointerId: 1, button: 0, clientX: 206, clientY: 350, preventDefault() {} });
+    f.element('touch').onpointerup({ pointerType: 'mouse', pointerId: 1, button: 0, clientX: 206, clientY: 350 });
+    f.window.Desktop.ui({ action: 'fps', value: 30 });
+    await f.flush();
+    const cmds = f.sent.slice(before).filter(b => b[0] === 1).map(b => JSON.parse(new TextDecoder().decode(new Uint8Array(b.slice(1)))));
+    assert.ok(cmds.some(c => c.op === 'pointer' && c.action === 'down' && c.button === 0));
+    assert.ok(cmds.some(c => c.op === 'pointer' && c.action === 'up' && c.button === 0));
+    assert.ok(cmds.some(c => c.op === 'fps' && c.fps === 30));
+  } finally {
+    delete (globalThis as any).VideoDecoder;
+    delete (globalThis as any).EncodedVideoChunk;
+    (globalThis as any).document = origDocument;
+  }
 });

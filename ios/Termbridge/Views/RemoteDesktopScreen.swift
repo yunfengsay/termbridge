@@ -7,7 +7,7 @@ private final class DesktopControls: ObservableObject {
   @Published var displayID = 0
   @Published var connected = false
   @Published var retry = false
-  @Published var fps = 10
+  @Published var fps = 60
   @Published var zoom = 100
   @Published var drag = false
   @Published var scroll = true
@@ -27,7 +27,8 @@ private final class DesktopControls: ObservableObject {
     connected = value["connected"] as? Bool ?? false
     retry = value["retry"] as? Bool ?? false
     if retry { needsLogin = false }
-    fps = value["fps"] as? Int ?? 10
+    let rawFps = value["fps"] as? Int ?? 60
+    fps = [15, 30, 60].contains(rawFps) ? rawFps : 60
     zoom = value["zoom"] as? Int ?? 100
     drag = value["drag"] as? Bool ?? false
     scroll = value["scroll"] as? Bool ?? true
@@ -92,10 +93,10 @@ struct RemoteDesktopScreen: View {
               showKeyboard.toggle(); typing = showKeyboard
             }.labelStyle(.iconOnly).disabled(!controls.connected)
             Menu {
-              Picker("刷新率", selection: Binding(get: { controls.fps }, set: { controls.send?("fps", $0) })) {
-                Text("10 FPS · 省流（默认）").tag(10)
-                Text("20 FPS · 均衡").tag(20)
-                Text("30 FPS · 流畅").tag(30)
+              Picker("刷新率", selection: Binding(get: { [15, 30, 60].contains(controls.fps) ? controls.fps : 60 }, set: { controls.send?("fps", $0) })) {
+                Text("15 FPS · 省流").tag(15)
+                Text("30 FPS · 均衡").tag(30)
+                Text("60 FPS · 极速（默认）").tag(60)
               }
               Divider()
               Picker("连接方式", selection: Binding(get: { controls.backend }, set: { controls.send?("backend", $0) })) {
@@ -228,7 +229,7 @@ private struct RemoteDesktopWebView: UIViewRepresentable {
           self.controls.loginNotice = "已忘记此连接的桌面密码，下次连接时重新输入。"
           return
         }
-        if action == "fps", let fps = value as? Int, [10, 20, 30].contains(fps) {
+        if action == "fps", let fps = value as? Int, [15, 30, 60].contains(fps) {
           UserDefaults.standard.set(fps, forKey: "desktopFrameRate")
         }
         var message: [String: Any] = ["action": action]
@@ -247,7 +248,9 @@ private struct RemoteDesktopWebView: UIViewRepresentable {
         color.resolvedColor(with: web.traitCollection).getRed(&r, green: &g, blue: &b, alpha: &a)
         return String(format: "#%02X%02X%02X", Int(r * 255), Int(g * 255), Int(b * 255))
       }
-      evaluate("configure", ["fps": UserDefaults.standard.integer(forKey: "desktopFrameRate"), "nativeControls": true, "appearance": key, "background": hex(.systemBackground),
+      let savedFPS = UserDefaults.standard.integer(forKey: "desktopFrameRate")
+      let initialFPS = [15, 30, 60].contains(savedFPS) ? savedFPS : 60
+      evaluate("configure", ["fps": initialFPS, "nativeControls": true, "appearance": key, "background": hex(.systemBackground),
         "foreground": hex(.label), "muted": hex(.secondaryLabel), "accent": hex(.systemBlue)])
     }
     func setActive(_ value: Bool) {

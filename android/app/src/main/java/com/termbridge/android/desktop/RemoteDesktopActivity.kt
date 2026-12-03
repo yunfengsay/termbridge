@@ -73,7 +73,7 @@ class RemoteDesktopActivity : AppCompatActivity() {
                 android.widget.Toast.makeText(this, R.string.desktop_password_forgotten, android.widget.Toast.LENGTH_SHORT).show()
                 return@DesktopControls
             }
-            if (action == "fps" && value is Int && value in listOf(10, 20, 30)) {
+            if (action == "fps" && value is Int && value in listOf(15, 30, 60)) {
                 getSharedPreferences("desktop", MODE_PRIVATE).edit().putInt("fps", value).apply()
             }
             val message = JSONObject().put("action", action)
@@ -240,7 +240,9 @@ class RemoteDesktopActivity : AppCompatActivity() {
             runOnUiThread {
                 when (message.optString("t")) {
                     "desktop_loaded" -> {
-                        val options = JSONObject().put("nativeControls", true).put("fps", getSharedPreferences("desktop", MODE_PRIVATE).getInt("fps", 10))
+                        val savedFps = getSharedPreferences("desktop", MODE_PRIVATE).getInt("fps", 60)
+                        val initialFps = if (savedFps in listOf(15, 30, 60)) savedFps else 60
+                        val options = JSONObject().put("nativeControls", true).put("fps", initialFps)
                         for ((key, color) in listOf("background" to R.color.paper, "foreground" to R.color.ink, "muted" to R.color.ink_muted, "accent" to R.color.green_dark)) {
                             options.put(key, String.format(java.util.Locale.ROOT, "#%06X", getColor(color) and 0xffffff))
                         }

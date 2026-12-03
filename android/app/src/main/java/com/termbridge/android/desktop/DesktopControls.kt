@@ -27,7 +27,7 @@ internal class DesktopControls(private val context: Context, private val send: (
     private var connected = false
     private var scrolling = true
     private var backend = "auto"
-    private var fps = 10
+    private var fps = 60
     private val actions = mutableListOf<View>()
     private fun button(label: Int, action: String, icon: Int? = null) = MaterialButton(context, null,
         com.google.android.material.R.attr.materialButtonStyle).apply {
@@ -93,7 +93,7 @@ internal class DesktopControls(private val context: Context, private val send: (
                 setForceShowIcon(true)
                 val rates = menu.addSubMenu(R.string.desktop_frame_rate)
                 rates.item.setIcon(R.drawable.ic_frame_rate)
-                for (rate in listOf(10, 20, 30)) {
+                for (rate in listOf(15, 30, 60)) {
                     rates.add(1, 200 + rate, rate, "$rate FPS").apply { isCheckable = true; isChecked = rate == fps }
                 }
                 rates.setGroupCheckable(1, true, true)
@@ -105,7 +105,7 @@ internal class DesktopControls(private val context: Context, private val send: (
                     .setIcon(if (scrolling) R.drawable.ic_pan else R.drawable.ic_scroll).isEnabled = connected
                 for ((id, label) in listOf(53 to "Esc", 48 to "Tab", 51 to "⌫", 36 to "Enter")) menu.add(0, id, id, label).setIcon(R.drawable.ic_desktop_keyboard).apply { isEnabled = connected }
                 com.termbridge.android.ui.MenuAppearance.apply(context, menu)
-                setOnMenuItemClickListener { item -> when (item.itemId) { 210, 220, 230 -> send("fps", item.itemId - 200); 103 -> send("forgetCredentials", null); 100, 101, 102 -> send("backend", listOf("auto", "native", "system")[item.itemId - 100]); 1 -> send("scrollMode", null); else -> send("key", item.itemId) }; true }; show()
+                setOnMenuItemClickListener { item -> when (item.itemId) { 215, 230, 260 -> send("fps", item.itemId - 200); 103 -> send("forgetCredentials", null); 100, 101, 102 -> send("backend", listOf("auto", "native", "system")[item.itemId - 100]); 1 -> send("scrollMode", null); else -> send("key", item.itemId) }; true }; show()
             }
         }
         update(JSONObject())
@@ -121,7 +121,8 @@ internal class DesktopControls(private val context: Context, private val send: (
         }
     }
     fun update(state: JSONObject) {
-        fps = state.optInt("fps", 10)
+        val rawFps = state.optInt("fps", 60)
+        fps = if (rawFps in listOf(15, 30, 60)) rawFps else 60
         backend = state.optString("backend", "auto")
         connected = state.optBoolean("connected"); scrolling = state.optBoolean("scroll", true)
         selectedDisplay = state.optInt("displayId")

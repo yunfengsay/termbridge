@@ -47,6 +47,32 @@ test('crashed helper fails a possibly delivered operation; closed service cannot
   assert.equal((await desktop.request('press')).ok, false);
 });
 
+test('binary video frames interleaved with JSON replies parse cleanly without base64 overhead', async (t) => {
+  const binFixture = `
+const readline = require('node:readline');
+readline.createInterface({input: process.stdin}).on('line', line => {
+  const msg = JSON.parse(line);
+  if (msg.op === 'start') {
+    const payload = Buffer.from([1, 2, 3, 0, 0, 1, 5, 0, 2, 208, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0xde, 0xad, 0xbe, 0xef]);
+    const header = Buffer.alloc(5);
+    header[0] = 0x00;
+    header.writeUInt32BE(payload.length, 1);
+    process.stdout.write(Buffer.concat([header, payload]));
+  }
+  console.log(JSON.stringify({id: msg.id, ok: true, data: {op: msg.op}}));
+});`;
+  const desktop = new NativeDesktop({ executable: process.execPath, args: ['-e', binFixture] });
+  t.after(() => desktop.close());
+  const frames: Buffer[] = [];
+  desktop.onBinaryFrame = frame => frames.push(frame);
+  const res = await desktop.request('start', { mode: 'video', codec: 'hevc' });
+  assert.equal(res.ok, true);
+  assert.equal(frames.length, 1);
+  assert.equal(frames[0][0], 1);
+  assert.equal(frames[0][1], 2);
+  assert.equal(frames[0].subarray(22).toString('hex'), 'deadbeef');
+});
+
 test('local socket allowlist excludes streaming lifecycle and arbitrary commands', () => {
   assert.equal(isLocalScreenOperation('screen.capture'), true);
   assert.equal(isLocalScreenOperation('screen.press'), true);

@@ -27,6 +27,7 @@ export class NativeDesktop {
   private idle: NodeJS.Timeout | undefined;
   private streaming = false;
   onEvent?: (event: DesktopEvent) => void;
+  onBinaryFrame?: (frame: Buffer) => void;
 
   constructor(private readonly options: { executable?: string; args?: string[]; timeoutMs?: number; idleMs?: number } = {}) {}
 
@@ -44,8 +45,19 @@ export class NativeDesktop {
       if (this.child !== child) return;
       buffered = Buffer.concat([buffered, chunk]);
       if (buffered.length > 24 * 1024 * 1024) { void this.retire('Desktop helper output exceeded limit'); return; }
-      let newline: number;
-      while ((newline = buffered.indexOf(10)) >= 0) {
+      while (buffered.length > 0) {
+        if (buffered[0] === 0x00) {
+          if (buffered.length < 5) break;
+          const length = buffered.readUInt32BE(1);
+          if (length === 0 || length > 8 * 1024 * 1024) { void this.retire('Invalid desktop binary frame length'); return; }
+          if (buffered.length < 5 + length) break;
+          const frame = Buffer.from(buffered.subarray(5, 5 + length));
+          buffered = buffered.subarray(5 + length);
+          this.onBinaryFrame?.(frame);
+          continue;
+        }
+        const newline = buffered.indexOf(10);
+        if (newline < 0) break;
         const line = buffered.subarray(0, newline).toString('utf8');
         buffered = buffered.subarray(newline + 1);
         try {
@@ -81,7 +93,7 @@ export class NativeDesktop {
     if (this.closed) return { ok: false, error: 'Desktop service is closed' };
     if (this.closing) await this.closing;
     if (this.closed) return { ok: false, error: 'Desktop service is closed' };
-    if (!screenOperations.has(op) && !['start', 'stop', 'ack'].includes(op)) return { ok: false, error: 'Unsupported desktop operation' };
+    if (!screenOperations.has(op) && !['start', 'stop', 'ack', 'bitrate', 'keyframe', 'fps', 'resize'].includes(op)) return { ok: false, error: 'Unsupported desktop operation' };
     if (this.pending.size >= 48) return { ok: false, error: 'Desktop command queue is full' };
     let child: ChildProcessWithoutNullStreams;
     try { child = this.launch(); } catch (error) { return { ok: false, error: (error as Error).message }; }

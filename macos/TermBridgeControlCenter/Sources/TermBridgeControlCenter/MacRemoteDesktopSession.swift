@@ -13,7 +13,7 @@ final class MacRemoteDesktopSession: NSObject, ObservableObject, WKNavigationDel
     @Published private(set) var retry = false
     @Published private(set) var displays: [Display] = []
     @Published private(set) var displayID = 0
-    @Published private(set) var fps = 10
+    @Published private(set) var fps = 60
     @Published private(set) var zoom = 100
     @Published private(set) var backend = "auto"
     @Published var needsLogin = false
@@ -56,7 +56,9 @@ final class MacRemoteDesktopSession: NSObject, ObservableObject, WKNavigationDel
 
     func configureAppearance(dark: Bool) {
         guard loaded, !closed else { return }
-        evaluate("configure", ["nativeControls": true, "fps": UserDefaults.standard.integer(forKey: "desktopFrameRate"),
+        let savedFPS = UserDefaults.standard.integer(forKey: "desktopFrameRate")
+        let initialFPS = [15, 30, 60].contains(savedFPS) ? savedFPS : 60
+        evaluate("configure", ["nativeControls": true, "fps": initialFPS,
             "appearance": dark ? "dark" : "light", "background": dark ? "#111111" : "#F5F5F5",
             "foreground": dark ? "#EEEEEE" : "#1D1D1F", "muted": dark ? "#AAAAAA" : "#686868", "accent": "#007AFF"])
     }
@@ -86,7 +88,7 @@ final class MacRemoteDesktopSession: NSObject, ObservableObject, WKNavigationDel
     func send(_ action: String, _ value: Any? = nil) {
         guard !closed else { return }
         if action == "reconnect" { connect(); return }
-        if action == "fps", let value = value as? Int, [10, 20, 30].contains(value) {
+        if action == "fps", let value = value as? Int, [15, 30, 60].contains(value) {
             UserDefaults.standard.set(value, forKey: "desktopFrameRate")
         }
         var message: [String: Any] = ["action": action]
@@ -135,7 +137,7 @@ final class MacRemoteDesktopSession: NSObject, ObservableObject, WKNavigationDel
             retry = fields["retry"] as? Bool ?? false
             status = fields["status"] as? String ?? ""
             backend = fields["backend"] as? String ?? "auto"
-            fps = fields["fps"] as? Int ?? 10; zoom = fields["zoom"] as? Int ?? 100
+            fps = fields["fps"] as? Int ?? 60; zoom = fields["zoom"] as? Int ?? 100
             displayID = fields["displayId"] as? Int ?? 0
             displays = (fields["displays"] as? [[String: Any]] ?? []).compactMap {
                 guard let id = $0["id"] as? Int, let name = $0["name"] as? String else { return nil }

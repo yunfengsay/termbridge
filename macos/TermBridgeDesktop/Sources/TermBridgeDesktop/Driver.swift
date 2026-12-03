@@ -4,11 +4,27 @@ import Foundation
 
 final class DesktopOutput: @unchecked Sendable {
     private let lock = NSLock()
+
     func write(_ value: [String: Any]) {
         guard JSONSerialization.isValidJSONObject(value), var data = try? JSONSerialization.data(withJSONObject: value) else { return }
         data.append(10)
         lock.lock(); defer { lock.unlock() }
         try? FileHandle.standardOutput.write(contentsOf: data)
+    }
+
+    /// Writes a length-prefixed binary frame: [0x00, uint32BE length, payload].
+    /// Valid JSON lines always start with '{' (0x7B), never 0x00, keeping framing unambiguous.
+    func writeBinary(_ payload: Data) {
+        var header = Data(capacity: 5)
+        let len = UInt32(clamping: payload.count)
+        header.append(0x00)
+        header.append(UInt8((len >> 24) & 0xFF))
+        header.append(UInt8((len >> 16) & 0xFF))
+        header.append(UInt8((len >> 8) & 0xFF))
+        header.append(UInt8(len & 0xFF))
+        lock.lock(); defer { lock.unlock() }
+        try? FileHandle.standardOutput.write(contentsOf: header)
+        try? FileHandle.standardOutput.write(contentsOf: payload)
     }
 }
 
@@ -36,7 +52,9 @@ final class DesktopOutput: @unchecked Sendable {
             switch op {
             case "status":
                 data = ["platform": "darwin", "screenRecording": CGPreflightScreenCaptureAccess(),
-                        "accessibility": AXIsProcessTrusted(), "displays": capture.displays()]
+                        "accessibility": AXIsProcessTrusted(), "screenLocked": capture.isScreenLocked(),
+                        "videoCodecs": HardwareVideoEncoder.supportedCodecNames(),
+                        "displays": capture.displays()]
             case "permissions":
                 input.release()
                 let kind = message["kind"] as? String ?? ""
@@ -51,9 +69,33 @@ final class DesktopOutput: @unchecked Sendable {
             case "capture": data = try await capture.snapshot(displayID: displayID, maxWidth: width)
             case "start":
                 input.release()
-                let fps = Int(try finiteNumber(message["fps"] ?? 12, name: "fps", range: 1...30))
-                data = try await capture.start(displayID: displayID, maxWidth: width, fps: fps, emit: output.write)
+                let fps = Int(try finiteNumber(message["fps"] ?? 12, name: "fps", range: 1...60))
+                let mode = (message["mode"] as? String == "video") ? "video" : "jpeg"
+                let codec = DesktopVideoCodec.parse(message["codec"] as? String)
+                let bitrate = try integerNumber(message["bitrate"] ?? 4_000_000, name: "bitrate", range: 500_000...20_000_000)
+                data = try await capture.start(
+                    displayID: displayID,
+                    maxWidth: width,
+                    fps: fps,
+                    mode: mode,
+                    codec: codec,
+                    bitrate: bitrate,
+                    emit: output.write,
+                    emitBinary: { [output] data in output.writeBinary(data) }
+                )
             case "ack": capture.acknowledge(message["generation"] as? Int ?? -1)
+            case "bitrate":
+                let bps = try integerNumber(message["bitrate"] ?? 4_000_000, name: "bitrate", range: 500_000...20_000_000)
+                capture.updateBitrate(bps)
+                data = ["bitrate": bps]
+            case "keyframe":
+                capture.requestKeyframe()
+                data = ["requested": true]
+            case "fps":
+                let fps = Int(try finiteNumber(message["fps"] ?? 30, name: "fps", range: 1...60))
+                data = try await capture.updateFPS(fps)
+            case "resize":
+                data = try await capture.updateMaxWidth(width)
             case "stop": input.release(); await capture.stop()
             case "release": input.release()
             case "pointer":

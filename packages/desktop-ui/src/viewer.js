@@ -1,16 +1,26 @@
 import RFB from './streamingRfb.js';
 import { desktopGeometry, sourcePoint, zoomAround } from './geometry.js';
 import { DesktopRequests } from './rfbRequests.js';
+import { DesktopVideoPlayer, detectHardwareVideoCodecs, mapDomKeyToMacKeyCode } from './videoPlayer.js';
 import { openDesktop } from '../../protocol/src/desktopCrypto.ts';
 
 const $ = id => document.getElementById(id);
 const viewport = $('viewport'), screen = $('screen'), touch = $('touch');
-let viewportTimer, geometry;
+let viewportTimer, resizeTimer, geometry;
 let active, serial = 0, width = 1280, height = 720, zoom = 1, panX = 0, panY = 0;
 let attention, backend = 'native', preferredBackend = 'auto', lastPoint = { x: 0, y: 0 };
-let frameRate = 10;
-let dragMode = false, scrollMode = true, mouseMask = 0;
+let frameRate = 60;
+let dragMode = false, scrollMode = true, mouseMask = 0, videoButtons = 0;
+let videoMoveRaf = 0, pendingVideoMove = null;
 let connected = false, retry = false, displays = [], nativeControls = false, uiQueued = false, lastState;
+
+function desiredMaxWidth() {
+  const vw = viewport.clientWidth || 1280, vh = viewport.clientHeight || 720;
+  const dpr = Math.min(2, window.devicePixelRatio || 1);
+  const target = Math.round(Math.max(vw, vh) * dpr);
+  return Math.max(960, Math.min(2560, target & ~1));
+}
+
 function publish() {
   // Native lifecycle/error state must not wait for a visible animation frame.
   // WebKit suspends rAF for an occluded window, including a locked local Mac.
@@ -18,7 +28,7 @@ function publish() {
   uiQueued = true;
   Promise.resolve().then(() => { uiQueued = false; const state = { t: 'desktop_state', connected: connected && active?.frameReady === true, retry,
     status: $('status').textContent, backend: preferredBackend, displays, displayId: active?.displayId ?? displays[0]?.id ?? 0,
-    fps: frameRate, zoom: Math.round(zoom * 100), drag: dragMode, scroll: scrollMode };
+    fps: frameRate, zoom: Math.round(zoom * 100), drag: dragMode, scroll: scrollMode, video: active?.videoMode === true, codec: active?.videoCodec || '' };
     const serialized = JSON.stringify(state); if (serialized !== lastState) { lastState = serialized; native(state); }
   });
 }
@@ -50,6 +60,18 @@ function layout() {
     if (key !== session.viewportKey) {
       clearTimeout(viewportTimer);
       viewportTimer = setTimeout(() => { if (active === session && connected) session.requests.refresh(); }, 80);
+    }
+  }
+  if (connected && session?.videoMode) {
+    const nextMaxW = desiredMaxWidth();
+    if (Math.abs(nextMaxW - (session.requestedMaxWidth || 0)) >= 128) {
+      clearTimeout(resizeTimer);
+      resizeTimer = setTimeout(() => {
+        if (active === session && connected && session.videoMode) {
+          session.requestedMaxWidth = nextMaxW;
+          command('resize', { maxWidth: nextMaxW });
+        }
+      }, 250);
     }
   }
 }
@@ -87,19 +109,57 @@ function command(op, args = {}) {
   }
   send(1, new TextEncoder().encode(JSON.stringify({ ...args, op })));
 }
-function rawPointer(p, mask) { if (!connected) return; send(0, new Uint8Array([5, mask, p.x >> 8, p.x & 255, p.y >> 8, p.y & 255])); }
+function flushVideoMove() {
+  videoMoveRaf = 0;
+  const move = pendingVideoMove;
+  pendingVideoMove = null;
+  if (!move || !connected || !active?.videoMode) return;
+  command('pointer', { action: 'move', x: move.x, y: move.y });
+}
+function sendVideoPointer(p, mask) {
+  if (!connected || !active?.videoMode) return;
+  const nx = Math.max(0, Math.min(1, p.x / Math.max(1, width - 1)));
+  const ny = Math.max(0, Math.min(1, p.y / Math.max(1, height - 1)));
+  const changed = mask !== videoButtons;
+  if (!changed) {
+    pendingVideoMove = { x: nx, y: ny };
+    if (!videoMoveRaf) videoMoveRaf = requestAnimationFrame(flushVideoMove);
+    return;
+  }
+  if (videoMoveRaf) { cancelAnimationFrame(videoMoveRaf); videoMoveRaf = 0; }
+  pendingVideoMove = null;
+  command('pointer', { action: 'move', x: nx, y: ny });
+  for (const [bit, button] of [[1, 0], [2, 2], [4, 1]]) {
+    if ((mask & bit) !== (videoButtons & bit)) {
+      command('pointer', { action: (mask & bit) ? 'down' : 'up', x: nx, y: ny, button });
+    }
+  }
+  videoButtons = mask;
+}
+function rawPointer(p, mask) {
+  if (!connected) return;
+  if (active?.videoMode) { sendVideoPointer(p, mask); return; }
+  send(0, new Uint8Array([5, mask, p.x >> 8, p.x & 255, p.y >> 8, p.y & 255]));
+}
 function pointer(x, y, mask = mouseMask) {
   const p = point(x, y, mouseMask !== 0); if (!p) { if (!mask) rawPointer(lastPoint, 0); return; } lastPoint = p; rawPointer(p, mask);
 }
 function click(x, y, right = false) { pointer(x, y, right ? 4 : 1); pointer(x, y, 0); }
-function release() { mouseMask = 0; clearTimeout(hold); fingers.clear(); gesture = undefined; command('release'); }
+function release() {
+  mouseMask = 0; videoButtons = 0; pendingVideoMove = null;
+  if (videoMoveRaf) { cancelAnimationFrame(videoMoveRaf); videoMoveRaf = 0; }
+  clearTimeout(hold); fingers.clear(); gesture = undefined; command('release');
+}
 function stop(reason = '连接已结束') {
-  const session = active; active = undefined; serial++; clearTimeout(viewportTimer);
-  mouseMask = 0; clearTimeout(hold); fingers.clear(); gesture = undefined;
+  const session = active; active = undefined; serial++; clearTimeout(viewportTimer); clearTimeout(resizeTimer);
+  mouseMask = 0; videoButtons = 0; pendingVideoMove = null;
+  if (videoMoveRaf) { cancelAnimationFrame(videoMoveRaf); videoMoveRaf = 0; }
+  clearTimeout(hold); fingers.clear(); gesture = undefined;
   attention = undefined; $('highlight').hidden = true;
   if (session) {
     native({ t: 'desktop_auth', requestId: session.handshake?.open.id, state: 'closed' });
-    session.closed = true; session.requests?.close(); clearTimeout(session.loginTimer); clearTimeout(session.frameTimeout); clearInterval(session.framePoll);
+    session.closed = true; session.requests?.close(); session.videoPlayer?.close();
+    clearTimeout(session.loginTimer); clearTimeout(session.frameTimeout); clearInterval(session.framePoll);
     clearInterval(session.heartbeat); clearTimeout(session.handshakeTimer); session.cipher?.close();
     session.channel.readyState = 3; session.rfb?.disconnect();
   }
@@ -112,6 +172,35 @@ const createChannel = () => ({
     catch { command('close'); stop('桌面输入协议不兼容，请更新 Host 后重新连接'); }
   }, close() { this.readyState = 3; },
 });
+function ensureRfb(session) {
+  if (session.rfb || session.videoMode || session.closed) return;
+  session.rfb = new RFB(screen, session.channel, {});
+  session.rfb.onDesktopInit = (frameWidth, frameHeight) => {
+    if (active !== session || !session.streaming) return;
+    width = frameWidth; height = frameHeight; layout();
+    if (backend === 'system') command('stream', { width, height });
+    session.requests = new DesktopRequests(bytes => send(0, bytes), () => geometry.rect, backend === 'system', rect => {
+      const key = JSON.stringify(rect);
+      if (key !== session.viewportKey) { session.viewportKey = key; command('viewport', rect); }
+    }, Math.min(30, frameRate));
+  };
+  session.rfb.onDesktopFrame = () => { if (active === session) session.requests?.rendered(); };
+  session.rfb.background = 'transparent';
+  session.rfb.scaleViewport = false; session.rfb.clipViewport = false; session.rfb.resizeSession = false;
+  session.rfb.addEventListener('credentialsrequired', e => {
+    if (active !== session) return;
+    status('请登录 Mac 屏幕共享');
+    native({ t: 'desktop_credentials', requestId: session.handshake.open.id, username: e.detail.types.includes('username') });
+  });
+  session.rfb.addEventListener('securityfailure', () => {
+    if (active !== session) return;
+    native({ t: 'desktop_auth', requestId: session.handshake.open.id, state: 'rejected' });
+    command('close'); stop('Mac 屏幕共享登录失败，请核对 Mac 账户及共享访问权限，再点重新连接。');
+  });
+  session.rfb.addEventListener('connect', () => { if (active !== session) return; clearTimeout(session.loginTimer);
+    native({ t: 'desktop_auth', requestId: session.handshake.open.id, state: 'authenticated' }); connected = true; retry = false; syncFramebuffer(); awaitFirstFrame(session); });
+  session.rfb.addEventListener('disconnect', () => { if (active === session) stop('桌面连接已结束'); });
+}
 function frameProgress(session, length = 0) {
   if (!connected || session.frameReady) return;
   session.frameBytes = (session.frameBytes || 0) + length;
@@ -127,6 +216,7 @@ function frameProgress(session, length = 0) {
 }
 function awaitFirstFrame(session) {
   frameProgress(session);
+  if (session.videoMode) return;
   session.framePoll = setInterval(() => {
     if (active !== session) return;
     const canvas = screen.querySelector('canvas');
@@ -139,10 +229,48 @@ function awaitFirstFrame(session) {
     status(attention?.title || '已连接');
   }, 250);
 }
+function startVideoPlayer(session, codecName) {
+  session.videoMode = true;
+  session.videoCodec = codecName || 'h264';
+  if (session.rfb) { try { session.rfb.disconnect(); } catch {} session.rfb = undefined; }
+  connected = true; retry = false;
+  native({ t: 'desktop_auth', requestId: session.handshake.open.id, state: 'authenticated' });
+  session.videoPlayer = new DesktopVideoPlayer(screen, {
+    onFirstFrame(w, h, codec) {
+      if (active !== session) return;
+      if (w > 0 && h > 0) { width = w; height = h; layout(); }
+      session.frameReady = true;
+      clearTimeout(session.frameTimeout);
+      status(attention?.title || `已连接 · ${codec || session.videoCodec.toUpperCase()}`);
+    },
+    onResize(w, h) {
+      if (active !== session || (w === width && h === height)) return;
+      width = w; height = h; layout();
+    },
+    onRequestKeyframe() {
+      if (active === session && connected && session.videoMode) command('keyframe');
+    },
+    onStats({ codec, fps }) {
+      if (active !== session || !connected || !session.frameReady || attention?.title) return;
+      const label = fps > 0 ? `已连接 · ${codec} · ${fps} FPS` : `已连接 · ${codec}`;
+      if ($('status').textContent !== label) status(label);
+    },
+  });
+  awaitFirstFrame(session);
+}
 function event(message) {
-  if (message.event === 'backend') { backend = message.mode; if (active) { active.streaming = message.streaming === 1; active.flowControl = message.flowControl === 1; } }
-  else if (message.event === 'display') { attention = undefined; $('highlight').hidden = true; width = message.width; height = message.height; zoom = 1; panX = panY = 0; layout(); }
-  else if (message.event === 'displays') {
+  if (message.event === 'backend') {
+    backend = message.mode;
+    if (active) {
+      active.streaming = message.streaming === 1;
+      active.flowControl = message.flowControl === 1;
+      if (message.video === 1) startVideoPlayer(active, message.codec);
+      else ensureRfb(active);
+    }
+  } else if (message.event === 'display') {
+    attention = undefined; $('highlight').hidden = true;
+    width = message.width; height = message.height; zoom = 1; panX = panY = 0; layout();
+  } else if (message.event === 'displays') {
     displays = message.displays ?? [];
     $('displays').replaceChildren(...displays.map(display => {
       const option = document.createElement('option'); option.value = String(display.id); option.textContent = display.name;
@@ -167,7 +295,7 @@ function focusRegion(message) {
 }
 window.Desktop = {
   configure(options) {
-    if ([10, 20, 30].includes(options.fps)) setFrameRate(options.fps);
+    if ([10, 15, 20, 30, 60].includes(options.fps)) setFrameRate(options.fps);
     nativeControls = options.nativeControls === true;
     document.body.classList.toggle('native-controls', nativeControls);
     for (const key of ['background', 'foreground', 'muted', 'accent']) {
@@ -237,39 +365,30 @@ window.Desktop = {
         if (session.cipher) throw new Error('Duplicate desktop handshake');
         session.cipher = await session.handshake.finish(message);
         if (active !== session) { session.cipher.close(); return; }
-        session.rfb = new RFB(screen, session.channel, {});
-        session.rfb.onDesktopInit = (frameWidth, frameHeight) => {
-          if (active !== session || !session.streaming) return;
-          width = frameWidth; height = frameHeight; layout();
-          if (backend === 'system') command('stream', { width, height });
-          session.requests = new DesktopRequests(bytes => send(0, bytes), () => geometry.rect, backend === 'system', rect => {
-            const key = JSON.stringify(rect);
-            if (key !== session.viewportKey) { session.viewportKey = key; command('viewport', rect); }
-          }, frameRate);
-        };
-        session.rfb.onDesktopFrame = () => { if (active === session) session.requests?.rendered(); };
-        session.rfb.background = 'transparent';
-        session.rfb.scaleViewport = false; session.rfb.clipViewport = false; session.rfb.resizeSession = false;
-        session.rfb.addEventListener('credentialsrequired', e => {
-          if (active !== session) return;
-          status('请登录 Mac 屏幕共享');
-          native({ t: 'desktop_credentials', requestId: session.handshake.open.id, username: e.detail.types.includes('username') });
+        const videoCodecs = await detectHardwareVideoCodecs();
+        if (active !== session || session.closed) return;
+        const maxWidth = desiredMaxWidth();
+        session.requestedMaxWidth = maxWidth;
+        command('start', {
+          backend: preferredBackend,
+          streaming: 1,
+          flowControl: 1,
+          ...(videoCodecs.length ? { video: videoCodecs, fps: frameRate, maxWidth } : {}),
         });
-        session.rfb.addEventListener('securityfailure', () => {
-          if (active !== session) return;
-          native({ t: 'desktop_auth', requestId: session.handshake.open.id, state: 'rejected' });
-          command('close'); stop('Mac 屏幕共享登录失败，请核对 Mac 账户及共享访问权限，再点重新连接。');
-        });
-        session.rfb.addEventListener('connect', () => { if (active !== session) return; clearTimeout(session.loginTimer);
-          native({ t: 'desktop_auth', requestId: session.handshake.open.id, state: 'authenticated' }); connected = true; retry = false; syncFramebuffer(); awaitFirstFrame(session); });
-        session.rfb.addEventListener('disconnect', () => { if (active === session) stop('桌面连接已结束'); });
-        command('start', { backend: preferredBackend, streaming: 1, flowControl: 1 }); session.heartbeat = setInterval(() => command('ping'), 7000);
+        session.heartbeat = setInterval(() => command('ping'), 7000);
       } else if (message.t === 'desktop_data') {
         const bytes = await session.cipher.open(message);
         if (active !== session) return;
-        if (bytes[0] === 0) { frameProgress(session, bytes.length - 1); session.channel.onmessage?.({ data: bytes.slice(1).buffer }); }
-        else if (bytes[0] === 1) event(JSON.parse(new TextDecoder().decode(bytes.subarray(1))));
-        else throw new Error('Invalid desktop packet');
+        if (bytes[0] === 0) {
+          ensureRfb(session);
+          frameProgress(session, bytes.length - 1);
+          session.channel.onmessage?.({ data: bytes.slice(1).buffer });
+        } else if (bytes[0] === 1) {
+          event(JSON.parse(new TextDecoder().decode(bytes.subarray(1))));
+        } else if (bytes[0] === 2) {
+          frameProgress(session, bytes.length - 1);
+          session.videoPlayer?.pushChunk(bytes.subarray(1));
+        } else throw new Error('Invalid desktop packet');
         if (active === session && session.flowControl) command('ack', { sequence: message.sequence });
       }
     }).catch(() => { if (active === session) stop('桌面连接校验失败，请重新连接'); });
@@ -279,8 +398,11 @@ window.Desktop = {
 };
 
 function setFrameRate(value) {
-  if (![10, 20, 30].includes(value)) return;
-  frameRate = value; active?.requests?.setFrameRate(value); $('fps').value = String(value); publish();
+  if (![10, 15, 20, 30, 60].includes(value)) return;
+  frameRate = value;
+  active?.requests?.setFrameRate(Math.min(30, value));
+  if (connected && active?.videoMode) command('fps', { fps: value });
+  $('fps').value = String(value); publish();
 }
 $('fps').onchange = () => setFrameRate(Number($('fps').value));
 
@@ -297,6 +419,18 @@ for (const [id, code] of [['escape', 53], ['enter', 36], ['tab', 48], ['backspac
 $('reconnect').onclick = () => native({ t: 'desktop_reconnect' });
 window.addEventListener('resize', layout);
 window.addEventListener('blur', release);
+function handleHardwareKey(e, down) {
+  if (!connected || !active?.videoMode) return;
+  const tag = e.target?.tagName;
+  if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+  if (e.isComposing) return;
+  const code = mapDomKeyToMacKeyCode(e.code);
+  if (code === undefined) return;
+  e.preventDefault();
+  command('key', { code, down });
+}
+window.addEventListener('keydown', e => handleHardwareKey(e, true));
+window.addEventListener('keyup', e => handleHardwareKey(e, false));
 // Native Activity/scene lifecycle owns connection teardown. WebView visibility can
 // change temporarily while the keyboard or a system surface is shown.
 document.addEventListener('visibilitychange', () => { if (document.hidden) release(); });
