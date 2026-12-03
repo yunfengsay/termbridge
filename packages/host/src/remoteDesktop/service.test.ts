@@ -352,3 +352,47 @@ test('hardware video mode negotiates HEVC over auto when unlocked, streams kind=
   await eventually(() => systemConnected === 1);
   assert.equal(systemConnected, 1, 'Locked Mac must fall back to System Sharing for lock-screen login');
 });
+
+test('hardware video frames pipeline across WAN RTT without blocking per frame', async t => {
+  const sent: ControlMessage[] = [];
+  let emitVideo: ((frame: Buffer) => void) | undefined;
+  const native = {
+    set onBinaryFrame(fn: ((frame: Buffer) => void) | undefined) { emitVideo = fn; },
+    async request(op: string) {
+      if (op === 'status') return { ok: true, data: { screenRecording: true, screenLocked: false, videoCodecs: ['hevc', 'h264'] } };
+      if (op === 'start') return { ok: true, data: { generation: 1, displayId: 1, width: 1280, height: 720, mode: 'video', codec: 'hevc', fps: 60, bitrate: 2_800_000 } };
+      if (op === 'displays') return { ok: true, data: { displays: [{ id: 1, name: 'Display' }] } };
+      return { ok: true, data: {} };
+    },
+    async close() {}, async reset() {},
+  };
+  const service = new RemoteDesktopService(native, { hostId: 'host', secret: () => secret, send: (_, m) => sent.push(m) });
+  t.after(() => service.close());
+
+  const open = await openDesktop(secret, 'host');
+  service.handle(7, open.open);
+  await eventually(() => sent.some(m => m.t === 'desktop_ready'));
+  const cipher = await open.finish(sent.find(m => m.t === 'desktop_ready') as DesktopReady);
+  const cmd = async (v: object) => service.handle(7, await cipher.seal(Buffer.concat([Buffer.from([1]), Buffer.from(JSON.stringify(v))])));
+  await cmd({ op: 'start', backend: 'native', streaming: 1, flowControl: 1, video: ['hevc'], fps: 60 });
+
+  // Drain initial backend/display/displays control packets before testing cross-frame video pipelining.
+  let cursor = 0;
+  for (let n = 0; n < 4; n++) {
+    await new Promise(r => setTimeout(r, 10));
+    const batch = sent.filter(m => m.t === 'desktop_data').slice(cursor) as DesktopPacket[];
+    cursor += batch.length;
+    for (const p of batch) { await cipher.open(p); await cmd({ op: 'ack', sequence: p.sequence }); }
+  }
+
+  // Emit 6 consecutive video frames BEFORE any ACK comes back (simulating 80ms WAN RTT at 60 FPS!).
+  for (let seq = 1; seq <= 6; seq++) {
+    const body = Buffer.alloc(22 + 4000, seq);
+    body[0] = 1; body[1] = 2; body[2] = seq === 1 ? 3 : 0;
+    body.writeUInt16BE(1, 4); body.writeUInt16BE(1280, 6); body.writeUInt16BE(720, 8);
+    body.writeUInt32BE(seq, 10);
+    emitVideo!(body);
+  }
+  await eventually(() => sent.filter(m => m.t === 'desktop_data').length - cursor === 6);
+  assert.equal(sent.filter(m => m.t === 'desktop_data').length - cursor, 6, 'All 6 P-frames must pipeline immediately without waiting 1 RTT per frame');
+});

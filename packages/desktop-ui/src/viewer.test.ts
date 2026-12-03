@@ -288,6 +288,7 @@ test('viewer negotiates hardware video mode without creating RFB and routes dire
     assert.ok(cmds.some(c => c.op === 'pointer' && c.action === 'down' && c.button === 0));
     assert.ok(cmds.some(c => c.op === 'pointer' && c.action === 'up' && c.button === 0));
     assert.ok(cmds.some(c => c.op === 'fps' && c.fps === 30));
+    f.window.Desktop.disconnected();
   } finally {
     delete (globalThis as any).VideoDecoder;
     delete (globalThis as any).EncodedVideoChunk;

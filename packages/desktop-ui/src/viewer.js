@@ -16,9 +16,11 @@ let connected = false, retry = false, displays = [], nativeControls = false, uiQ
 
 function desiredMaxWidth() {
   const vw = viewport.clientWidth || 1280, vh = viewport.clientHeight || 720;
+  const isPhone = Math.min(vw, vh) < 600;
+  const cap = frameRate <= 15 ? 1280 : (isPhone ? 1440 : 1920);
   const dpr = Math.min(2, window.devicePixelRatio || 1);
   const target = Math.round(Math.max(vw, vh) * dpr);
-  return Math.max(960, Math.min(2560, target & ~1));
+  return Math.max(960, Math.min(cap, target & ~1));
 }
 
 function publish() {
@@ -250,9 +252,10 @@ function startVideoPlayer(session, codecName) {
     onRequestKeyframe() {
       if (active === session && connected && session.videoMode) command('keyframe');
     },
-    onStats({ codec, fps }) {
+    onStats({ codec, fps, kbps }) {
       if (active !== session || !connected || !session.frameReady || attention?.title) return;
-      const label = fps > 0 ? `已连接 · ${codec} · ${fps} FPS` : `已连接 · ${codec}`;
+      const rate = kbps >= 1000 ? `${(kbps / 1000).toFixed(1)} Mbps` : `${Math.round(kbps / 8)} KB/s`;
+      const label = fps > 0 ? `已连接 · ${codec} · ${fps} FPS · ${rate}` : `已连接 · ${codec} · 静止 0 KB/s`;
       if ($('status').textContent !== label) status(label);
     },
   });
@@ -277,7 +280,15 @@ function event(message) {
       if (display.id === active?.displayId) option.selected = true;
       return option;
     }));
-  } else if (message.event === 'error') { connected = false; retry = true; status(message.error || '桌面操作失败'); $('reconnect').hidden = false; }
+  } else if (message.event === 'error') {
+    const errText = message.error || '桌面操作失败';
+    if (active?.videoMode && active.frameReady && /Accessibility permission/i.test(errText)) {
+      // Keep live 60fps video visible while prompting user to grant Accessibility for clicks/keys.
+      status(errText);
+    } else {
+      connected = false; retry = true; status(errText); $('reconnect').hidden = false;
+    }
+  }
   else if (message.event === 'attention') focusRegion(message);
   if (message.event === 'display' && active) { active.displayId = message.displayId; $('displays').value = String(message.displayId); }
   publish();
@@ -401,7 +412,14 @@ function setFrameRate(value) {
   if (![10, 15, 20, 30, 60].includes(value)) return;
   frameRate = value;
   active?.requests?.setFrameRate(Math.min(30, value));
-  if (connected && active?.videoMode) command('fps', { fps: value });
+  if (connected && active?.videoMode) {
+    command('fps', { fps: value });
+    const nextMaxW = desiredMaxWidth();
+    if (nextMaxW !== active.requestedMaxWidth) {
+      active.requestedMaxWidth = nextMaxW;
+      command('resize', { maxWidth: nextMaxW });
+    }
+  }
   $('fps').value = String(value); publish();
 }
 $('fps').onchange = () => setFrameRate(Number($('fps').value));

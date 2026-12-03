@@ -154,13 +154,16 @@ export class DesktopVideoPlayer {
     this.closed = false;
     this.codecName = '';
     this.framesInWindow = 0;
+    this.bytesInWindow = 0;
     this.lastStatsAt = Date.now();
     this.lastKeyframeReqAt = 0;
+    this.statsTimer = setInterval(() => this.emitStats(), 1500);
     this.assembler = new DesktopVideoAssembler(frame => this.handleFrameBytes(frame));
   }
 
   pushChunk(bytes) {
     if (this.closed) return;
+    this.bytesInWindow += bytes.byteLength;
     this.assembler.push(bytes);
   }
 
@@ -267,13 +270,18 @@ export class DesktopVideoPlayer {
       this.firstFrameDelivered = true;
       this.onFirstFrame?.(w, h, this.codecName);
     }
+  }
+
+  emitStats() {
+    if (this.closed || !this.firstFrameDelivered) return;
     const now = Date.now();
-    if (now - this.lastStatsAt >= 1500) {
-      const fps = Math.round((this.framesInWindow * 1000) / Math.max(1, now - this.lastStatsAt));
-      this.framesInWindow = 0;
-      this.lastStatsAt = now;
-      this.onStats?.({ codec: this.codecName, fps });
-    }
+    const dtSec = Math.max(0.2, (now - this.lastStatsAt) / 1000);
+    const fps = Math.round(this.framesInWindow / dtSec);
+    const kbps = Math.round((this.bytesInWindow * 8) / (dtSec * 1000));
+    this.framesInWindow = 0;
+    this.bytesInWindow = 0;
+    this.lastStatsAt = now;
+    this.onStats?.({ codec: this.codecName, fps, kbps });
   }
 
   handleDecodedFrame(frame) {
@@ -303,6 +311,10 @@ export class DesktopVideoPlayer {
 
   close() {
     this.closed = true;
+    if (this.statsTimer) {
+      clearInterval(this.statsTimer);
+      this.statsTimer = 0;
+    }
     if (this.rafId) {
       cancelAnimationFrame(this.rafId);
       this.rafId = 0;

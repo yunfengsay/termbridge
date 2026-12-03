@@ -18,7 +18,7 @@ type Session = {
   videoInFlight: number; videoNeedsKeyframe: boolean; videoKeyframeRequested: boolean;
   videoDrops: number; smoothedRttMs: number; lastAbrAt: number;
   pointerMoveInFlight: boolean; pendingPointerMove?: { x: number; y: number };
-  acks: Map<number, { resolve: () => void; reject: (error: Error) => void; timer: NodeJS.Timeout; sentAt: number }>;
+  acks: Map<number, { resolve: () => void; reject: (error: Error) => void; promise: Promise<void>; timer: NodeJS.Timeout; sentAt: number }>;
 };
 const encoder = new TextEncoder();
 
@@ -36,6 +36,29 @@ function parseRequestedCodecs(raw: unknown): Array<'hevc' | 'h264'> {
 function clampInt(value: unknown, fallback: number, min: number, max: number): number {
   const n = typeof value === 'number' && Number.isFinite(value) ? Math.round(value) : fallback;
   return Math.max(min, Math.min(max, n));
+}
+
+function videoBitrateBounds(codec: 'hevc' | 'h264', fps: number): { initial: number; min: number; max: number } {
+  const h264Factor = codec === 'hevc' ? 1 : 1.3;
+  if (fps <= 15) {
+    return {
+      initial: Math.round(900_000 * h264Factor),
+      min: 400_000,
+      max: Math.round(1_800_000 * h264Factor),
+    };
+  }
+  if (fps <= 30) {
+    return {
+      initial: Math.round(1_800_000 * h264Factor),
+      min: 650_000,
+      max: Math.round(3_600_000 * h264Factor),
+    };
+  }
+  return {
+    initial: Math.round(2_800_000 * h264Factor),
+    min: 900_000,
+    max: Math.round(6_500_000 * h264Factor),
+  };
 }
 
 /** One input owner. Serial queues are bounded; retirement invalidates state before awaiting native teardown. */
@@ -238,7 +261,8 @@ export class RemoteDesktopService {
       const pendingDisplay = this.attentionFor(session)?.displayId;
       const maxWidth = clampInt(command.maxWidth, session.videoMaxWidth ?? 1920, 320, 4096);
       const targetFps = clampInt(command.fps, session.videoFps ?? (useVideo ? 60 : 30), 1, 60);
-      const startBitrate = clampInt(command.bitrate, session.videoBitrate ?? (chosenVideoCodec === 'hevc' ? 4_000_000 : 5_000_000), 500_000, 20_000_000);
+      const bounds = videoBitrateBounds(chosenVideoCodec ?? 'hevc', targetFps);
+      const startBitrate = clampInt(command.bitrate, session.videoBitrate ?? bounds.initial, bounds.min, bounds.max);
 
       const startArgs: Record<string, unknown> = {
         displayId: command.displayId ?? pendingDisplay,
@@ -326,7 +350,10 @@ export class RemoteDesktopService {
       if (command.op === 'fps') {
         const fps = clampInt(command.fps, 60, 1, 60);
         session.videoFps = fps;
+        const bounds = videoBitrateBounds(session.videoCodec ?? 'hevc', fps);
+        session.videoBitrate = bounds.initial;
         void this.native.request('fps', { fps });
+        void this.native.request('bitrate', { bitrate: bounds.initial });
         return;
       }
       if (command.op === 'resize') {
@@ -400,13 +427,13 @@ export class RemoteDesktopService {
       }
     };
 
-    // Shed stale delta frames under congestion so interactive latency never builds up.
-    const congested = session.videoInFlight >= 3 || session.queuedOut > 384 * 1024;
+    // Shed stale delta frames ONLY under real transport congestion (not normal WAN pipelining).
+    const congested = session.acks.size >= 9 || session.videoInFlight >= 8 || session.queuedOut > 512 * 1024;
     if (!isKeyframe && (congested || session.videoNeedsKeyframe)) {
       session.videoDrops++;
       session.videoNeedsKeyframe = true;
       ackNative();
-      if (!session.videoKeyframeRequested && session.videoInFlight <= 1) {
+      if (!session.videoKeyframeRequested && session.acks.size <= 4) {
         session.videoKeyframeRequested = true;
         void this.native.request('keyframe');
       }
@@ -428,7 +455,7 @@ export class RemoteDesktopService {
       if (this.session !== session) return;
       session.videoInFlight = Math.max(0, session.videoInFlight - 1);
       ackNative();
-      if (session.videoNeedsKeyframe && !session.videoKeyframeRequested && session.videoInFlight <= 1) {
+      if (session.videoNeedsKeyframe && !session.videoKeyframeRequested && session.acks.size <= 4) {
         session.videoKeyframeRequested = true;
         void this.native.request('keyframe');
       }
@@ -439,16 +466,15 @@ export class RemoteDesktopService {
     const now = Date.now();
     if (now - session.lastAbrAt < 1200 || !session.videoBitrate) return;
     session.lastAbrAt = now;
-    const maxBitrate = session.videoCodec === 'hevc' ? 8_000_000 : 12_000_000;
-    const minBitrate = 800_000;
+    const bounds = videoBitrateBounds(session.videoCodec ?? 'hevc', session.videoFps ?? 60);
     let next = session.videoBitrate;
     if (session.videoDrops > 0 || session.smoothedRttMs > 180) {
-      next = Math.max(minBitrate, Math.round(session.videoBitrate * 0.72));
-    } else if (session.smoothedRttMs < 75 && session.videoInFlight <= 1 && session.videoBitrate < maxBitrate) {
-      next = Math.min(maxBitrate, Math.round(session.videoBitrate * 1.18));
+      next = Math.max(bounds.min, Math.round(session.videoBitrate * 0.72));
+    } else if (session.smoothedRttMs < 80 && session.acks.size <= 4 && session.videoBitrate < bounds.max) {
+      next = Math.min(bounds.max, Math.round(session.videoBitrate * 1.15));
     }
     session.videoDrops = 0;
-    if (Math.abs(next - session.videoBitrate) >= 150_000) {
+    if (Math.abs(next - session.videoBitrate) >= 120_000) {
       session.videoBitrate = next;
       void this.native.request('bitrate', { bitrate: next });
     }
@@ -509,27 +535,40 @@ export class RemoteDesktopService {
     if (this.session !== session) return Promise.resolve();
     if (session.queuedOut + data.length > 8 * 1024 * 1024) { this.drop(session.clientId, 'Desktop viewer is too slow'); return Promise.resolve(); }
     session.queuedOut += data.length;
+    const isVideoFrame = (kind === 2);
+    const maxWindow = isVideoFrame ? 12 : 8;
     session.send = session.send.then(async () => {
       const pending: Promise<void>[] = [];
       for (let offset = 0; offset < data.length; offset += 65535) {
         if (this.session !== session) return;
+        // Cross-frame sliding window: only stall when unacknowledged packets fill the window,
+        // so tiny H.264/HEVC P-frames pipeline continuously at 60 FPS even across 80-120 ms WAN RTTs.
+        while (session.flowControl && session.acks.size >= maxWindow) {
+          const oldest = session.acks.values().next().value;
+          if (!oldest) break;
+          await oldest.promise;
+          if (this.session !== session) return;
+        }
         const payload = new Uint8Array(Math.min(65535, data.length - offset) + 1); payload[0] = kind; payload.set(data.subarray(offset, offset + 65535), 1);
         const packet = await session.cipher.seal(payload);
         if (this.session === session) {
           const sentAt = Date.now();
-          const acknowledged = session.flowControl ? new Promise<void>((resolve, reject) => {
-            const timer = setTimeout(() => { session.acks.delete(packet.sequence); reject(new Error('Desktop viewer stalled')); }, 15_000); timer.unref();
-            session.acks.set(packet.sequence, { resolve, reject, timer, sentAt });
-          }) : Promise.resolve();
-          // Keep writes ordered, but pipeline up to eight encrypted fragments
-          // (512 KiB). Waiting per fragment multiplies WAN RTT by frame size.
-          void acknowledged.catch(() => {});
+          let acknowledged: Promise<void> = Promise.resolve();
+          if (session.flowControl) {
+            let resolveAck!: () => void;
+            let rejectAck!: (error: Error) => void;
+            acknowledged = new Promise<void>((resolve, reject) => { resolveAck = resolve; rejectAck = reject; });
+            void acknowledged.catch(() => {});
+            const timer = setTimeout(() => { session.acks.delete(packet.sequence); rejectAck(new Error('Desktop viewer stalled')); }, 15_000); timer.unref();
+            session.acks.set(packet.sequence, { resolve: resolveAck, reject: rejectAck, promise: acknowledged, timer, sentAt });
+          }
           pending.push(acknowledged);
           await (this.options.sendData ? this.options.sendData(session.clientId, packet) : this.options.send(session.clientId, packet));
-          if (pending.length >= 8) await pending.shift();
+          if (!isVideoFrame && pending.length >= 8) await pending.shift();
         }
       }
-      await Promise.all(pending);
+      // RFB/JSON preserves per-message drain semantics; hardware video frames stay pipelined across frames!
+      if (!isVideoFrame) await Promise.all(pending);
     }).catch(() => { if (this.session === session) this.drop(session.clientId, 'Desktop transport failed'); }).finally(() => { session.queuedOut -= data.length; });
     return session.send;
   }
