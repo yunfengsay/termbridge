@@ -88,6 +88,9 @@ final class DesktopOutput: @unchecked Sendable {
                 let bps = try integerNumber(message["bitrate"] ?? 4_000_000, name: "bitrate", range: 500_000...20_000_000)
                 capture.updateBitrate(bps)
                 data = ["bitrate": bps]
+            case "codec":
+                let codec = DesktopVideoCodec.parse(message["codec"] as? String)
+                data = try capture.switchCodec(codec)
             case "keyframe":
                 capture.requestKeyframe()
                 data = ["requested": true]
@@ -125,7 +128,12 @@ final class DesktopOutput: @unchecked Sendable {
             if !closed { output.write(["id": id, "ok": false, "error": String(describing: error)]) }
         }
     }
-    func close() async { closed = true; input.release(); await capture.stop() }
+    func close() async {
+        guard !closed else { return }
+        closed = true
+        input.release()
+        await capture.stop(timeoutMs: 350)
+    }
 }
 
 @main struct TermBridgeDesktopMain {
@@ -145,7 +153,7 @@ final class DesktopOutput: @unchecked Sendable {
                     }
                 }
                 // EOF must release input even when the current capture request is suspended.
-                Task { await driver.close() }
+                Task { @MainActor in driver.input.release() }
                 continuation.finish()
             }
         }
@@ -157,5 +165,6 @@ final class DesktopOutput: @unchecked Sendable {
             await driver.handle(message)
         }
         await driver.close()
+        exit(0)
     }
 }

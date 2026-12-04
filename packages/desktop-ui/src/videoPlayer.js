@@ -130,11 +130,12 @@ export function parseVideoFrame(bytes) {
 
 /** Hardware WebCodecs decoder + latest-frame GPU canvas presenter with automatic IDR recovery. */
 export class DesktopVideoPlayer {
-  constructor(container, { onFirstFrame, onResize, onRequestKeyframe, onStats } = {}) {
+  constructor(container, { onFirstFrame, onResize, onRequestKeyframe, onCodecFallback, onStats } = {}) {
     this.container = container;
     this.onFirstFrame = onFirstFrame;
     this.onResize = onResize;
     this.onRequestKeyframe = onRequestKeyframe;
+    this.onCodecFallback = onCodecFallback;
     this.onStats = onStats;
     this.canvas = document.createElement('canvas');
     this.canvas.className = 'video-canvas';
@@ -153,6 +154,11 @@ export class DesktopVideoPlayer {
     this.rafId = 0;
     this.closed = false;
     this.codecName = '';
+    this.activeCodec = '';
+    this.preferSoftware = false;
+    this.codecErrors = 0;
+    this.fellBackToH264 = false;
+    this.firstFrameWatchdog = 0;
     this.framesInWindow = 0;
     this.bytesInWindow = 0;
     this.lastStatsAt = Date.now();
@@ -164,7 +170,41 @@ export class DesktopVideoPlayer {
   pushChunk(bytes) {
     if (this.closed) return;
     this.bytesInWindow += bytes.byteLength;
+    if (!this.firstFrameDelivered && !this.firstFrameWatchdog) {
+      this.firstFrameWatchdog = setTimeout(() => {
+        this.firstFrameWatchdog = 0;
+        if (!this.closed && !this.firstFrameDelivered) this.triggerFallback();
+      }, 3500);
+    }
     this.assembler.push(bytes);
+  }
+
+  triggerFallback() {
+    if (this.closed) return;
+    if (this.activeCodec === 'hevc' && !this.fellBackToH264 && this.onCodecFallback) {
+      this.fellBackToH264 = true;
+      this.codecErrors = 0;
+      this.resetDecoder();
+      this.onCodecFallback('h264');
+      return;
+    }
+    if (!this.preferSoftware) {
+      this.preferSoftware = true;
+      this.codecErrors = 0;
+      this.resetDecoder();
+      this.requestKeyframeThrottled();
+    }
+  }
+
+  handleDecoderFailure() {
+    if (this.closed) return;
+    this.codecErrors++;
+    this.resetDecoder();
+    if (this.codecErrors >= 2) {
+      this.triggerFallback();
+      return;
+    }
+    this.requestKeyframeThrottled();
   }
 
   requestKeyframeThrottled() {
@@ -178,11 +218,7 @@ export class DesktopVideoPlayer {
     if (this.decoder && this.decoder.state !== 'closed') return this.decoder;
     this.decoder = new VideoDecoder({
       output: frame => this.handleDecodedFrame(frame),
-      error: () => {
-        if (this.closed) return;
-        this.resetDecoder();
-        this.requestKeyframeThrottled();
-      },
+      error: () => this.handleDecoderFailure(),
     });
     return this.decoder;
   }
@@ -200,10 +236,12 @@ export class DesktopVideoPlayer {
     if (this.closed) return;
     const frame = parseVideoFrame(bytes);
     if (!frame || !frame.sample.byteLength) return;
+    this.activeCodec = frame.codec;
     this.codecName = frame.codec.toUpperCase();
 
     if (frame.hasConfig && frame.codecString && frame.description) {
-      const nextKey = `${frame.codecString}:${frame.width}x${frame.height}:${frame.description.byteLength}`;
+      const accel = this.preferSoftware ? 'no-preference' : 'prefer-hardware';
+      const nextKey = `${frame.codecString}:${frame.width}x${frame.height}:${frame.description.byteLength}:${accel}`;
       if (nextKey !== this.configKey || !this.decoder || this.decoder.state !== 'configured') {
         const dec = this.ensureDecoder();
         try {
@@ -212,14 +250,13 @@ export class DesktopVideoPlayer {
             description: frame.description,
             codedWidth: frame.width,
             codedHeight: frame.height,
-            hardwareAcceleration: 'prefer-hardware',
+            hardwareAcceleration: accel,
             optimizeForLatency: true,
           });
           this.configKey = nextKey;
           this.waitingForKey = true;
         } catch {
-          this.resetDecoder();
-          this.requestKeyframeThrottled();
+          this.handleDecoderFailure();
           return;
         }
       }
@@ -250,8 +287,7 @@ export class DesktopVideoPlayer {
         data: frame.sample,
       }));
     } catch {
-      this.resetDecoder();
-      this.requestKeyframeThrottled();
+      this.handleDecoderFailure();
     }
   }
 
@@ -265,9 +301,14 @@ export class DesktopVideoPlayer {
     }
     this.ctx?.drawImage(frame, 0, 0);
     frame.close();
+    this.codecErrors = 0;
     this.framesInWindow++;
     if (!this.firstFrameDelivered) {
       this.firstFrameDelivered = true;
+      if (this.firstFrameWatchdog) {
+        clearTimeout(this.firstFrameWatchdog);
+        this.firstFrameWatchdog = 0;
+      }
       this.onFirstFrame?.(w, h, this.codecName);
     }
   }
@@ -311,6 +352,10 @@ export class DesktopVideoPlayer {
 
   close() {
     this.closed = true;
+    if (this.firstFrameWatchdog) {
+      clearTimeout(this.firstFrameWatchdog);
+      this.firstFrameWatchdog = 0;
+    }
     if (this.statsTimer) {
       clearInterval(this.statsTimer);
       this.statsTimer = 0;

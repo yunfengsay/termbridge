@@ -93,7 +93,7 @@ export class NativeDesktop {
     if (this.closed) return { ok: false, error: 'Desktop service is closed' };
     if (this.closing) await this.closing;
     if (this.closed) return { ok: false, error: 'Desktop service is closed' };
-    if (!screenOperations.has(op) && !['start', 'stop', 'ack', 'bitrate', 'keyframe', 'fps', 'resize'].includes(op)) return { ok: false, error: 'Unsupported desktop operation' };
+    if (!screenOperations.has(op) && !['start', 'stop', 'ack', 'bitrate', 'keyframe', 'fps', 'resize', 'codec'].includes(op)) return { ok: false, error: 'Unsupported desktop operation' };
     if (this.pending.size >= 48) return { ok: false, error: 'Desktop command queue is full' };
     let child: ChildProcessWithoutNullStreams;
     try { child = this.launch(); } catch (error) { return { ok: false, error: (error as Error).message }; }
@@ -132,9 +132,9 @@ export class NativeDesktop {
     this.child = undefined;
     this.failPending(reason);
     if (!child) return Promise.resolve();
-    // EOF releases held keys/buttons in the helper. Wait before replacing its owner.
+    // EOF releases held keys/buttons in the helper. Wait briefly before forcing teardown so reconnects stay snappy.
     this.closing = new Promise<void>((resolve) => {
-      const timer = setTimeout(() => child.kill('SIGKILL'), 5_000);
+      const timer = setTimeout(() => child.kill('SIGKILL'), 1_200);
       child.once('close', () => { clearTimeout(timer); resolve(); });
       child.stdin.end();
     }).finally(() => { this.closing = undefined; });

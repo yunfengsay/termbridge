@@ -7368,6 +7368,7 @@ var ControlMessageSchema = z.discriminatedUnion("t", [
 // packages/protocol/src/desktopCrypto.ts
 var desktopCrypto = crypto;
 var utf8 = new TextEncoder();
+var nodeBuffer = globalThis.Buffer;
 
 // packages/cloudflare-relay/src/index.ts
 function wire(bytes2) {

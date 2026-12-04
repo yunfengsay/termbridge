@@ -82,4 +82,52 @@ final class VideoEncoderTests: XCTestCase {
             XCTAssertNotEqual(f2[2] & DesktopVideoFrameCodec.flagHasConfig, 0)
         }
     }
+
+    func testEmitKeyframeNowAndLiveCodecSwitchOnStaticFrame() throws {
+        let box = PacketBox()
+        final class CounterBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value = 0
+            func inc() { lock.lock(); value += 1; lock.unlock() }
+            var current: Int { lock.lock(); defer { lock.unlock() }; return value }
+        }
+        let completed = CounterBox()
+        let encoder = try HardwareVideoEncoder(
+            width: 640,
+            height: 360,
+            fps: 60,
+            bitrate: 2_000_000,
+            preferredCodec: .hevc,
+            generation: 3
+        ) { frame in
+            box.append(frame)
+        }
+
+        encoder.encode(
+            imageBuffer: makeTestNV12Buffer(width: 640, height: 360, luma: 80),
+            presentationTimeStamp: CMTime(value: 0, timescale: 60)
+        ) {
+            completed.inc()
+        }
+        encoder.flush()
+        XCTAssertEqual(completed.current, 1)
+
+        // Static desktop keyframe request must immediately emit a fresh IDR without a new SCStream sample.
+        encoder.emitKeyframeNow()
+        encoder.flush()
+        XCTAssertEqual(box.snapshot.count, 2)
+        XCTAssertNotEqual(box.snapshot[1][2] & DesktopVideoFrameCodec.flagKeyframe, 0)
+
+        // Live runtime fallback from HEVC to H.264 must emit an H.264 IDR immediately.
+        let switched = try encoder.switchCodec(.h264)
+        XCTAssertEqual(switched, "h264")
+        encoder.flush()
+        encoder.close()
+
+        let packets = box.snapshot
+        XCTAssertEqual(packets.count, 3)
+        XCTAssertEqual(packets[2][1], DesktopVideoCodec.h264.rawValue)
+        XCTAssertNotEqual(packets[2][2] & DesktopVideoFrameCodec.flagKeyframe, 0)
+        XCTAssertNotEqual(packets[2][2] & DesktopVideoFrameCodec.flagHasConfig, 0)
+    }
 }

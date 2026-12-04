@@ -62,7 +62,7 @@ test('managed Host plist captures proxy and safely quotes executable paths', (t)
   assert.match(plist, /http:\/\/127\.0\.0\.1:7890\?a=1&amp;b=2/);
   assert.match(plist, /<key>NO_PROXY<\/key>/);
   assert.match(plist, /<key>KeepAlive<\/key>\s*<true\/>/);
-  assert.match(plist, /<key>ProcessType<\/key>\s*<string>Background<\/string>/);
+  assert.match(plist, /<key>ProcessType<\/key>\s*<string>Interactive<\/string>/);
   assert.doesNotMatch(plist, /TB_SECRET|DASHSCOPE_API_KEY/);
 });
 

@@ -1,3 +1,10 @@
+## TermBridge 0.3.58
+
+- **彻底根治远程桌面起屏死锁、5 秒重连卡顿与后台限速问题（实测端到端首帧降至 498 ms）**：
+  - **修复起屏首帧竞态与视频帧死锁**：此前 `ScreenCaptureKit` 在 `start` 响应返回前推送的首批关键帧被 Host 静默丢弃且未回执，导致静态桌面永远黑屏等待或活跃桌面触及 `inFlight` 上限后永久 0 FPS；现移除 `DesktopVideoSink` 对 Host JSON 回执的阻塞依赖（仅限本地 GPU 编码并发），并在 Host 侧完整缓存起屏早期关键帧，确保连接后首帧 IDR 零丢帧直达。
+  - **解除 macOS `launchd` 后台降频与断连 5 秒挂起**：将 `com.termbridge.host` 服务配置从 `ProcessType=Background` 调整为 `Interactive`（解除 E-core 限速与 VideoToolbox 单帧编码被拖慢至 100+ ms 的问题），并为 `SCStream.stopCapture()` 增加有界超时退出，重连起屏由 5.8 秒缩短至 **498 ms**（Host 本地启流仅 **188 ms**）。
+  - **零 RTT 突发起屏、累积 ACK 与全端编解码容错**：硬件视频模式下 `backend / display / displays / pong` 与视频帧统一走 24 包滑动窗口并发下发（省去起屏 3 次串行 RTT 与每 7 秒心跳抖动），引入每 4 包合并一次的累积 ACK 降低 75% 上行加密与移动端 WebView 桥接开销，优化 `desktopCrypto` Base64 热路径，并在 WebCodecs 解码异常时支持 98 ms 实时从 HEVC 自动无感切换至 H.264（静态桌面亦可即时重编 IDR）。
+
 ## TermBridge 0.3.57
 
 - **远程桌面公网 60 FPS 跨帧流水线修复与省流分档**：

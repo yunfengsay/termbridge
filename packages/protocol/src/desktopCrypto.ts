@@ -13,13 +13,28 @@ export interface DesktopReady {
 export interface DesktopPacket { t: 'desktop_data'; id: string; sequence: number; data: string }
 const utf8 = new TextEncoder();
 const context = 'termbridge-desktop-v1';
+type NodeBufferCtor = {
+  from(buf: ArrayBufferLike, byteOffset: number, byteLength: number): { toString(encoding: 'base64'): string };
+  from(value: string, encoding: 'base64'): Uint8Array;
+};
+const nodeBuffer = (globalThis as unknown as { Buffer?: NodeBufferCtor }).Buffer;
 export function desktopBase64(bytes: Uint8Array): string {
+  if (nodeBuffer) return nodeBuffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString('base64');
   let result = ''; for (let start = 0; start < bytes.length; start += 8192) result += String.fromCharCode(...bytes.subarray(start, start + 8192));
   return btoa(result);
 }
 export function desktopBytes(value: string, max = 256 * 1024): Uint8Array<ArrayBuffer> {
   if (value.length > Math.ceil(max / 3) * 4) throw new Error('Desktop packet too large');
-  return Uint8Array.from(atob(value), ch => ch.charCodeAt(0));
+  if (nodeBuffer) {
+    const buf = nodeBuffer.from(value, 'base64');
+    const out = new Uint8Array(buf.byteLength);
+    out.set(buf);
+    return out;
+  }
+  const bin = atob(value);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
 }
 function random(size: number): string { return desktopBase64(desktopCrypto.getRandomValues(new Uint8Array(size))); }
 async function proofKey(secret: string): Promise<CryptoKey> {

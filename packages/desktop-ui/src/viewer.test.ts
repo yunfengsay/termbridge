@@ -295,3 +295,77 @@ test('viewer negotiates hardware video mode without creating RFB and routes dire
     (globalThis as any).document = origDocument;
   }
 });
+
+test('viewer batches cumulative ACKs and automatically downgrades HEVC to H.264 on decoder errors', async () => {
+  class FailingHevcDecoder {
+    state = 'unconfigured';
+    decodeQueueSize = 0;
+    private out: Function;
+    private err: Function;
+    private isHevc = false;
+    constructor(init: any) { this.out = init.output; this.err = init.error; }
+    configure(cfg: any) { this.state = 'configured'; this.isHevc = String(cfg.codec).startsWith('hvc1.'); }
+    decode() {
+      if (this.isHevc) { this.err(new Error('HEVC unsupported')); return; }
+      this.out({ displayWidth: 1280, displayHeight: 720, close() {} });
+    }
+    close() { this.state = 'closed'; }
+  }
+  class MockEncodedVideoChunk {
+    init: any;
+    constructor(init: any) { this.init = init; }
+  }
+  (globalThis as any).VideoDecoder = FailingHevcDecoder;
+  (globalThis as any).EncodedVideoChunk = MockEncodedVideoChunk;
+  const origDocument = (globalThis as any).document;
+  try {
+    const f = fixture(true, { videoCodecs: ['hevc', 'h264'] });
+    (globalThis as any).document = { createElement: () => f.element('video-canvas') };
+    await f.window.Desktop.start({});
+    const id = f.messages.filter(m => m.t === 'desktop_open').at(-1).id;
+    f.window.Desktop.receive({ t: 'desktop_ready', id }); await f.flush();
+
+    // Host advertises cumulativeAck: 1
+    f.window.Desktop.receive({
+      t: 'desktop_data', id, sequence: 1,
+      bytes: new Uint8Array([1, ...new TextEncoder().encode(JSON.stringify({ event: 'backend', mode: 'native', streaming: 1, flowControl: 1, cumulativeAck: 1, video: 1, codec: 'hevc', fps: 60 }))]),
+    });
+    await f.flush();
+
+    const makeVideoPacket = (codecId: number, codecStr: string, seq: number) => {
+      const codecBytes = new TextEncoder().encode(codecStr);
+      const desc = new Uint8Array([1, 1, 96, 0, 0, 0, 144, 0, 0, 0, 0, 0, 120]);
+      const sample = new Uint8Array([0, 0, 0, 4, 0x26, 0x01, 0xaf, 0x00]);
+      const body = new Uint8Array(22 + codecBytes.length + desc.length + sample.length);
+      const dv = new DataView(body.buffer);
+      body[0] = 1; body[1] = codecId; body[2] = 3;
+      dv.setUint16(4, 1); dv.setUint16(6, 1280); dv.setUint16(8, 720);
+      dv.setUint32(10, seq); dv.setUint32(14, seq * 16667);
+      dv.setUint16(18, codecBytes.length); dv.setUint16(20, desc.length);
+      body.set(codecBytes, 22); body.set(desc, 22 + codecBytes.length); body.set(sample, 22 + codecBytes.length + desc.length);
+      const packet = new Uint8Array(1 + 4 + body.length);
+      packet[0] = 2;
+      new DataView(packet.buffer).setUint32(1, body.length);
+      packet.set(body, 5);
+      return packet;
+    };
+
+    // Deliver 2 failing HEVC keyframes + 1 more packet (total 4 packets including backend)
+    f.window.Desktop.receive({ t: 'desktop_data', id, sequence: 2, bytes: makeVideoPacket(2, 'hvc1.1.6.L120.90', 1) });
+    f.window.Desktop.receive({ t: 'desktop_data', id, sequence: 3, bytes: makeVideoPacket(2, 'hvc1.1.6.L120.90', 2) });
+    f.window.Desktop.receive({ t: 'desktop_data', id, sequence: 4, bytes: makeVideoPacket(1, 'avc1.64002a', 3) });
+    await f.flush();
+
+    const cmds = f.sent.filter(b => b[0] === 1).map(b => JSON.parse(new TextDecoder().decode(new Uint8Array(b.slice(1)))));
+    assert.ok(cmds.some(c => c.op === 'codec' && c.codec === 'h264'), 'Repeated HEVC decode errors must auto-fallback to H.264');
+    const acks = cmds.filter(c => c.op === 'ack');
+    assert.equal(acks.length, 1, '4 packets with cumulativeAck=1 must coalesce into 1 ACK');
+    assert.equal(acks[0].sequence, 4);
+    assert.equal(f.element('empty').hidden, true, 'H.264 fallback frame must render cleanly');
+    f.window.Desktop.disconnected();
+  } finally {
+    delete (globalThis as any).VideoDecoder;
+    delete (globalThis as any).EncodedVideoChunk;
+    (globalThis as any).document = origDocument;
+  }
+});

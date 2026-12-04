@@ -161,6 +161,7 @@ function stop(reason = '连接已结束') {
   if (session) {
     native({ t: 'desktop_auth', requestId: session.handshake?.open.id, state: 'closed' });
     session.closed = true; session.requests?.close(); session.videoPlayer?.close();
+    clearTimeout(session.ackTimer); session.ackTimer = 0; session.pendingAckSeq = 0; session.unackedCount = 0;
     clearTimeout(session.loginTimer); clearTimeout(session.frameTimeout); clearInterval(session.framePoll);
     clearInterval(session.heartbeat); clearTimeout(session.handshakeTimer); session.cipher?.close();
     session.channel.readyState = 3; session.rfb?.disconnect();
@@ -252,6 +253,11 @@ function startVideoPlayer(session, codecName) {
     onRequestKeyframe() {
       if (active === session && connected && session.videoMode) command('keyframe');
     },
+    onCodecFallback(nextCodec) {
+      if (active !== session || !connected || !session.videoMode) return;
+      session.videoCodec = nextCodec;
+      command('codec', { codec: nextCodec });
+    },
     onStats({ codec, fps, kbps }) {
       if (active !== session || !connected || !session.frameReady || attention?.title) return;
       const rate = kbps >= 1000 ? `${(kbps / 1000).toFixed(1)} Mbps` : `${Math.round(kbps / 8)} KB/s`;
@@ -267,6 +273,7 @@ function event(message) {
     if (active) {
       active.streaming = message.streaming === 1;
       active.flowControl = message.flowControl === 1;
+      active.cumulativeAck = message.cumulativeAck === 1;
       if (message.video === 1) startVideoPlayer(active, message.codec);
       else ensureRfb(active);
     }
@@ -355,8 +362,10 @@ window.Desktop = {
   },
   async start(settings) {
     if (active) stop();
+    // Start probing WebCodecs hardware decoders immediately in parallel with the relay/ECDH handshake.
+    void detectHardwareVideoCodecs();
     const id = ++serial; backend = 'native'; connected = false; retry = false; displays = []; $('reconnect').hidden = true; status('正在连接桌面…');
-    const session = { id, closed: false, channel: createChannel(), send: Promise.resolve(), receive: Promise.resolve(), queued: 0 };
+    const session = { id, closed: false, channel: createChannel(), send: Promise.resolve(), receive: Promise.resolve(), queued: 0, pendingAckSeq: 0, unackedCount: 0, ackTimer: 0 };
     active = session;
     session.handshakeTimer = setTimeout(() => { if (active === session) stop('电脑未响应桌面连接，请更新 Host 后重试'); }, 12000);
     try {
@@ -400,7 +409,23 @@ window.Desktop = {
           frameProgress(session, bytes.length - 1);
           session.videoPlayer?.pushChunk(bytes.subarray(1));
         } else throw new Error('Invalid desktop packet');
-        if (active === session && session.flowControl) command('ack', { sequence: message.sequence });
+        if (active === session && session.flowControl) {
+          if (session.cumulativeAck) {
+            session.pendingAckSeq = message.sequence;
+            session.unackedCount = (session.unackedCount || 0) + 1;
+            const flushAck = () => {
+              clearTimeout(session.ackTimer); session.ackTimer = 0;
+              if (active !== session || session.closed || !session.pendingAckSeq) return;
+              const seq = session.pendingAckSeq;
+              session.pendingAckSeq = 0; session.unackedCount = 0;
+              command('ack', { sequence: seq });
+            };
+            if (session.unackedCount >= 4) flushAck();
+            else if (!session.ackTimer) session.ackTimer = setTimeout(flushAck, 20);
+          } else {
+            command('ack', { sequence: message.sequence });
+          }
+        }
       }
     }).catch(() => { if (active === session) stop('桌面连接校验失败，请重新连接'); });
   },

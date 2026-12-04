@@ -15,6 +15,7 @@ type Session = {
   queuedIn: number; queuedOut: number; lastSeen: number; started: boolean;
   streaming?: boolean; flowControl?: boolean;
   videoMode?: boolean; videoCodec?: 'hevc' | 'h264'; videoFps?: number; videoMaxWidth?: number; videoBitrate?: number;
+  startingVideo?: boolean; pendingVideoFrames?: Buffer[];
   videoInFlight: number; videoNeedsKeyframe: boolean; videoKeyframeRequested: boolean;
   videoDrops: number; smoothedRttMs: number; lastAbrAt: number;
   pointerMoveInFlight: boolean; pendingPointerMove?: { x: number; y: number };
@@ -191,12 +192,24 @@ export class RemoteDesktopService {
     if (command.op === 'ack') {
       if (!session.flowControl || !Number.isInteger(command.sequence)) throw new Error('Invalid desktop acknowledgement');
       const sequence = command.sequence as number;
-      const ack = session.acks.get(sequence);
-      if (!ack || sequence !== session.acks.keys().next().value) throw new Error('Unexpected desktop acknowledgement');
-      const sampleRtt = Math.max(1, Date.now() - ack.sentAt);
+      const targetAck = session.acks.get(sequence);
+      if (!targetAck) throw new Error('Unexpected desktop acknowledgement');
+      // Support both 1-by-1 ACKs (legacy viewers) and cumulative ACKs (video viewers).
+      const sampleRtt = Math.max(1, Date.now() - targetAck.sentAt);
       session.smoothedRttMs = session.smoothedRttMs * 0.8 + sampleRtt * 0.2;
-      session.acks.delete(sequence); clearTimeout(ack.timer); ack.resolve();
-      if (session.videoMode) this.maybeAdjustBitrate(session);
+      for (const [seq, entry] of session.acks) {
+        session.acks.delete(seq);
+        clearTimeout(entry.timer);
+        entry.resolve();
+        if (seq === sequence) break;
+      }
+      if (session.videoMode) {
+        if (session.videoNeedsKeyframe && !session.videoKeyframeRequested && session.acks.size <= 6) {
+          session.videoKeyframeRequested = true;
+          void this.native.request('keyframe');
+        }
+        this.maybeAdjustBitrate(session);
+      }
       return;
     }
     if (command.op === 'ping') { this.json(session, { event: 'pong' }); return; }
@@ -255,9 +268,11 @@ export class RemoteDesktopService {
       }
 
       session.generation = undefined; session.pendingFrame = undefined;
+      session.startingVideo = useVideo; session.pendingVideoFrames = useVideo ? [] : undefined;
       session.videoInFlight = 0; session.videoNeedsKeyframe = false; session.videoKeyframeRequested = false;
       session.rfb?.discardFrame();
 
+      const startAt = Date.now();
       const pendingDisplay = this.attentionFor(session)?.displayId;
       const maxWidth = clampInt(command.maxWidth, session.videoMaxWidth ?? 1920, 320, 4096);
       const targetFps = clampInt(command.fps, session.videoFps ?? (useVideo ? 60 : 30), 1, 60);
@@ -276,15 +291,20 @@ export class RemoteDesktopService {
       }
 
       const result = await this.native.request('start', startArgs);
+      session.startingVideo = false;
       if (this.session !== session) return;
       if (!result.ok) {
+        session.pendingVideoFrames = undefined;
         if (command.op === 'start') {
           this.json(session, { event: 'backend', mode: 'native', streaming: session.streaming ? 1 : 0, flowControl: session.flowControl ? 1 : 0, video: 0 });
         }
         this.json(session, { event: 'error', error: result.error }); return;
       }
 
-      const data = result.data as { width: number; height: number; generation: number; displayId: number; mode?: string; codec?: string; fps?: number; bitrate?: number };
+      const data = result.data as {
+        width: number; height: number; generation: number; displayId: number;
+        mode?: string; codec?: string; fps?: number; bitrate?: number; displays?: unknown[];
+      };
       const activeVideo = data.mode === 'video' && (data.codec === 'hevc' || data.codec === 'h264');
       session.started = true;
       session.generation = data.generation;
@@ -304,12 +324,35 @@ export class RemoteDesktopService {
           streaming: session.streaming ? 1 : 0,
           flowControl: session.flowControl ? 1 : 0,
           video: activeVideo ? 1 : 0,
-          ...(activeVideo ? { codec: session.videoCodec, fps: session.videoFps } : {}),
+          ...(activeVideo ? { codec: session.videoCodec, fps: session.videoFps, cumulativeAck: 1 } : {}),
         });
       }
-      this.json(session, { event: 'display', ...data });
+      const { displays: inlineDisplays, ...displayInfo } = data;
+      this.json(session, { event: 'display', ...displayInfo });
 
-      if (!activeVideo) {
+      if (activeVideo) {
+        if (Array.isArray(inlineDisplays)) {
+          this.json(session, { event: 'displays', displays: inlineDisplays });
+        } else {
+          const displays = await this.native.request('displays');
+          if (this.session !== session) return;
+          this.json(session, { event: 'displays', ...(displays.data as object) });
+        }
+        const buffered = session.pendingVideoFrames ?? [];
+        session.pendingVideoFrames = undefined;
+        let flushedKeyframe = false;
+        for (const early of buffered) {
+          if (early.length >= 22 && early.readUInt16BE(4) === session.generation) {
+            if ((early[2] & 1) !== 0) flushedKeyframe = true;
+            this.onNativeVideo(early);
+          }
+        }
+        if (!flushedKeyframe) {
+          void this.native.request('keyframe');
+        }
+        console.log(`[desktop] started video (${session.videoCodec} ${data.width}x${data.height}@${session.videoFps}fps) in ${Date.now() - startAt}ms`);
+      } else {
+        session.pendingVideoFrames = undefined;
         if (!session.rfb) session.rfb = new DesktopRfb(data.width, data.height, {
           send: bytes => { void this.send(session, 0, bytes); },
           sendFrame: bytes => this.send(session, 0, bytes), streaming: session.streaming,
@@ -323,9 +366,14 @@ export class RemoteDesktopService {
         });
         const frame = session.pendingFrame; session.pendingFrame = undefined;
         if (frame) this.onNative(frame);
+        if (Array.isArray(inlineDisplays)) {
+          this.json(session, { event: 'displays', displays: inlineDisplays });
+        } else {
+          const displays = await this.native.request('displays');
+          if (this.session !== session) return;
+          this.json(session, { event: 'displays', ...(displays.data as object) });
+        }
       }
-      const displays = await this.native.request('displays');
-      this.json(session, { event: 'displays', ...(displays.data as object) });
       const attention = this.attentionFor(session);
       if (attention && attention.displayId === data.displayId) { attention.shown = true; this.json(session, { event: 'attention', ...attention }); }
       return;
@@ -345,6 +393,18 @@ export class RemoteDesktopService {
     if (session.videoMode) {
       if (command.op === 'keyframe') {
         void this.native.request('keyframe');
+        return;
+      }
+      if (command.op === 'codec' && (command.codec === 'h264' || command.codec === 'hevc')) {
+        const nextCodec = command.codec;
+        const switched = await this.native.request('codec', { codec: nextCodec });
+        if (this.session !== session) return;
+        if (switched.ok) {
+          session.videoCodec = nextCodec;
+          const bounds = videoBitrateBounds(nextCodec, session.videoFps ?? 60);
+          session.videoBitrate = bounds.initial;
+          void this.native.request('bitrate', { bitrate: bounds.initial });
+        }
         return;
       }
       if (command.op === 'fps') {
@@ -415,25 +475,31 @@ export class RemoteDesktopService {
 
   private onNativeVideo(frame: Buffer): void {
     const session = this.session;
-    if (!session || !session.videoMode || session.generation === undefined) return;
-    if (frame.length < 22 || frame[0] !== 1) return;
+    if (!session || frame.length < 22 || frame[0] !== 1) return;
+    const isKeyframe = (frame[2] & 1) !== 0;
+
+    // Buffer early frames that arrive from SCStream before `start` resolves so the
+    // initial IDR keyframe is never lost on startup or on a static desktop.
+    if (session.generation === undefined) {
+      if (session.startingVideo) {
+        if (isKeyframe) {
+          session.pendingVideoFrames = [frame];
+        } else if (session.pendingVideoFrames && session.pendingVideoFrames.length > 0 && session.pendingVideoFrames.length < 4) {
+          session.pendingVideoFrames.push(frame);
+        }
+      }
+      return;
+    }
+    if (!session.videoMode) return;
     const generation = frame.readUInt16BE(4);
     if (generation !== session.generation) return;
 
-    const isKeyframe = (frame[2] & 1) !== 0;
-    const ackNative = () => {
-      if (this.session === session && session.generation === generation) {
-        void this.native.request('ack', { generation });
-      }
-    };
-
     // Shed stale delta frames ONLY under real transport congestion (not normal WAN pipelining).
-    const congested = session.acks.size >= 9 || session.videoInFlight >= 8 || session.queuedOut > 512 * 1024;
+    const congested = session.acks.size >= 18 || session.videoInFlight >= 16 || session.queuedOut > 1024 * 1024;
     if (!isKeyframe && (congested || session.videoNeedsKeyframe)) {
       session.videoDrops++;
       session.videoNeedsKeyframe = true;
-      ackNative();
-      if (!session.videoKeyframeRequested && session.acks.size <= 4) {
+      if (!session.videoKeyframeRequested && session.acks.size <= 6) {
         session.videoKeyframeRequested = true;
         void this.native.request('keyframe');
       }
@@ -454,8 +520,7 @@ export class RemoteDesktopService {
     void this.send(session, 2, framed).finally(() => {
       if (this.session !== session) return;
       session.videoInFlight = Math.max(0, session.videoInFlight - 1);
-      ackNative();
-      if (session.videoNeedsKeyframe && !session.videoKeyframeRequested && session.acks.size <= 4) {
+      if (session.videoNeedsKeyframe && !session.videoKeyframeRequested && session.acks.size <= 6) {
         session.videoKeyframeRequested = true;
         void this.native.request('keyframe');
       }
@@ -535,14 +600,14 @@ export class RemoteDesktopService {
     if (this.session !== session) return Promise.resolve();
     if (session.queuedOut + data.length > 8 * 1024 * 1024) { this.drop(session.clientId, 'Desktop viewer is too slow'); return Promise.resolve(); }
     session.queuedOut += data.length;
-    const isVideoFrame = (kind === 2);
-    const maxWindow = isVideoFrame ? 12 : 8;
+    const isVideoPipelined = (kind === 2) || session.videoMode === true;
+    const maxWindow = isVideoPipelined ? 24 : 8;
     session.send = session.send.then(async () => {
       const pending: Promise<void>[] = [];
       for (let offset = 0; offset < data.length; offset += 65535) {
         if (this.session !== session) return;
         // Cross-frame sliding window: only stall when unacknowledged packets fill the window,
-        // so tiny H.264/HEVC P-frames pipeline continuously at 60 FPS even across 80-120 ms WAN RTTs.
+        // so tiny H.264/HEVC P-frames and control events pipeline continuously at 60 FPS across WAN RTTs.
         while (session.flowControl && session.acks.size >= maxWindow) {
           const oldest = session.acks.values().next().value;
           if (!oldest) break;
@@ -564,11 +629,11 @@ export class RemoteDesktopService {
           }
           pending.push(acknowledged);
           await (this.options.sendData ? this.options.sendData(session.clientId, packet) : this.options.send(session.clientId, packet));
-          if (!isVideoFrame && pending.length >= 8) await pending.shift();
+          if (!isVideoPipelined && pending.length >= 8) await pending.shift();
         }
       }
-      // RFB/JSON preserves per-message drain semantics; hardware video frames stay pipelined across frames!
-      if (!isVideoFrame) await Promise.all(pending);
+      // RFB preserves per-message drain semantics; hardware video mode stays pipelined across frames & control replies!
+      if (!isVideoPipelined) await Promise.all(pending);
     }).catch(() => { if (this.session === session) this.drop(session.clientId, 'Desktop transport failed'); }).finally(() => { session.queuedOut -= data.length; });
     return session.send;
   }

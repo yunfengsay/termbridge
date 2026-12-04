@@ -155,15 +155,21 @@ final class HardwareVideoEncoder: @unchecked Sendable {
     private var generation: Int
     private var frameSeq: UInt32 = 0
     private var firstPtsSeconds: Double?
+    private var lastPixelBuffer: CVImageBuffer?
+    private var lastPts: CMTime = .zero
     private var forceNextKeyframe = true
     private var closed = false
     private let onFrame: @Sendable (Data) -> Void
 
-    static func supportedCodecNames() -> [String] {
+    private static let cachedSupportedCodecs: [String] = {
         var result: [String] = []
         if canCreate(codec: .hevc) { result.append("hevc") }
         if canCreate(codec: .h264) { result.append("h264") }
         return result
+    }()
+
+    static func supportedCodecNames() -> [String] {
+        cachedSupportedCodecs
     }
 
     private static func canCreate(codec: DesktopVideoCodec) -> Bool {
@@ -209,6 +215,52 @@ final class HardwareVideoEncoder: @unchecked Sendable {
         lock.unlock()
     }
 
+    /// Forces an IDR keyframe and immediately re-encodes the most recent captured pixel buffer
+    /// so static/idle desktops respond to keyframe or codec-switch requests within milliseconds.
+    func emitKeyframeNow() {
+        lock.lock()
+        forceNextKeyframe = true
+        guard !closed, let buffer = lastPixelBuffer else {
+            lock.unlock()
+            return
+        }
+        let nextPts = lastPts.isNumeric
+            ? CMTimeAdd(lastPts, CMTime(value: 1, timescale: 1000))
+            : CMTime(value: 1, timescale: 1000)
+        lock.unlock()
+        encode(imageBuffer: buffer, presentationTimeStamp: nextPts)
+    }
+
+    func switchCodec(_ nextCodec: DesktopVideoCodec) throws -> String {
+        lock.lock()
+        guard !closed else {
+            let name = codec.name
+            lock.unlock()
+            return name
+        }
+        if codec != nextCodec {
+            codec = nextCodec
+            do {
+                try recreateSessionLocked(allowFallbackToH264: false)
+            } catch {
+                lock.unlock()
+                throw error
+            }
+        } else {
+            forceNextKeyframe = true
+        }
+        let activeName = codec.name
+        let buffer = lastPixelBuffer
+        let nextPts = lastPts.isNumeric
+            ? CMTimeAdd(lastPts, CMTime(value: 1, timescale: 1000))
+            : CMTime(value: 1, timescale: 1000)
+        lock.unlock()
+        if let buffer {
+            encode(imageBuffer: buffer, presentationTimeStamp: nextPts)
+        }
+        return activeName
+    }
+
     func updateBitrate(_ nextBitrate: Int) {
         let clamped = max(500_000, min(20_000_000, nextBitrate))
         lock.lock()
@@ -228,18 +280,18 @@ final class HardwareVideoEncoder: @unchecked Sendable {
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: NSNumber(value: clamped * 4))
     }
 
-    func encode(imageBuffer: CVImageBuffer, presentationTimeStamp: CMTime) {
+    func encode(imageBuffer: CVImageBuffer, presentationTimeStamp: CMTime, onComplete: (@Sendable () -> Void)? = nil) {
         let bufWidth = max(2, CVPixelBufferGetWidth(imageBuffer) & ~1)
         let bufHeight = max(2, CVPixelBufferGetHeight(imageBuffer) & ~1)
 
         lock.lock()
-        if closed { lock.unlock(); return }
+        if closed { lock.unlock(); onComplete?(); return }
         if bufWidth != width || bufHeight != height || session == nil {
             width = bufWidth
             height = bufHeight
             try? recreateSessionLocked(allowFallbackToH264: true)
         }
-        guard let activeSession = session else { lock.unlock(); return }
+        guard let activeSession = session else { lock.unlock(); onComplete?(); return }
         let shouldForceKey = forceNextKeyframe
         forceNextKeyframe = false
         let currentCodec = codec
@@ -249,12 +301,14 @@ final class HardwareVideoEncoder: @unchecked Sendable {
         let ptsSec = presentationTimeStamp.isNumeric ? CMTimeGetSeconds(presentationTimeStamp) : 0
         if firstPtsSeconds == nil { firstPtsSeconds = ptsSec }
         let relUs = UInt32(truncatingIfNeeded: max(0, Int64(((ptsSec - (firstPtsSeconds ?? ptsSec)) * 1_000_000.0).rounded())))
+        let pts = presentationTimeStamp.isNumeric ? presentationTimeStamp : CMTime(value: Int64(relUs), timescale: 1_000_000)
+        lastPixelBuffer = imageBuffer
+        lastPts = pts
         lock.unlock()
 
         let frameProps: CFDictionary? = shouldForceKey
             ? ([kVTEncodeFrameOptionKey_ForceKeyFrame: true] as CFDictionary)
             : nil
-        let pts = presentationTimeStamp.isNumeric ? presentationTimeStamp : CMTime(value: Int64(relUs), timescale: 1_000_000)
 
         let status = VTCompressionSessionEncodeFrame(
             activeSession,
@@ -264,6 +318,7 @@ final class HardwareVideoEncoder: @unchecked Sendable {
             frameProperties: frameProps,
             infoFlagsOut: nil
         ) { [weak self] status, _, sampleBuffer in
+            defer { onComplete?() }
             guard let self, status == noErr, let sampleBuffer else { return }
             self.handleEncodedSample(
                 sampleBuffer,
@@ -278,6 +333,7 @@ final class HardwareVideoEncoder: @unchecked Sendable {
             lock.lock()
             forceNextKeyframe = true
             lock.unlock()
+            onComplete?()
         }
     }
 
@@ -295,6 +351,7 @@ final class HardwareVideoEncoder: @unchecked Sendable {
         closed = true
         let active = session
         session = nil
+        lastPixelBuffer = nil
         lock.unlock()
         if let active {
             VTCompressionSessionInvalidate(active)

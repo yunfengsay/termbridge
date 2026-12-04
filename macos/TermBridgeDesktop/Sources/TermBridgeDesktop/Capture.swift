@@ -40,12 +40,14 @@ final class DesktopFrameSink: NSObject, SCStreamOutput {
     }
 }
 
-/// Zero-copy NV12 -> VideoToolbox sink with sliding-window backpressure & automatic IDR recovery on drops.
-final class DesktopVideoSink: NSObject, SCStreamOutput {
+/// Zero-copy NV12 -> VideoToolbox sink bounded solely by local hardware encoder concurrency.
+/// Never blocks on Host JSON ACKs, preventing startup-race deadlocks and 120/s IPC overhead;
+/// network backpressure and delta-frame shedding are owned exclusively by Host `RemoteDesktopService`.
+final class DesktopVideoSink: NSObject, SCStreamOutput, @unchecked Sendable {
     private let lock = NSLock()
     private var active = true
-    private var inFlight = 0
-    private let maxInFlight = 4
+    private var encodingInFlight = 0
+    private let maxEncodingInFlight = 2
     private let encoder: HardwareVideoEncoder
 
     init(encoder: HardwareVideoEncoder) {
@@ -53,8 +55,12 @@ final class DesktopVideoSink: NSObject, SCStreamOutput {
     }
 
     func acknowledge() {
+        // Legacy no-op kept for backwards compatibility with older Host ack messages.
+    }
+
+    private func finishEncode() {
         lock.lock()
-        if inFlight > 0 { inFlight -= 1 }
+        if encodingInFlight > 0 { encodingInFlight -= 1 }
         lock.unlock()
     }
 
@@ -71,17 +77,16 @@ final class DesktopVideoSink: NSObject, SCStreamOutput {
               let status = attachments.first?[.status] as? Int, status == SCFrameStatus.complete.rawValue,
               let buffer = sample.imageBuffer else { return }
         lock.lock()
-        guard active else { lock.unlock(); return }
-        if inFlight >= maxInFlight {
-            // Drop stale frame and mark next admitted frame as IDR to prevent decoder drift.
+        guard active, encodingInFlight < maxEncodingInFlight else {
             lock.unlock()
-            encoder.requestKeyframe()
             return
         }
-        inFlight += 1
+        encodingInFlight += 1
         lock.unlock()
         let pts = CMSampleBufferGetPresentationTimeStamp(sample)
-        encoder.encode(imageBuffer: buffer, presentationTimeStamp: pts)
+        encoder.encode(imageBuffer: buffer, presentationTimeStamp: pts) { [weak self] in
+            self?.finishEncode()
+        }
     }
 }
 
@@ -230,6 +235,7 @@ final class DesktopStreamDelegate: NSObject, SCStreamDelegate {
             "height": config.height,
             "mode": currentMode,
             "fps": fps,
+            "displays": displays(),
         ]
         if let activeCodecName {
             info["codec"] = activeCodecName
@@ -264,8 +270,14 @@ final class DesktopStreamDelegate: NSObject, SCStreamDelegate {
         videoEncoder?.updateBitrate(bitrate)
     }
 
+    func switchCodec(_ codec: DesktopVideoCodec) throws -> [String: Any] {
+        guard let videoEncoder else { return ["codec": codec.name] }
+        let active = try videoEncoder.switchCodec(codec)
+        return ["codec": active]
+    }
+
     func requestKeyframe() {
-        videoEncoder?.requestKeyframe()
+        videoEncoder?.emitKeyframeNow()
     }
 
     func acknowledge(_ value: Int) {
@@ -274,13 +286,24 @@ final class DesktopStreamDelegate: NSObject, SCStreamDelegate {
         videoSink?.acknowledge()
     }
 
-    func stop() async {
+    func stop(timeoutMs: UInt64? = nil) async {
         generation += 1
         let old = stream
         jpegSink?.stop(); videoSink?.stop()
         stream = nil; jpegSink = nil; videoSink = nil; videoEncoder = nil
         geometry = nil; currentDisplay = nil; currentConfig = nil
-        try? await old?.stopCapture()
+        if let old {
+            if let timeoutMs {
+                await withTaskGroup(of: Void.self) { group in
+                    group.addTask { try? await old.stopCapture() }
+                    group.addTask { try? await Task.sleep(nanoseconds: timeoutMs * 1_000_000) }
+                    await group.next()
+                    group.cancelAll()
+                }
+            } else {
+                try? await old.stopCapture()
+            }
+        }
         delegate = nil
     }
 }

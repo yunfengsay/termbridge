@@ -201,7 +201,7 @@ ${environmentXml}
     <key>KeepAlive</key>
     <true/>
     <key>ProcessType</key>
-    <string>Background</string>
+    <string>Interactive</string>
     <key>StandardOutPath</key>
     <string>${xml(paths.logFile)}</string>
     <key>StandardErrorPath</key>

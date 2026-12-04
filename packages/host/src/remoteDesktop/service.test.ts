@@ -303,15 +303,18 @@ test('hardware video mode negotiates HEVC over auto when unlocked, streams kind=
   frame.writeUInt32BE(1, 10);
   sample.copy(frame, 22);
   emitVideo!(frame);
-  await eventually(() => calls.some(c => c.op === 'ack'));
+  await eventually(() => sent.filter(m => m.t === 'desktop_data').length >= 5);
 
-  // Test direct pointer + fps + keyframe control in video mode
+  // Test direct pointer + fps + keyframe + live codec switch in video mode
   await sendCmd({ op: 'pointer', action: 'down', x: 0.5, y: 0.5, button: 0 });
   await sendCmd({ op: 'fps', fps: 30 });
   await sendCmd({ op: 'keyframe' });
-  await eventually(() => calls.some(c => c.op === 'keyframe'));
+  await sendCmd({ op: 'codec', codec: 'h264' });
+  await eventually(() => calls.some(c => c.op === 'codec' && c.args?.codec === 'h264'));
   assert.ok(calls.some(c => c.op === 'pointer' && c.args?.action === 'down'));
   assert.ok(calls.some(c => c.op === 'fps' && c.args?.fps === 30));
+  assert.ok(calls.some(c => c.op === 'keyframe'));
+  assert.ok(!calls.some(c => c.op === 'ack'), 'Hardware video mode must not spam native JSON ack IPC per frame');
 
   const kind2Chunks: Buffer[] = [];
   let sawVideoBackend = false;
@@ -395,4 +398,61 @@ test('hardware video frames pipeline across WAN RTT without blocking per frame',
   }
   await eventually(() => sent.filter(m => m.t === 'desktop_data').length - cursor === 6);
   assert.equal(sent.filter(m => m.t === 'desktop_data').length - cursor, 6, 'All 6 P-frames must pipeline immediately without waiting 1 RTT per frame');
+});
+
+test('early keyframe emitted during start is preserved, bursts with zero RTT stalls, and accepts cumulative ACK', async t => {
+  const sent: ControlMessage[] = [];
+  const calls: string[] = [];
+  let emitVideo: ((frame: Buffer) => void) | undefined;
+  const earlyKeyframe = Buffer.alloc(22 + 1200, 0x77);
+  earlyKeyframe[0] = 1; earlyKeyframe[1] = 2; earlyKeyframe[2] = 3;
+  earlyKeyframe.writeUInt16BE(5, 4); earlyKeyframe.writeUInt16BE(1440, 6); earlyKeyframe.writeUInt16BE(810, 8);
+  earlyKeyframe.writeUInt32BE(1, 10);
+
+  const native = {
+    set onBinaryFrame(fn: ((frame: Buffer) => void) | undefined) { emitVideo = fn; },
+    async request(op: string) {
+      calls.push(op);
+      if (op === 'status') return { ok: true, data: { screenRecording: true, screenLocked: false, videoCodecs: ['hevc', 'h264'] } };
+      if (op === 'start') {
+        // Simulate SCStream firing the initial IDR keyframe BEFORE `start` resolves!
+        emitVideo!(earlyKeyframe);
+        return {
+          ok: true,
+          data: {
+            generation: 5, displayId: 2, width: 1440, height: 810, mode: 'video', codec: 'hevc', fps: 60, bitrate: 2_800_000,
+            displays: [{ id: 2, name: 'U320U' }],
+          },
+        };
+      }
+      return { ok: true, data: {} };
+    },
+    async close() {}, async reset() {},
+  };
+  const service = new RemoteDesktopService(native, { hostId: 'host', secret: () => secret, send: (_, m) => sent.push(m) });
+  t.after(() => service.close());
+
+  const open = await openDesktop(secret, 'host');
+  service.handle(7, open.open);
+  await eventually(() => sent.some(m => m.t === 'desktop_ready'));
+  const cipher = await open.finish(sent.find(m => m.t === 'desktop_ready') as DesktopReady);
+  const cmd = async (v: object) => service.handle(7, await cipher.seal(Buffer.concat([Buffer.from([1]), Buffer.from(JSON.stringify(v))])));
+
+  // With flowControl=1 and ZERO client ACKs sent yet, backend + display + displays + early keyframe must ALL burst immediately!
+  await cmd({ op: 'start', backend: 'auto', streaming: 1, flowControl: 1, video: ['hevc', 'h264'], fps: 60, maxWidth: 1440 });
+  await eventually(() => sent.filter(m => m.t === 'desktop_data').length === 4);
+  assert.ok(!calls.includes('displays'), 'Inline displays from start reply must skip redundant displays IPC');
+
+  const packets = sent.filter(m => m.t === 'desktop_data') as DesktopPacket[];
+  const plains = [];
+  for (const p of packets) plains.push(await cipher.open(p));
+  const backendEv = JSON.parse(Buffer.from(plains[0].subarray(1)).toString('utf8'));
+  assert.equal(backendEv.cumulativeAck, 1);
+  assert.equal(plains[3][0], 2, '4th packet in the initial zero-RTT burst must be the preserved early IDR keyframe');
+  assert.deepEqual(Buffer.from(plains[3].subarray(5)), earlyKeyframe);
+
+  // One single cumulative ACK for sequence=4 must acknowledge packets 1..4 without closing the session!
+  await cmd({ op: 'ack', sequence: packets[3].sequence });
+  await new Promise(r => setTimeout(r, 20));
+  assert.equal(sent.some(m => m.t === 'desktop_closed'), false);
 });

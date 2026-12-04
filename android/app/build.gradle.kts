@@ -10,8 +10,8 @@ android {
         applicationId = "com.termbridge.android"
         minSdk = 24
         targetSdk = 36
-        versionCode = 32
-        versionName = "0.1.47"
+        versionCode = 33
+        versionName = "0.1.48"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         buildConfigField("String", "DEFAULT_RELAY_URL", "\"ws://10.0.2.2:7400\"")
