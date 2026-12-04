@@ -3,7 +3,7 @@ import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { deriveMacHostId, resolveStableHostId } from './identity.js';
+import { deriveMacHostId, resolveMachineDisplayName, resolveStableHostId } from './identity.js';
 
 const macInterfaces = {
   utun0: [{ internal: false, mac: 'de:ad:be:ef:00:02' }],
@@ -31,4 +31,39 @@ test('persists the derived id and honors an explicit HOST_ID override', () => {
   } finally {
     rmSync(directory, { recursive: true, force: true });
   }
+});
+
+test('unifies machine display name to ComputerName on macOS and strips .local fallback', () => {
+  assert.equal(
+    resolveMachineDisplayName({}, {
+      platform: 'darwin',
+      readMacComputerName: () => 'U-VGDG2WNW-0500\n',
+      readHostname: () => 'U-VGDG2WNW-580.local',
+    }),
+    'U-VGDG2WNW-0500',
+  );
+  assert.equal(
+    resolveMachineDisplayName({ HOST_NAME: 'Custom Mac' }, {
+      platform: 'darwin',
+      readMacComputerName: () => 'U-VGDG2WNW-0500',
+      readHostname: () => 'U-VGDG2WNW-580.local',
+    }),
+    'Custom Mac',
+  );
+  assert.equal(
+    resolveMachineDisplayName({}, {
+      platform: 'darwin',
+      readMacComputerName: () => undefined,
+      readHostname: () => 'U-VGDG2WNW-580.local',
+    }),
+    'U-VGDG2WNW-580',
+  );
+  assert.equal(
+    resolveMachineDisplayName({}, {
+      platform: 'linux',
+      readMacComputerName: () => 'should-not-use',
+      readHostname: () => 'ub.local',
+    }),
+    'ub',
+  );
 });

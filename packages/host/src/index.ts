@@ -54,6 +54,7 @@ import {
   resolvePin,
   fingerprintMatches,
   resolveStableHostId,
+  resolveMachineDisplayName,
   getNetworkPolicy,
   setNetworkPolicy,
   hasProxyForUrl,
@@ -168,7 +169,7 @@ if (process.env.TB_LAN_PARENT === '1' && process.connected) {
 }
 
 const hostStateDirectory = process.env.TB_HOST_STATE_DIR || join(os.homedir(), '.termbridge');
-const HOST_NAME = process.env.HOST_NAME ?? os.hostname();
+const HOST_NAME = resolveMachineDisplayName();
 const BRIDGE_SOCK = process.env.TB_BRIDGE_SOCK || join(os.homedir(), '.termbridge', 'host.sock');
 const voiceLearning = new VoiceLearning(process.env.TB_VOICE_LEARNING_DIR || join(os.homedir(), '.termbridge', 'voice-personalization-v1'));
 const hostLease = acquireHostLease(hostLeasePath(BRIDGE_SOCK, HOST_ID));

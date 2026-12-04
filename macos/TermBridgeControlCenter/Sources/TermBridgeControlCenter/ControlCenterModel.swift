@@ -12,12 +12,39 @@ final class ControlCenterModel: ObservableObject, @preconcurrency TermbridgeClie
         case error(String)
     }
 
+    enum RemovalRisk: Equatable {
+        case safe
+        case lastConnection
+        case lastReachableConnection
+        case lastManualConnection
+    }
+
+    enum RemovalError: LocalizedError, Equatable {
+        case lastUsableConnection(RemovalRisk)
+
+        var errorDescription: String? {
+            switch self {
+            case .lastUsableConnection(.lastConnection):
+                return "这是当前唯一的远端连接源，删除后将无法连接远端电脑（需重新配对）。"
+            case .lastUsableConnection(.lastReachableConnection):
+                return "这是当前唯一在线可用的连接，其余连接尚未就绪。删除后可能立即失去远端连接。"
+            case .lastUsableConnection(.lastManualConnection):
+                return "这是当前唯一的手动配对连接，其余条目均为自动发现连接。"
+            case .lastUsableConnection(.safe):
+                return nil
+            }
+        }
+    }
+
     @Published private(set) var agents: [AgentRecord] = []
     @Published private(set) var generatedAt: Date?
     @Published private(set) var state: LoadState = .loading
     @Published private(set) var phoneHubStatus = "Checking Phone / Watch Hub"
     @Published private(set) var phoneHubOnline = false
     @Published private(set) var topology: RelayTopology?
+    @Published private(set) var canClearHostIDAndRediscover = false
+    @Published private(set) var localOnlyRelayNotice = false
+    @Published private(set) var reachableProfileIDs: Set<UUID> = []
 
     @Published private(set) var profiles: [ConnectionSettings] = []
     @Published private(set) var activeProfileID: UUID?
@@ -28,11 +55,24 @@ final class ControlCenterModel: ObservableObject, @preconcurrency TermbridgeClie
     private var connectionLoad: Task<Void, Never>?
     private let connectionStore: MacConnectionStore
     private let cliSettingsURL: URL?
+    private let localHostIDProvider: @MainActor () -> String?
     private var remote: TermbridgeClient?
     private var retryAt = Date.distantPast
     private var remoteReady = false
     var activeProfile: ConnectionSettings? { profiles.first { $0.id == activeProfileID } }
     var sourceName: String { activeProfile?.displayName ?? "本机" }
+    var localHostID: String? {
+        if let value = localHostIDProvider()?.trimmingCharacters(in: .whitespacesAndNewlines), !value.isEmpty {
+            return value
+        }
+        if servicesEnabled,
+           let lanID = MacLANServices.shared.sharing.localHostID?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !lanID.isEmpty
+        {
+            return lanID
+        }
+        return nil
+    }
 
     private let servicesEnabled: Bool
     private var timer: Timer?
@@ -81,10 +121,12 @@ final class ControlCenterModel: ObservableObject, @preconcurrency TermbridgeClie
          profiles initialProfiles: [ConnectionSettings]? = nil, startServices: Bool = true,
          connectionStore: MacConnectionStore = MacConnectionStore(), cliSettingsURL: URL? = nil, notifications: MacNotificationCoordinator? = nil,
          loadConnections: (@Sendable () throws -> [ConnectionSettings])? = nil,
-         loadLocalAgents: (@Sendable () throws -> [AgentRecord])? = nil) {
+         loadLocalAgents: (@Sendable () throws -> [AgentRecord])? = nil,
+         localHostIDProvider: (@MainActor () -> String?)? = nil) {
         self.notifications = notifications ?? .shared
         self.peer = MacPeerService(file: startServices ? MacPeerService.defaultFile : nil)
         self.contextURL = contextURL
+        self.localHostIDProvider = localHostIDProvider ?? { try? TerminalLaunch.localHostId() }
         if let loadLocalAgents { self.loadLocalAgents = loadLocalAgents }
         else if startServices { self.loadLocalAgents = { @Sendable in try HerdrTerminalIdentity.currentAgents() } }
         else { self.loadLocalAgents = nil }
@@ -93,7 +135,12 @@ final class ControlCenterModel: ObservableObject, @preconcurrency TermbridgeClie
         self.cliSettingsURL = cliSettingsURL
         terminationObserver = NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)
             .sink { [weak self] _ in self?.disconnectTerminals() }
-        if let initialProfiles { profiles = initialProfiles }
+        if let initialProfiles {
+            profiles = MacConnectionCatalog.sanitizing(
+                ConnectionProfileState(profiles: initialProfiles, activeID: nil),
+                localHostID: localHostID
+            ).profiles
+        }
         else {
             loadingConnections = true
             let fallback = cliConnection()
@@ -113,9 +160,15 @@ final class ControlCenterModel: ObservableObject, @preconcurrency TermbridgeClie
                 self.loadingConnections = false
                 switch result {
                 case .success(let saved):
-                    self.profiles = saved
-                    if let value = UserDefaults.standard.string(forKey: "activeMacConnection"), let id = UUID(uuidString: value),
-                       saved.contains(where: { $0.id == id }) { self.activeProfileID = id }
+                    let savedActive = UserDefaults.standard.string(forKey: "activeMacConnection").flatMap(UUID.init(uuidString:))
+                    let sanitized = MacConnectionCatalog.sanitizing(
+                        ConnectionProfileState(profiles: saved, activeID: savedActive),
+                        localHostID: self.localHostID)
+                    self.profiles = sanitized.profiles
+                    self.activeProfileID = sanitized.activeID
+                    if sanitized.profiles != saved {
+                        try? self.connectionStore.save(sanitized.profiles)
+                    }
                 case .failure(let error): self.settingsError = error.localizedDescription
                 }
                 self.refresh()
@@ -587,6 +640,8 @@ final class ControlCenterModel: ObservableObject, @preconcurrency TermbridgeClie
         localRefresh?.cancel(); localRefresh = nil
         remote?.disconnect(); remote = nil; remoteReady = false
         topology = nil
+        canClearHostIDAndRediscover = false
+        localOnlyRelayNotice = false
         activeProfileID = id
         if servicesEnabled { UserDefaults.standard.set(id?.uuidString ?? "local", forKey: "activeMacConnection") }
         agents = []; generatedAt = nil; state = .loading
@@ -605,28 +660,86 @@ final class ControlCenterModel: ObservableObject, @preconcurrency TermbridgeClie
 
     @discardableResult func saveProfile(_ profile: ConnectionSettings, connect: Bool = true) throws -> ConnectionSettings {
         try requireLoadedConnections()
-        if let error = profile.validationError { throw NSError(domain: "Connection", code: 1, userInfo: [NSLocalizedDescriptionKey: error]) }
-        let next = ConnectionProfileState(profiles: profiles, activeID: activeProfileID).upserting(profile)
+        let normalized = profile.normalized()
+        if let error = normalized.validationError { throw NSError(domain: "Connection", code: 1, userInfo: [NSLocalizedDescriptionKey: error]) }
+        if MacConnectionCatalog.isLocalHost(normalized.hostID, localHostID: localHostID) {
+            throw NSError(domain: "Connection", code: 3, userInfo: [
+                NSLocalizedDescriptionKey: "这是本机的 Host ID（已内置在「本机」标签中），无需添加为远端连接。若要通过此中转发现其他电脑，请清空 Host ID 后保存。"
+            ])
+        }
+        let upserted = ConnectionProfileState(profiles: profiles, activeID: activeProfileID).upserting(normalized)
+        let next = MacConnectionCatalog.sanitizing(upserted, localHostID: localHostID)
         do { try connectionStore.save(next.profiles) }
         catch { AppDiagnostics.shared.record("configuration.save_failed", AppDiagnostics.error(error)); throw error }
         profiles = next.profiles; settingsError = nil
-        AppDiagnostics.shared.record("configuration.saved", AppDiagnostics.connection(profile))
+        AppDiagnostics.shared.record("configuration.saved", AppDiagnostics.connection(normalized))
         if connect { selectProfile(next.activeID) }
-        return next.active ?? profile
+        return next.active ?? normalized
     }
 
     func connectTopologyHost(_ hostID: String, using base: ConnectionSettings, topology: RelayTopology?) throws {
+        if MacConnectionCatalog.isLocalHost(hostID, localHostID: localHostID) {
+            selectProfile(nil)
+            return
+        }
         var candidate = base
-        candidate.profileID = UUID(); candidate.hostID = hostID
+        candidate.profileID = profiles.first(where: { !$0.hostID.isEmpty && $0.hostID == hostID })?.id ?? UUID()
+        candidate.hostID = hostID
+        candidate.origin = .manual
         if let node = topology?.nodes.first(where: { $0.role == .host && $0.hostId == hostID }) { candidate.hostName = node.name }
         try saveProfile(candidate)
     }
 
-    func removeProfile(_ id: UUID) throws {
+    @discardableResult
+    func clearActiveHostIDAndRediscover() throws -> ConnectionSettings? {
+        guard var profile = activeProfile else { return nil }
+        guard !profile.hostID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            refresh()
+            return profile
+        }
+        profile.hostID = ""
+        canClearHostIDAndRediscover = false
+        localOnlyRelayNotice = false
+        return try saveProfile(profile, connect: true)
+    }
+
+    @discardableResult
+    func switchProfileRoute(_ id: UUID, to route: ConnectionRoute) throws -> ConnectionSettings {
+        guard let existing = profiles.first(where: { $0.id == id }) else {
+            throw NSError(domain: "Connection", code: 4, userInfo: [NSLocalizedDescriptionKey: "未找到该连接源。"])
+        }
+        let switched = existing.switchingRoute(to: route)
+        return try saveProfile(switched, connect: activeProfileID == id)
+    }
+
+    func markProfileReachable(_ id: UUID, reachable: Bool) {
+        if reachable { reachableProfileIDs.insert(id) }
+        else { reachableProfileIDs.remove(id) }
+    }
+
+    func removalRisk(for id: UUID) -> RemovalRisk {
+        guard let target = profiles.first(where: { $0.id == id }) else { return .safe }
+        let others = profiles.filter { $0.id != id }
+        if others.isEmpty { return .lastConnection }
+        if reachableProfileIDs.contains(id) && others.allSatisfy({ !reachableProfileIDs.contains($0.id) }) {
+            return .lastReachableConnection
+        }
+        if target.origin == .manual && others.allSatisfy({ $0.origin == .discovered }) {
+            return .lastManualConnection
+        }
+        return .safe
+    }
+
+    func removeProfile(_ id: UUID, force: Bool = false) throws {
         try requireLoadedConnections()
+        let risk = removalRisk(for: id)
+        if !force && risk != .safe {
+            throw RemovalError.lastUsableConnection(risk)
+        }
         let next = profiles.filter { $0.id != id }
         try connectionStore.save(next)
         profiles = next
+        reachableProfileIDs.remove(id)
         // Disconnect only this app's windows for the removed connection.
         for key in Array(terminals.keys) where key.hasPrefix(id.uuidString + ":") {
             terminals[key]?.close(); terminals.removeValue(forKey: key)
@@ -670,14 +783,14 @@ final class ControlCenterModel: ObservableObject, @preconcurrency TermbridgeClie
         } else if let active = activeProfile, active.relayURL.lowercased().hasPrefix("wss://") {
             code = try CLIPairing.createURI(
                 relayURL: active.relayURL,
-                hostName: Host.current().localizedName ?? "My Mac",
+                hostName: MachineIdentity.computerName,
                 tlsPin: active.tlsFingerprint
             )
         } else {
             throw PairingCodeError.hostedRelayNotConfigured
         }
         var profile = try PairingCode.parse(code)
-        profile.hostName = Host.current().localizedName ?? "My Mac"
+        profile.hostName = MachineIdentity.computerName
         try saveProfile(profile)
         try MacConnectionStore.saveCLIProfile(profile, to: resolvedCLISettingsURL)
         return code
@@ -690,6 +803,8 @@ final class ControlCenterModel: ObservableObject, @preconcurrency TermbridgeClie
 
     private func connect(_ settings: ConnectionSettings) {
         topology = nil
+        canClearHostIDAndRediscover = false
+        localOnlyRelayNotice = false
         state = .loading; remoteReady = false; phoneHubStatus = "正在连接"
         guard servicesEnabled else { return }
         let client = TermbridgeClient(settings: settings, listener: self)
@@ -707,10 +822,15 @@ final class ControlCenterModel: ObservableObject, @preconcurrency TermbridgeClie
         switch value {
         case .failed, .disconnected:
             topology = nil
+            if let id = activeProfileID { reachableProfileIDs.remove(id) }
             let reason: String
+            var rawDetail = ""
             if let error = client.transportError { reason = ConnectionFailure.description(error) }
-            else if case .failed(let detail) = value { reason = ConnectionFailure.description(detail) }
+            else if case .failed(let detail) = value { rawDetail = detail; reason = ConnectionFailure.description(detail) }
             else { reason = ConnectionFailure.description("") }
+            let hasBoundHost = activeProfile.map { !$0.hostID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty } ?? false
+            canClearHostIDAndRediscover = hasBoundHost && ConnectionFailure.isTargetHostUnavailable(rawDetail)
+            localOnlyRelayNotice = false
             state = .error(reason + " 将自动重试。")
             agents = []; generatedAt = nil; phoneHubOnline = false; phoneHubStatus = reason
             if let profile = activeProfile {
@@ -733,21 +853,42 @@ final class ControlCenterModel: ObservableObject, @preconcurrency TermbridgeClie
             topology = RelayTopology.decode(message: message)
         case "host_list_result":
             guard let base = activeProfile else { return }
+            let hosts = message.hosts()
             let selected = message.string("selectedHostId") ?? base.hostID
-            // Key discovery by endpoint + Host ID, never by the display name.
+            let localID = localHostID
+            if base.hostID.isEmpty && !hosts.isEmpty && hosts.allSatisfy({ MacConnectionCatalog.isLocalHost($0.hostID, localHostID: localID) }) {
+                localOnlyRelayNotice = true
+                canClearHostIDAndRediscover = false
+                state = .error("此中继目前只有本机在线。请切换到「本机」标签，或在其他电脑开启 Host。")
+                agents = []; generatedAt = nil; phoneHubOnline = false; phoneHubStatus = "仅本机在线"
+                remoteReady = false; client.disconnect(); remote = nil; retryAt = Date().addingTimeInterval(15)
+                return
+            }
+            // Key discovery strictly by Host ID, merging multi-channel routes and excluding self.
             let next = MacConnectionCatalog.merging(
                 ConnectionProfileState(profiles: profiles, activeID: activeProfileID),
-                base: base, hosts: message.hosts(), selectedHostID: selected)
-            if next.profiles != profiles {
+                base: base, hosts: hosts, selectedHostID: selected, localHostID: localID)
+            if next.profiles != profiles || next.activeID != activeProfileID {
                 do { try connectionStore.save(next.profiles); profiles = next.profiles; activeProfileID = next.activeID
                     UserDefaults.standard.set(next.activeID?.uuidString, forKey: "activeMacConnection")
                 } catch { settingsError = error.localizedDescription }
             }
+            // If the relay auto-selected this local Mac on an anonymous discovery socket
+            // while catalog merging resolved a real remote Host, reconnect pinned to that remote Host.
+            if let resolvedHostID = activeProfile?.hostID, !resolvedHostID.isEmpty,
+               !selected.isEmpty, resolvedHostID != selected
+            {
+                selectProfile(activeProfileID)
+                return
+            }
         case "session_list_result":
             let nextAgents = AgentRecord.remoteRecords(message.sessions())
             agents = nextAgents
-            generatedAt = Date(); state = .ready; phoneHubOnline = true; phoneHubStatus = "已连接 · \(sourceName)"
+            generatedAt = Date(); state = .ready; phoneHubOnline = true
+            canClearHostIDAndRediscover = false; localOnlyRelayNotice = false
             if let profile = activeProfile {
+                reachableProfileIDs.insert(profile.id)
+                phoneHubStatus = "已连接 · \(profile.routeSummary)"
                 fleetEvents.ingestSnapshot(
                     hostKey: profile.id.uuidString,
                     hostName: profile.displayName,
@@ -760,10 +901,17 @@ final class ControlCenterModel: ObservableObject, @preconcurrency TermbridgeClie
                 if servicesEnabled && notificationsEnabled {
                     publishTransitions(nextAgents, profile: profile)
                 }
+            } else {
+                phoneHubStatus = "已连接 · \(sourceName)"
             }
         case "error":
             topology = nil
-            let reason = ConnectionFailure.description(message.string("message") ?? "")
+            if let id = activeProfileID { reachableProfileIDs.remove(id) }
+            let raw = message.string("message") ?? ""
+            let reason = ConnectionFailure.description(raw)
+            let hasBoundHost = activeProfile.map { !$0.hostID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty } ?? false
+            canClearHostIDAndRediscover = hasBoundHost && ConnectionFailure.isTargetHostUnavailable(raw)
+            localOnlyRelayNotice = false
             state = .error(reason)
             agents = []; generatedAt = nil; phoneHubOnline = false; phoneHubStatus = reason
             if let profile = activeProfile {
@@ -846,6 +994,7 @@ final class ControlCenterModel: ObservableObject, @preconcurrency TermbridgeClie
             let monitor = MacHostMonitor(profile: profile)
             monitor.onSnapshot = { [weak self] records in
                 guard let self, self.profiles.contains(profile) else { return }
+                self.reachableProfileIDs.insert(profile.id)
                 self.fleetEvents.ingestSnapshot(
                     hostKey: profile.id.uuidString,
                     hostName: profile.displayName,
@@ -861,6 +1010,7 @@ final class ControlCenterModel: ObservableObject, @preconcurrency TermbridgeClie
             }
             monitor.onDisconnected = { [weak self] in
                 guard let self, self.profiles.contains(profile) else { return }
+                self.reachableProfileIDs.remove(profile.id)
                 self.fleetEvents.markHostDisconnected(
                     hostKey: profile.id.uuidString,
                     hostName: profile.displayName,
@@ -872,7 +1022,7 @@ final class ControlCenterModel: ObservableObject, @preconcurrency TermbridgeClie
                 guard let self, self.profiles.contains(profile) else { return }
                 let next = MacConnectionCatalog.merging(
                     ConnectionProfileState(profiles: self.profiles, activeID: self.activeProfileID),
-                    base: profile, hosts: hosts, selectedHostID: selected)
+                    base: profile, hosts: hosts, selectedHostID: selected, localHostID: self.localHostID)
                 guard next.profiles != self.profiles else { return }
                 do {
                     try self.connectionStore.save(next.profiles)

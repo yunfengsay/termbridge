@@ -476,7 +476,7 @@ extension TermbridgeClient: URLSessionWebSocketDelegate {
     #if canImport(UIKit)
       return "iOS \(UIDevice.current.name)"
     #else
-      return "Darwin \(Host.current().localizedName ?? "client")"
+      return "Darwin \(MachineIdentity.computerName)"
     #endif
   }
 }

@@ -1,8 +1,86 @@
 import Foundation
 import Security
 import CryptoKit
+#if os(macOS)
+  import SystemConfiguration
+#endif
+
+enum MachineIdentity {
+  /// Single authoritative machine display name on macOS (`ComputerName`, matching `scutil --get ComputerName`).
+  static var computerName: String {
+    #if os(macOS)
+      if let name = SCDynamicStoreCopyComputerName(nil, nil) as String? {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty { return trimmed }
+      }
+      if let localized = Host.current().localizedName?.trimmingCharacters(in: .whitespacesAndNewlines),
+         !localized.isEmpty
+      {
+        return localized
+      }
+      let raw = ProcessInfo.processInfo.hostName.trimmingCharacters(in: .whitespacesAndNewlines)
+      let stripped = raw.lowercased().hasSuffix(".local") ? String(raw.dropLast(6)) : raw
+      return stripped.isEmpty ? "Mac" : stripped
+    #else
+      return "TermBridge"
+    #endif
+  }
+}
 
 enum ConnectionMode: String, Codable { case relay, direct }
+
+enum ConnectionOrigin: String, Codable, Equatable {
+  case manual
+  case discovered
+
+  var label: String { self == .discovered ? "自动发现" : "手动配对" }
+}
+
+struct ConnectionRoute: Codable, Equatable, Hashable {
+  var relayURL: String
+  var secret: String
+  var tlsFingerprint: String
+  var mode: ConnectionMode?
+
+  var normalizedFingerprint: String {
+    tlsFingerprint.filter { $0.isLetter || $0.isNumber }.lowercased()
+  }
+
+  var isDirectConnection: Bool {
+    if let mode { return mode == .direct }
+    return LANConnection.isDirectEndpoint(relayURL)
+      && LANConnection.isPrivate(URL(string: relayURL)?.host ?? "")
+  }
+
+  var channelLabel: String { isDirectConnection ? "内网直连" : "中继" }
+
+  var endpointSummary: String {
+    let trimmed = relayURL.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard let url = URL(string: trimmed), let host = url.host, !host.isEmpty else { return trimmed }
+    if let port = url.port { return "\(host):\(port)" }
+    return host
+  }
+
+  func normalized() -> ConnectionRoute {
+    ConnectionRoute(
+      relayURL: relayURL.trimmingCharacters(in: .whitespacesAndNewlines),
+      secret: secret,
+      tlsFingerprint: normalizedFingerprint,
+      mode: mode)
+  }
+
+  func sameEndpoint(as other: ConnectionRoute) -> Bool {
+    sameURL(as: other)
+      && secret == other.secret
+      && normalizedFingerprint == other.normalizedFingerprint
+  }
+
+  func sameURL(as other: ConnectionRoute) -> Bool {
+    relayURL.trimmingCharacters(in: .whitespacesAndNewlines)
+      .caseInsensitiveCompare(other.relayURL.trimmingCharacters(in: .whitespacesAndNewlines))
+      == .orderedSame
+  }
+}
 
 struct ConnectionSettings: Equatable, Identifiable {
   var profileID: UUID
@@ -12,6 +90,8 @@ struct ConnectionSettings: Equatable, Identifiable {
   var tlsFingerprint: String
   var hostName: String
   var mode: ConnectionMode?
+  var origin: ConnectionOrigin
+  var alternateRoutes: [ConnectionRoute]
 
   // Old records did not store the user's selection. Preserve the historical
   // private-address default; a public/corporate IPv4 alone never implies LAN.
@@ -22,10 +102,43 @@ struct ConnectionSettings: Equatable, Identifiable {
   }
 
   var id: UUID { profileID }
+  var isDiscovered: Bool { origin == .discovered }
+  var originLabel: String { origin.label }
+  var channelLabel: String { isDirectConnection ? "内网直连" : "中继" }
+
+  var primaryRoute: ConnectionRoute {
+    ConnectionRoute(
+      relayURL: relayURL,
+      secret: secret,
+      tlsFingerprint: normalizedFingerprint,
+      mode: mode
+    ).normalized()
+  }
+
+  var allRoutes: [ConnectionRoute] {
+    var routes = [primaryRoute]
+    for route in alternateRoutes.map({ $0.normalized() }) where !route.relayURL.isEmpty {
+      if !routes.contains(where: { $0.sameURL(as: route) }) {
+        routes.append(route)
+      }
+    }
+    return routes
+  }
+
+  var routeSummary: String {
+    let alternates = allRoutes.dropFirst()
+    guard !alternates.isEmpty else { return channelLabel }
+    let hasAlternateDirect = alternates.contains(where: \.isDirectConnection)
+    let hasAlternateRelay = alternates.contains(where: { !$0.isDirectConnection })
+    if isDirectConnection && hasAlternateRelay { return "内网直连 · 中继可用" }
+    if !isDirectConnection && hasAlternateDirect { return "中继 · 内网直连可用" }
+    return "\(channelLabel) · 共 \(allRoutes.count) 条通道"
+  }
 
   init(
     profileID: UUID = UUID(), relayURL: String, hostID: String, secret: String,
-    tlsFingerprint: String, hostName: String = "", mode: ConnectionMode? = nil
+    tlsFingerprint: String, hostName: String = "", mode: ConnectionMode? = nil,
+    origin: ConnectionOrigin = .manual, alternateRoutes: [ConnectionRoute] = []
   ) {
     self.profileID = profileID
     self.relayURL = relayURL
@@ -34,6 +147,8 @@ struct ConnectionSettings: Equatable, Identifiable {
     self.tlsFingerprint = tlsFingerprint
     self.hostName = hostName
     self.mode = mode
+    self.origin = origin
+    self.alternateRoutes = alternateRoutes
   }
 
   var normalizedFingerprint: String {
@@ -80,18 +195,75 @@ struct ConnectionSettings: Equatable, Identifiable {
   }
 
   func normalized() -> ConnectionSettings {
-    ConnectionSettings(
-      profileID: profileID,
+    let primary = ConnectionRoute(
       relayURL: relayURL.trimmingCharacters(in: .whitespacesAndNewlines),
-      hostID: hostID.trimmingCharacters(in: .whitespacesAndNewlines), secret: secret,
+      secret: secret,
       tlsFingerprint: normalizedFingerprint,
-      hostName: hostName.trimmingCharacters(in: .whitespacesAndNewlines), mode: mode)
+      mode: mode)
+    var deduplicatedAlternates: [ConnectionRoute] = []
+    for route in alternateRoutes.map({ $0.normalized() }) where !route.relayURL.isEmpty {
+      if route.sameURL(as: primary) { continue }
+      if let index = deduplicatedAlternates.firstIndex(where: { $0.sameURL(as: route) }) {
+        deduplicatedAlternates[index] = route
+      } else {
+        deduplicatedAlternates.append(route)
+      }
+    }
+    return ConnectionSettings(
+      profileID: profileID,
+      relayURL: primary.relayURL,
+      hostID: hostID.trimmingCharacters(in: .whitespacesAndNewlines), secret: secret,
+      tlsFingerprint: primary.tlsFingerprint,
+      hostName: hostName.trimmingCharacters(in: .whitespacesAndNewlines), mode: mode,
+      origin: origin, alternateRoutes: deduplicatedAlternates)
+  }
+
+  func addingAlternateRoute(_ route: ConnectionRoute) -> ConnectionSettings {
+    let candidate = route.normalized()
+    guard !candidate.relayURL.isEmpty else { return normalized() }
+    var next = normalized()
+    if next.primaryRoute.sameURL(as: candidate) {
+      return next
+    }
+    if let index = next.alternateRoutes.firstIndex(where: { $0.sameURL(as: candidate) }) {
+      next.alternateRoutes[index] = candidate
+    } else {
+      next.alternateRoutes.append(candidate)
+    }
+    return next
+  }
+
+  func switchingRoute(to route: ConnectionRoute) -> ConnectionSettings {
+    let target = route.normalized()
+    guard !target.relayURL.isEmpty else { return normalized() }
+    let current = normalized()
+    guard !current.primaryRoute.sameURL(as: target) else { return current }
+    var alternates = current.alternateRoutes.filter { !$0.sameURL(as: target) }
+    if !current.primaryRoute.relayURL.isEmpty {
+      alternates.insert(current.primaryRoute, at: 0)
+    }
+    return ConnectionSettings(
+      profileID: current.profileID,
+      relayURL: target.relayURL,
+      hostID: current.hostID,
+      secret: target.secret,
+      tlsFingerprint: target.tlsFingerprint,
+      hostName: current.hostName,
+      mode: target.mode,
+      origin: current.origin,
+      alternateRoutes: alternates
+    ).normalized()
   }
 
   func sharesEndpoint(with other: ConnectionSettings) -> Bool {
     relayURL.trimmingCharacters(in: .whitespacesAndNewlines)
-      == other.relayURL.trimmingCharacters(in: .whitespacesAndNewlines)
+      .caseInsensitiveCompare(other.relayURL.trimmingCharacters(in: .whitespacesAndNewlines))
+      == .orderedSame
       && secret == other.secret && normalizedFingerprint == other.normalizedFingerprint
+  }
+
+  func hasRoute(matching endpoint: ConnectionRoute) -> Bool {
+    allRoutes.contains { $0.sameEndpoint(as: endpoint) }
   }
 
   static let defaults = ConnectionSettings(
@@ -112,9 +284,9 @@ struct ConnectionProfileState: Equatable {
     var result = profiles
     let activeIndex = result.firstIndex { $0.profileID == activeID }
     let sameID = result.firstIndex { $0.profileID == normalized.profileID }
+    // Deduplicate strictly by hostID (never by name or splitting one hostID across endpoints).
     let sameHost = normalized.hostID.isEmpty ? nil : result.firstIndex {
-      $0.hostID == normalized.hostID
-        && $0.relayURL.caseInsensitiveCompare(normalized.relayURL) == .orderedSame
+      !$0.hostID.isEmpty && $0.hostID == normalized.hostID
     }
     let sameAnonymous = normalized.hostID.isEmpty ? result.firstIndex {
       $0.hostID.isEmpty && $0.sharesEndpoint(with: normalized)
@@ -127,11 +299,45 @@ struct ConnectionProfileState: Equatable {
     let index = sameID ?? sameHost ?? sameAnonymous ?? resolvesActiveAnonymous
     let stored: ConnectionSettings
     if let index {
-      stored = ConnectionSettings(
-        profileID: result[index].profileID, relayURL: normalized.relayURL,
-        hostID: normalized.hostID, secret: normalized.secret,
-        tlsFingerprint: normalized.tlsFingerprint, hostName: normalized.hostName, mode: normalized.mode)
-      result[index] = stored
+      let existing = result[index]
+      var merged = ConnectionSettings(
+        profileID: existing.profileID,
+        relayURL: normalized.relayURL,
+        hostID: normalized.hostID,
+        secret: normalized.secret,
+        tlsFingerprint: normalized.tlsFingerprint,
+        hostName: normalized.hostName.isEmpty ? existing.hostName : normalized.hostName,
+        mode: normalized.mode,
+        origin: (existing.origin == .manual || normalized.origin == .manual) ? .manual : .discovered,
+        alternateRoutes: normalized.alternateRoutes
+      ).normalized()
+      // Preserve any previously known channel(s) on the same machine as alternate routes.
+      if !existing.hostID.isEmpty && existing.hostID == normalized.hostID {
+        if !existing.primaryRoute.sameURL(as: merged.primaryRoute) {
+          merged = merged.addingAlternateRoute(existing.primaryRoute)
+        }
+        for route in existing.alternateRoutes {
+          merged = merged.addingAlternateRoute(route)
+        }
+      }
+      result[index] = merged
+      // If editing a profile gave it the same hostID as another existing profile, fold that duplicate in.
+      if !merged.hostID.isEmpty {
+        var duplicateIndices: [Int] = []
+        for (otherIndex, other) in result.enumerated()
+        where otherIndex != index && other.hostID == merged.hostID {
+          if other.origin == .manual { merged.origin = .manual }
+          for route in other.allRoutes {
+            merged = merged.addingAlternateRoute(route)
+          }
+          duplicateIndices.append(otherIndex)
+        }
+        result[index] = merged
+        for duplicateIndex in duplicateIndices.reversed() {
+          result.remove(at: duplicateIndex)
+        }
+      }
+      stored = merged
     } else {
       stored = normalized
       result.append(stored)
@@ -141,19 +347,70 @@ struct ConnectionProfileState: Equatable {
   }
 
   func mergingHosts(
-    base: ConnectionSettings, hosts: [HostInfo], selectedHostID: String?
+    base: ConnectionSettings, hosts: [HostInfo], selectedHostID: String?, localHostID: String? = nil
   ) -> ConnectionProfileState {
+    let normalizedLocal = localHostID?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    let remoteHosts = hosts.filter { normalizedLocal.isEmpty || $0.hostID != normalizedLocal }
+    guard !remoteHosts.isEmpty else { return self }
+    let effectiveSelected: String?
+    if let selectedHostID, !selectedHostID.isEmpty, selectedHostID != normalizedLocal,
+       remoteHosts.contains(where: { $0.hostID == selectedHostID })
+    {
+      effectiveSelected = selectedHostID
+    } else if base.hostID.isEmpty {
+      effectiveSelected = remoteHosts.first?.hostID
+    } else {
+      effectiveSelected = nil
+    }
     var next = self
-    for host in hosts {
-      let existing = next.profiles.first {
-        $0.hostID == host.hostID
-          && $0.relayURL.caseInsensitiveCompare(base.relayURL) == .orderedSame
+    for host in remoteHosts {
+      if let existing = next.profiles.first(where: { !$0.hostID.isEmpty && $0.hostID == host.hostID }) {
+        var updated = existing
+        if updated.hostName.isEmpty || updated.origin == .discovered || updated.hostName.lowercased().hasSuffix(".local") {
+          updated.hostName = host.name
+        }
+        if updated.sharesEndpoint(with: base) {
+          updated.relayURL = base.relayURL
+          updated.secret = base.secret
+          updated.tlsFingerprint = base.tlsFingerprint
+          updated.mode = base.mode
+        } else {
+          updated = updated.addingAlternateRoute(base.primaryRoute)
+        }
+        if host.hostID == effectiveSelected && base.hostID.isEmpty && base.origin == .manual {
+          updated.origin = .manual
+        }
+        next = next.upserting(updated, select: host.hostID == effectiveSelected)
+        if host.hostID == effectiveSelected && base.hostID.isEmpty && updated.profileID != base.profileID {
+          next = next.removing(base.profileID)
+          next.activeID = updated.profileID
+        }
+      } else if host.hostID == effectiveSelected && base.hostID.isEmpty,
+                next.profiles.contains(where: { $0.profileID == base.profileID })
+      {
+        let resolved = ConnectionSettings(
+          profileID: base.profileID,
+          relayURL: base.relayURL,
+          hostID: host.hostID,
+          secret: base.secret,
+          tlsFingerprint: base.tlsFingerprint,
+          hostName: host.name,
+          mode: base.mode,
+          origin: base.origin,
+          alternateRoutes: base.alternateRoutes)
+        next = next.upserting(resolved, select: true)
+      } else {
+        let discovered = ConnectionSettings(
+          profileID: UUID(),
+          relayURL: base.relayURL,
+          hostID: host.hostID,
+          secret: base.secret,
+          tlsFingerprint: base.tlsFingerprint,
+          hostName: host.name,
+          mode: base.mode,
+          origin: .discovered)
+        next = next.upserting(discovered, select: host.hostID == effectiveSelected)
       }
-      let candidate = ConnectionSettings(
-        profileID: existing?.profileID ?? (host.hostID == selectedHostID ? base.profileID : UUID()),
-        relayURL: base.relayURL, hostID: host.hostID, secret: base.secret,
-        tlsFingerprint: base.tlsFingerprint, hostName: host.name, mode: base.mode)
-      next = next.upserting(candidate, select: host.hostID == selectedHostID)
     }
     return next
   }
@@ -181,6 +438,12 @@ extension Notification.Name {
 }
 
 enum SettingsStore {
+  private struct RouteMetadata: Codable {
+    let relayURL: String
+    let tlsFingerprint: String
+    let mode: ConnectionMode?
+  }
+
   private struct Record: Codable {
     let profileID: UUID
     let relayURL: String
@@ -188,6 +451,8 @@ enum SettingsStore {
     let tlsFingerprint: String
     let hostName: String
     let mode: ConnectionMode?
+    let origin: ConnectionOrigin?
+    let alternateRoutes: [RouteMetadata]?
   }
 
   private static let profilesKey = "connectionProfilesV3"
@@ -284,10 +549,18 @@ enum SettingsStore {
       let records = try? JSONDecoder().decode([Record].self, from: data)
     {
       let profiles = records.map { record in
-        ConnectionSettings(
+        let alternates = (record.alternateRoutes ?? []).enumerated().map { index, route in
+          ConnectionRoute(
+            relayURL: route.relayURL,
+            secret: readSecret(account: "\(record.profileID.uuidString):route:\(index)"),
+            tlsFingerprint: route.tlsFingerprint,
+            mode: route.mode)
+        }
+        return ConnectionSettings(
           profileID: record.profileID, relayURL: record.relayURL, hostID: record.hostID,
           secret: readSecret(account: record.profileID.uuidString),
-          tlsFingerprint: record.tlsFingerprint, hostName: record.hostName, mode: record.mode)
+          tlsFingerprint: record.tlsFingerprint, hostName: record.hostName, mode: record.mode,
+          origin: record.origin ?? .manual, alternateRoutes: alternates)
       }
       let activeID = defaults.string(forKey: activeKey).flatMap(UUID.init(uuidString:))
       return ConnectionProfileState(profiles: profiles, activeID: activeID)
@@ -308,14 +581,30 @@ enum SettingsStore {
   private static func persist(_ state: ConnectionProfileState, notify: Bool = true) {
     let defaults = UserDefaults.standard
     let records = state.profiles.map {
-      Record(profileID: $0.profileID, relayURL: $0.relayURL, hostID: $0.hostID,
-        tlsFingerprint: $0.normalizedFingerprint, hostName: $0.hostName, mode: $0.mode)
+      Record(
+        profileID: $0.profileID, relayURL: $0.relayURL, hostID: $0.hostID,
+        tlsFingerprint: $0.normalizedFingerprint, hostName: $0.hostName, mode: $0.mode,
+        origin: $0.origin,
+        alternateRoutes: $0.alternateRoutes.isEmpty
+          ? nil
+          : $0.alternateRoutes.map {
+            RouteMetadata(relayURL: $0.relayURL, tlsFingerprint: $0.normalizedFingerprint, mode: $0.mode)
+          })
     }
     if let data = try? JSONEncoder().encode(records) { defaults.set(data, forKey: profilesKey) }
     if let activeID = state.activeID { defaults.set(activeID.uuidString, forKey: activeKey) }
     else { defaults.removeObject(forKey: activeKey) }
-    let retained = Set(state.profiles.map { $0.profileID.uuidString })
-    for profile in state.profiles { saveSecret(profile.secret, account: profile.profileID.uuidString) }
+    var retained = Set<String>()
+    for profile in state.profiles {
+      let primaryAccount = profile.profileID.uuidString
+      retained.insert(primaryAccount)
+      saveSecret(profile.secret, account: primaryAccount)
+      for (index, route) in profile.alternateRoutes.enumerated() {
+        let routeAccount = "\(primaryAccount):route:\(index)"
+        retained.insert(routeAccount)
+        saveSecret(route.secret, account: routeAccount)
+      }
+    }
     if let previous = try? keychainAccounts() {
       for account in previous where account != legacyKeychainAccount && !retained.contains(account) {
         deleteSecret(account: account)

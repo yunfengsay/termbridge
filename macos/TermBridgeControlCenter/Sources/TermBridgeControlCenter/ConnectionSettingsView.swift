@@ -29,6 +29,8 @@ struct ConnectionSettingsView: View {
     @State private var pairing = ""
     @State private var message: String?
     @State private var removeID: UUID?
+    @State private var guardedRemoveID: UUID?
+    @State private var guardedRemoveRisk: ControlCenterModel.RemovalRisk = .safe
     @State private var showAdvancedTLS = false
     @AppStorage("agentNotificationsEnabled") private var notifications = true
     @AppStorage("session.defaultUI") private var sessionUI = "auto"
@@ -341,6 +343,33 @@ struct ConnectionSettingsView: View {
                 // Connection Editor Card
                 connectionEditorCard
 
+                if let currentProfile = editingProfile, !currentProfile.alternateRoutes.isEmpty {
+                    SettingsCardSection("可用通道（已按 Host ID 合并）") {
+                        ForEach(Array(currentProfile.allRoutes.enumerated()), id: \.offset) { index, route in
+                            if index > 0 { SettingsRowDivider(leadingInset: 16) }
+                            HStack(spacing: 12) {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(route.channelLabel)
+                                        .font(.system(size: 13, weight: .medium))
+                                        .foregroundStyle(.primary)
+                                    Text(route.endpointSummary)
+                                        .font(.system(size: 11.5))
+                                        .foregroundStyle(.secondary)
+                                }
+                                Spacer(minLength: 8)
+                                if index == 0 {
+                                    SettingsStatusLabel(text: "当前使用", tone: .active)
+                                } else {
+                                    Button("切换到此通道") { switchRoute(route, for: currentProfile.id) }
+                                        .controlSize(.small)
+                                }
+                            }
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 10)
+                        }
+                    }
+                }
+
                 // Quick Mobile Pairing Code Card
                 SettingsCardSection(
                     "从手机相同的配对码添加",
@@ -378,7 +407,7 @@ struct ConnectionSettingsView: View {
             model.refreshNotificationPreferences()
         }
         .confirmationDialog(
-            "删除此连接？远端会话会继续运行。",
+            removalConfirmationTitle,
             isPresented: Binding(get: { removeID != nil }, set: { if !$0 { removeID = nil } })
         ) {
             Button("删除连接", role: .destructive) {
@@ -393,10 +422,29 @@ struct ConnectionSettingsView: View {
                 removeID = nil
             }
         }
+        .alert(
+            guardedRemovalTitle,
+            isPresented: Binding(get: { guardedRemoveID != nil }, set: { if !$0 { guardedRemoveID = nil } })
+        ) {
+            Button("保留连接", role: .cancel) { guardedRemoveID = nil }
+            Button("仍要删除", role: .destructive) {
+                if let id = guardedRemoveID {
+                    do {
+                        try model.removeProfile(id, force: true)
+                        reset()
+                    } catch {
+                        message = error.localizedDescription
+                    }
+                }
+                guardedRemoveID = nil
+            }
+        } message: {
+            Text(guardedRemovalMessage)
+        }
     }
 
     private var localSourceRow: some View {
-        let localHost = TopologyDevicePresentation.cleanDeviceTitle(ProcessInfo.processInfo.hostName, role: .host)
+        let localHost = TopologyDevicePresentation.cleanDeviceTitle(MachineIdentity.computerName, role: .host)
         return HStack(spacing: 12) {
             SettingsIconTile(symbol: "desktopcomputer", size: 30, iconSize: 13.5)
             VStack(alignment: .leading, spacing: 2) {
@@ -470,12 +518,7 @@ struct ConnectionSettingsView: View {
     }
 
     private func profileRouteSummary(_ profile: ConnectionSettings) -> String {
-        let modeText = profile.isDirectConnection ? "内网直连" : "中转服务"
-        if let url = URL(string: profile.relayURL), let host = url.host, !host.isEmpty {
-            let portSuffix = url.port.map { ":\($0)" } ?? ""
-            return "\(modeText) · \(host)\(portSuffix)"
-        }
-        return "\(modeText) · \(profile.relayURL)"
+        "\(profile.originLabel) · \(profile.routeSummary) · \(profile.primaryRoute.endpointSummary)"
     }
 
     private var connectionEditorCard: some View {
@@ -516,6 +559,17 @@ struct ConnectionSettingsView: View {
                 SettingsRowDivider(leadingInset: 0)
 
                 VStack(alignment: .leading, spacing: 12) {
+                    if let currentProfile = editingProfile {
+                        editorFieldRow("来源") {
+                            HStack(spacing: 8) {
+                                Text(currentProfile.originLabel)
+                                    .font(.system(size: 12.5))
+                                    .foregroundStyle(.primary)
+                                Spacer(minLength: 0)
+                            }
+                        }
+                    }
+
                     editorFieldRow("名称") {
                         TextField("例如 Mac mini · 局域网", text: $name)
                             .textFieldStyle(.roundedBorder)
@@ -605,7 +659,7 @@ struct ConnectionSettingsView: View {
                     Spacer(minLength: 8)
 
                     if let editingID {
-                        Button("删除连接", role: .destructive) { removeID = editingID }
+                        Button("删除连接", role: .destructive) { requestRemoval(of: editingID) }
                     }
                 }
                 .padding(.horizontal, 16)
@@ -620,7 +674,16 @@ struct ConnectionSettingsView: View {
                         .accessibilityIdentifier("connection-test-result")
 
                         if connectionFailed {
-                            HStack {
+                            HStack(spacing: 10) {
+                                if canRecoverStaleHostID {
+                                    Button("清空 ID 并自动发现") {
+                                        host = ""
+                                        testConnection(saveAfter: true)
+                                    }
+                                    .buttonStyle(.borderedProminent)
+                                    .controlSize(.small)
+                                    .accessibilityIdentifier("settings-clear-host-id-rediscover")
+                                }
                                 Spacer()
                                 Button("查看诊断日志") { category = 6 }
                                     .buttonStyle(.link)
@@ -834,11 +897,16 @@ struct ConnectionSettingsView: View {
         probeTask = Task { @MainActor in
             defer { if probeID == token { checking = false; probeTask = nil } }
             do {
-                let verified = try await MacConnectionTest.run(candidate, discoverCertificate: direct) { stage in
+                let verified = try await MacConnectionTest.run(
+                    candidate,
+                    discoverCertificate: direct,
+                    excludeHostID: model.localHostID
+                ) { stage in
                     if probeID == token { connectionResult = stage }
                 }
                 guard !Task.isCancelled, probeID == token else { return }
                 fingerprint = verified.tlsFingerprint; host = verified.hostID
+                if !verified.hostName.isEmpty { name = verified.hostName }
                 connectionResult = "连接成功：密码验证通过，\(verified.displayName) 已响应。"
                 if saveAfter { persist(verified) }
             } catch {
@@ -849,8 +917,68 @@ struct ConnectionSettingsView: View {
         }
     }
 
+    private var editingProfile: ConnectionSettings? {
+        editingID.flatMap { id in model.profiles.first(where: { $0.id == id }) }
+    }
+
+    private var canRecoverStaleHostID: Bool {
+        !host.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && ConnectionFailure.isTargetHostUnavailable(connectionResult ?? "")
+    }
+
+    private var removalConfirmationTitle: String {
+        guard let id = removeID, let target = model.profiles.first(where: { $0.id == id }) else {
+            return "删除此连接？远端会话会继续运行。"
+        }
+        return "删除「\(target.displayName)」（\(target.originLabel)）？远端会话会继续运行。"
+    }
+
+    private var guardedRemovalTitle: String {
+        switch guardedRemoveRisk {
+        case .lastConnection: return "这是唯一的远端连接源"
+        case .lastReachableConnection: return "这是当前唯一可用的连接"
+        case .lastManualConnection: return "这是唯一的手动配对连接"
+        case .safe: return "确认删除连接"
+        }
+    }
+
+    private var guardedRemovalMessage: String {
+        let targetName = guardedRemoveID.flatMap { id in model.profiles.first(where: { $0.id == id })?.displayName } ?? "此连接"
+        switch guardedRemoveRisk {
+        case .lastConnection:
+            return "删除「\(targetName)」后将没有任何远端连接，需重新配对才能连接远端电脑。确定要删除吗？"
+        case .lastReachableConnection:
+            return "「\(targetName)」当前在线，其余连接尚未就绪。删除后可能立即失去远端连接，确定仍要删除吗？"
+        case .lastManualConnection:
+            return "其余条目均为自动发现连接。删除「\(targetName)」后将不再保留手动配对源，确定仍要删除吗？"
+        case .safe:
+            return "远端会话会继续运行。"
+        }
+    }
+
+    private func requestRemoval(of id: UUID) {
+        let risk = model.removalRisk(for: id)
+        if risk == .safe {
+            removeID = id
+        } else {
+            guardedRemoveRisk = risk
+            guardedRemoveID = id
+        }
+    }
+
+    private func switchRoute(_ route: ConnectionRoute, for id: UUID) {
+        do {
+            let updated = try model.switchProfileRoute(id, to: route)
+            edit(updated)
+            message = "已切换为\(updated.channelLabel)。"
+        } catch {
+            message = error.localizedDescription
+        }
+    }
+
     private func makeCandidate() throws -> ConnectionSettings {
         let endpoint = direct ? try LANConnection.endpoint(address: relay, port: port, useTLS: useTLS) : relay
+        let existingAlternates = editingProfile?.alternateRoutes ?? []
         let candidate = ConnectionSettings(
             profileID: editingID ?? UUID(),
             relayURL: endpoint,
@@ -858,7 +986,9 @@ struct ConnectionSettingsView: View {
             secret: secret,
             tlsFingerprint: direct && !useTLS ? "" : fingerprint,
             hostName: name,
-            mode: direct ? .direct : .relay
+            mode: direct ? .direct : .relay,
+            origin: .manual,
+            alternateRoutes: existingAlternates
         ).normalized()
         let error = candidate.validationError ?? (direct && !(1...256).contains(secret.count) ? "连接密码须为 1–256 个字符，请在服务端复制连接密码。" : nil)
         if let error { throw NSError(domain: "Connection", code: 1, userInfo: [NSLocalizedDescriptionKey: error]) }

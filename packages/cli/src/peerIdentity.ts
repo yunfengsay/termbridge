@@ -1,8 +1,9 @@
 import { randomUUID } from 'node:crypto';
 import { linkSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
-import { homedir, hostname } from 'node:os';
+import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import type { ControlMessage } from '@termbridge/protocol';
+import { resolveMachineDisplayName } from '@termbridge/settings';
 
 /** Random installation identity, shared by all CLI connections on this computer. */
 export function resolvePeerDeviceId(file = process.env.TB_PEER_ID_FILE || join(homedir(), '.termbridge', 'peer-id')): string {
@@ -33,7 +34,7 @@ export function resolvePeerDeviceId(file = process.env.TB_PEER_ID_FILE || join(h
 /** Advertise implementation capabilities, never permission or secret material. */
 export function desktopPeerRegistration(deviceId: string): Extract<ControlMessage, { t: 'peer_register' }> {
   return {
-    t: 'peer_register', deviceId, platform: process.platform, name: hostname().slice(0, 128),
+    t: 'peer_register', deviceId, platform: process.platform, name: resolveMachineDisplayName().slice(0, 128),
     role: 'manager', capabilities: ['peer.desktop', 'peer.exec', 'peer.fs'],
   };
 }

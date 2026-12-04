@@ -23,6 +23,7 @@ final class SessionNavigatorState: ObservableObject {
     @Published fileprivate(set) var hosts: [Host] = []
     @Published fileprivate(set) var activeHostID = "local"
     @Published fileprivate(set) var listState: ControlCenterModel.LoadState = .loading
+    @Published fileprivate(set) var canClearHostIDAndRediscover = false
     /// The selected session's ID, when it belongs to the Host the list shows.
     @Published fileprivate(set) var selectedRowID: String?
     /// What the detail shows instead of a session; nil while one is on screen.
@@ -32,6 +33,7 @@ final class SessionNavigatorState: ObservableObject {
     var chooseHost: (String) -> Void = { _ in }
     var refresh: () -> Void = {}
     var prepareNewSession: () -> Void = {}
+    var clearHostIDAndRediscover: () -> Void = {}
 
     var rows: [SessionDirectory.Row] { groups.flatMap(\.rows) }
     func row(_ id: String) -> SessionDirectory.Row? { rows.first { $0.id == id } }
@@ -136,6 +138,7 @@ final class SessionNavigatorController: NSWindowController, NSWindowDelegate, NS
         }
         state.refresh = { [weak model] in model?.refresh() }
         state.prepareNewSession = { [weak model] in model?.prepareNewSession() }
+        state.clearHostIDAndRediscover = { [weak model] in _ = try? model?.clearActiveHostIDAndRediscover() }
         // `@Published` delivers the new value before the property changes, so
         // each sink uses the value it is given rather than reading the model.
         // The list refreshes every few seconds; unchanged values publish nothing.
@@ -164,6 +167,9 @@ final class SessionNavigatorController: NSWindowController, NSWindowDelegate, NS
         }.store(in: &observations)
         model.$state.sink { [weak self] value in
             if self?.state.listState != value { self?.state.listState = value }
+        }.store(in: &observations)
+        model.$canClearHostIDAndRediscover.sink { [weak self] value in
+            if self?.state.canClearHostIDAndRediscover != value { self?.state.canClearHostIDAndRediscover = value }
         }.store(in: &observations)
     }
 
@@ -487,8 +493,16 @@ struct SessionNavigatorSidebar: View {
             case .loading:
                 ProgressView().controlSize(.small)
             case .error(let message):
-                Text(message).font(.callout).foregroundStyle(.secondary)
-                    .multilineTextAlignment(.center).padding(16)
+                VStack(spacing: 10) {
+                    Text(message).font(.callout).foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                    if state.canClearHostIDAndRediscover {
+                        Button("清空 ID 并自动发现", action: state.clearHostIDAndRediscover)
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.small)
+                    }
+                }
+                .padding(16)
             case .ready:
                 Text("还没有会话").font(.callout).foregroundStyle(.secondary)
             }

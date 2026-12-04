@@ -262,7 +262,7 @@ struct LANSettingsView: View {
                             "本机提供的中转",
                             topology: topology,
                             worker: service.relay,
-                            localHostID: service.sharingUsesLocalRelay ? service.sharing.localHostID : nil
+                            localHostID: service.sharing.localHostID ?? model.localHostID
                         )
                     }
                     if let topology = service.sharing.topology, !service.sharingUsesLocalRelay || service.relay.topology == nil {
@@ -270,7 +270,7 @@ struct LANSettingsView: View {
                             "本机共享的连接",
                             topology: topology,
                             worker: service.sharing,
-                            localHostID: service.sharing.localHostID
+                            localHostID: service.sharing.localHostID ?? model.localHostID
                         )
                     }
                     if service.relay.topology == nil && service.sharing.topology == nil {

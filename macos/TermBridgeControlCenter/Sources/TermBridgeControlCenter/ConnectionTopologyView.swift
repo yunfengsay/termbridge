@@ -9,7 +9,7 @@ struct ConnectionTopologyView: View {
         VStack(alignment: .leading, spacing: 10) {
             if let topology = model.topology {
                 ScrollView {
-                    RelayTopologyView(topology: topology, relayEndpoint: model.activeProfile?.relayURL) { host in
+                    RelayTopologyView(topology: topology, localHostID: model.localHostID, relayEndpoint: model.activeProfile?.relayURL) { host in
                         guard let profile = model.activeProfile else { return }
                         do {
                             try model.connectTopologyHost(host, using: profile, topology: topology)
@@ -35,7 +35,7 @@ struct ConnectionTopologyView: View {
 
     private var localOnlyCanvas: some View {
         let hostName = TopologyDevicePresentation.cleanDeviceTitle(
-            ProcessInfo.processInfo.hostName,
+            MachineIdentity.computerName,
             role: .host
         )
         let kind: TopologyHardwareKind = hostName.lowercased().contains("mini") ? .macMini : .macBook

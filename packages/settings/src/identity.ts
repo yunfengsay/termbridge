@@ -1,6 +1,7 @@
+import { spawnSync } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
-import { homedir, networkInterfaces, type NetworkInterfaceInfo } from 'node:os';
+import { homedir, hostname, networkInterfaces, type NetworkInterfaceInfo } from 'node:os';
 import { dirname, join } from 'node:path';
 
 const HOST_ID_PATTERN = /^[a-zA-Z0-9._:-]{1,128}$/;
@@ -56,4 +57,49 @@ function interfaceRank(name: string): number {
   if (name === 'en0' || name === 'eth0') return 0;
   if (/^(en|eth)\d+$/.test(name)) return 1;
   return 2;
+}
+
+export interface MachineDisplayNameOptions {
+  platform?: NodeJS.Platform;
+  readMacComputerName?: () => string | undefined;
+  readHostname?: () => string;
+}
+
+let cachedMacComputerName: string | null | undefined;
+
+function defaultReadMacComputerName(): string | undefined {
+  if (cachedMacComputerName !== undefined) return cachedMacComputerName ?? undefined;
+  try {
+    const result = spawnSync('/usr/sbin/scutil', ['--get', 'ComputerName'], {
+      encoding: 'utf8',
+      timeout: 500,
+    });
+    const value = result.status === 0 ? result.stdout.trim() : '';
+    cachedMacComputerName = value || null;
+    return cachedMacComputerName ?? undefined;
+  } catch {
+    cachedMacComputerName = null;
+    return undefined;
+  }
+}
+
+/**
+ * Single authoritative machine display name across Host, Relay, LAN, and CLI:
+ * explicit HOST_NAME > macOS ComputerName (System Settings) > hostname without `.local`.
+ */
+export function resolveMachineDisplayName(
+  env: NodeJS.ProcessEnv = process.env,
+  options: MachineDisplayNameOptions = {},
+): string {
+  const explicit = env.HOST_NAME?.trim();
+  if (explicit) return explicit;
+
+  const platform = options.platform ?? process.platform;
+  if (platform === 'darwin') {
+    const computerName = (options.readMacComputerName ?? defaultReadMacComputerName)()?.trim();
+    if (computerName) return computerName;
+  }
+
+  const fallback = (options.readHostname ?? hostname)().trim().replace(/\.local$/i, '');
+  return fallback || 'TermBridge Host';
 }

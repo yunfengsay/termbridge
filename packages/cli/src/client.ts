@@ -1,5 +1,4 @@
 import { AttachInput } from './attachInput.js';
-import { hostname } from 'node:os';
 import { WebSocket } from 'ws';
 import * as p from '@clack/prompts';
 import {
@@ -17,6 +16,7 @@ import {
   relayWsOptions,
   resolvePin,
   fingerprintMatches,
+  resolveMachineDisplayName,
 } from '@termbridge/settings';
 import { pc, ok, fail, muted, renderSessions, renderAgents } from './ui.js';
 import { executeTool } from './peerExecutor.js';
@@ -45,7 +45,7 @@ export function handshake(ws: WebSocket, host: string, afterHello?: (ws: WebSock
     const f = parseFrame(raw as Buffer);
     if (f.type === FrameType.Control && f.msg.t === 'auth_challenge') {
       ws.send(encodeControl({ t: 'auth_response', mac: hmacHex(resolveSecret(), f.msg.nonce) }));
-      ws.send(encodeControl({ t: 'hello', role: 'client', hostId: host, ...(wantsHosts ? { wantsHosts: true } : {}) }));
+      ws.send(encodeControl({ t: 'hello', role: 'client', hostId: host, name: resolveMachineDisplayName(), ...(wantsHosts ? { wantsHosts: true } : {}) }));
       afterHello?.(ws);
     }
   });
@@ -146,7 +146,7 @@ export function runAttach(opts: AttachOpts): void {
             cols: cols(),
             rows: rows(),
             clientPlatform: process.platform, // lets the host tell the agent which machine drives it
-            clientName: hostname(),
+            clientName: resolveMachineDisplayName(),
           }),
         );
       }

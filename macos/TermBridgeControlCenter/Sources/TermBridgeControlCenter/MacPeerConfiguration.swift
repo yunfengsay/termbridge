@@ -114,7 +114,7 @@ struct MacPeerConfiguration: Codable {
 
     var registration: [String: MessagePackValue] {
         ["t": .string("peer_register"), "deviceId": .string(deviceID), "platform": .string("darwin"),
-         "name": .string(String((ProcessInfo.processInfo.hostName + " · Mac App").prefix(128))),
+         "name": .string(String((MachineIdentity.computerName + " · Mac App").prefix(128))),
          "role": .string("manager"), "capabilities": .array(["peer.desktop", "peer.fs", "peer.exec", "termbridge.lan"].map(MessagePackValue.string))]
     }
 }

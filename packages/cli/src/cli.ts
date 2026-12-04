@@ -550,7 +550,7 @@ function createProgram(argv: string[]): Command {
 
   const hostCommand = program
     .command('host')
-    .description('run the Host in the foreground or manage its macOS background service')
+    .description('run the Host in the foreground or manage its background service')
     .action(() => runTarget('host'));
   hostCommand
     .command('start')

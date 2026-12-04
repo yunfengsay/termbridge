@@ -45,7 +45,7 @@ final class MacSessionCreation: ObservableObject, @preconcurrency TermbridgeClie
         armTimeout(seconds: 30)
         var fields: [String: MessagePackValue] = [
             "t": .string("session_create"), "cols": .int(100), "rows": .int(28),
-            "clientPlatform": .string("macos"), "clientName": .string(Host.current().localizedName ?? "Mac")
+            "clientPlatform": .string("macos"), "clientName": .string(MachineIdentity.computerName)
         ]
         if !agent.isEmpty { fields["agent"] = .string(agent) }
         if !cwd.isEmpty { fields["cwd"] = .string(cwd) }

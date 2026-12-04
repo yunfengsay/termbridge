@@ -4,8 +4,12 @@ import Foundation
 /// authentication. Wait for the selected Host to return its session list.
 @MainActor enum MacConnectionTest {
     static func run(_ settings: ConnectionSettings, discoverCertificate: Bool,
+                    excludeHostID: String? = nil,
                     progress: @escaping (String) -> Void = { _ in }) async throws -> ConnectionSettings {
         var candidate = settings.normalized()
+        if MacConnectionCatalog.isLocalHost(candidate.hostID, localHostID: excludeHostID) {
+            throw ConnectionTestFailure("这是本机的 Host ID（已内置在「本机」标签中），无需添加为远端连接。若要通过此中转发现其他电脑，请清空 Host ID 后重试。")
+        }
         let attempt = UUID().uuidString
         var stage = "读取证书"
         var httpObservation: MacHTTPConnectionProbe.Observation?
@@ -28,11 +32,32 @@ import Foundation
             try Task.checkCancellation()
             stage = "建立 WebSocket 连接"
             progress("正在建立连接…")
-            let verified = try await ConnectionHandshakeProbe(settings: candidate, attempt: attempt, progress: { message in
-                stage = message; progress(message)
-            }).run()
+            var verified = try await ConnectionHandshakeProbe(
+                settings: candidate,
+                attempt: attempt,
+                excludeHostID: excludeHostID,
+                progress: { message in stage = message; progress(message) }
+            ).run()
+            // If anonymous discovery landed on this local Mac while another remote Host is online,
+            // run a second handshake pinned to that remote Host so we verify the actual remote target.
+            if candidate.hostID.isEmpty,
+               MacConnectionCatalog.isLocalHost(verified.hostID, localHostID: excludeHostID)
+            {
+                throw ConnectionTestFailure("此中继目前只有本机在线，无需添加为远端连接。请使用「本机」标签，或在其他电脑开启 Host 后重试。")
+            }
+            if candidate.hostID.isEmpty, !verified.hostID.isEmpty, verified.hostID != candidate.hostID,
+               let redirect = verified.redirectedFromLocal, redirect
+            {
+                progress("已跳过本机，正在验证远端 Host \(verified.displayName)…")
+                verified = try await ConnectionHandshakeProbe(
+                    settings: verified.settings,
+                    attempt: attempt,
+                    excludeHostID: excludeHostID,
+                    progress: { message in stage = message; progress(message) }
+                ).run()
+            }
             AppDiagnostics.shared.record("connection_test.succeeded", ["attempt": attempt])
-            return verified
+            return verified.settings
         } catch is CancellationError {
             AppDiagnostics.shared.record("connection_test.cancelled", ["attempt": attempt])
             throw CancellationError()
@@ -50,21 +75,29 @@ private struct ConnectionTestFailure: LocalizedError {
     init(_ message: String) { errorDescription = message }
 }
 
+private struct ProbeOutcome {
+    let settings: ConnectionSettings
+    let redirectedFromLocal: Bool?
+    var hostID: String { settings.hostID }
+    var displayName: String { settings.displayName }
+}
+
 @MainActor private final class ConnectionHandshakeProbe: @preconcurrency TermbridgeClientListener {
     private var settings: ConnectionSettings
     private var client: TermbridgeClient?
-    private var continuation: CheckedContinuation<ConnectionSettings, Error>?
+    private var continuation: CheckedContinuation<ProbeOutcome, Error>?
     private var timeout: Task<Void, Never>?
     private var receivedHost = false
     private var stage = "建立 WebSocket 连接"
     private let attempt: String
+    private let excludeHostID: String?
     private let progress: (String) -> Void
 
-    init(settings: ConnectionSettings, attempt: String, progress: @escaping (String) -> Void) {
-        self.settings = settings; self.attempt = attempt; self.progress = progress
+    init(settings: ConnectionSettings, attempt: String, excludeHostID: String? = nil, progress: @escaping (String) -> Void) {
+        self.settings = settings; self.attempt = attempt; self.excludeHostID = excludeHostID; self.progress = progress
     }
 
-    func run() async throws -> ConnectionSettings {
+    func run() async throws -> ProbeOutcome {
         try await withTaskCancellationHandler {
             try Task.checkCancellation()
             return try await withCheckedThrowingContinuation { continuation in
@@ -85,7 +118,7 @@ private struct ConnectionTestFailure: LocalizedError {
         }
     }
 
-    private func finish(_ result: Result<ConnectionSettings, Error>) {
+    private func finish(_ result: Result<ProbeOutcome, Error>) {
         guard let pending = continuation else { return }
         continuation = nil
         timeout?.cancel(); timeout = nil
@@ -113,17 +146,31 @@ private struct ConnectionTestFailure: LocalizedError {
         switch message.type {
         case "host_list_result":
             guard !receivedHost else { return }
+            let hosts = message.hosts()
             let selectedID = message.string("selectedHostId") ?? settings.hostID
-            guard let host = message.hosts().first(where: { $0.hostID == selectedID }) else {
+            if settings.hostID.isEmpty, MacConnectionCatalog.isLocalHost(selectedID, localHostID: excludeHostID) {
+                if let remoteHost = hosts.first(where: { !MacConnectionCatalog.isLocalHost($0.hostID, localHostID: excludeHostID) }) {
+                    receivedHost = true
+                    settings.hostID = remoteHost.hostID
+                    if settings.hostName.isEmpty || settings.hostName.lowercased().hasSuffix(".local") {
+                        settings.hostName = remoteHost.name
+                    }
+                    finish(.success(ProbeOutcome(settings: settings, redirectedFromLocal: true)))
+                } else {
+                    finish(.failure(ConnectionTestFailure("此中继目前只有本机在线，无需添加为远端连接。请使用「本机」标签，或在其他电脑开启 Host 后重试。")))
+                }
+                return
+            }
+            guard let host = hosts.first(where: { $0.hostID == selectedID }) else {
                 finish(.failure(ConnectionTestFailure("服务器已连接，但目标 Host 不在线。请确认服务已就绪，或清空 Host ID 后重试。")))
                 return
             }
             receivedHost = true; settings.hostID = host.hostID
             stage = "读取 Host 会话列表"; progress(stage + "…")
-            if settings.hostName.isEmpty { settings.hostName = host.name }
+            if settings.hostName.isEmpty || settings.hostName.lowercased().hasSuffix(".local") { settings.hostName = host.name }
             client.sendControl(["t": .string("session_list")])
         case "session_list_result":
-            if receivedHost { finish(.success(settings)) }
+            if receivedHost { finish(.success(ProbeOutcome(settings: settings, redirectedFromLocal: false))) }
         case "error":
             finish(.failure(ConnectionTestFailure(ConnectionFailure.description(message.string("message") ?? ""))))
         default: break

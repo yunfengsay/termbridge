@@ -25,7 +25,7 @@ enum MacPeerExecutor {
             guard operations.contains(op) else { throw MacPeerFailure("unsupported operation: \(op.prefix(128))") }
             if op == "info" {
                 return ["ok": .bool(true), "data": .map(["platform": .string("darwin"),
-                    "hostname": .string(ProcessInfo.processInfo.hostName), "exposed": .bool(permission.enabled),
+                    "hostname": .string(MachineIdentity.computerName), "exposed": .bool(permission.enabled),
                     "root": .string(permission.enabled ? permission.root : ""),
                     "roots": .array(permission.enabled ? permission.roots.map(MessagePackValue.string) : []),
                     "fs": .string(permission.enabled ? permission.files.rawValue : "off"),

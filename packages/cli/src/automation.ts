@@ -1,7 +1,6 @@
 import { Channel } from '@termbridge/protocol/automation-channel';
 import { Command } from 'commander';
 import { randomUUID, createHash } from 'node:crypto';
-import { hostname } from 'node:os';
 import { createReadStream, createWriteStream } from 'node:fs';
 import { stat, rename, rm, mkdir, chmod, utimes } from 'node:fs/promises';
 import { resolve, dirname, basename, join } from 'node:path';
@@ -10,6 +9,7 @@ import { once } from 'node:events';
 import { finished } from 'node:stream/promises';
 import { isUtf8 } from 'node:buffer';
 import { type AutomationMessage } from '@termbridge/protocol';
+import { resolveMachineDisplayName } from '@termbridge/settings';
 import { connectAutomation, type Transport } from './automationTransport.js';
 
 type Options = Record<string, any>;
@@ -32,7 +32,7 @@ async function request(host: string, op: string, args: Options, output: (b: Buff
   process.once('SIGINT', cancel); process.once('SIGTERM', cancel);
   try {
     transport = await connectAutomation(host, m => channel.receive(m), e => fail(e));
-    channel.send({ kind: 'request', op, args: { ...args, clientName: hostname() } });
+    channel.send({ kind: 'request', op, args: { ...args, clientName: resolveMachineDisplayName() } });
     return await result;
   } finally {
     if (transport) { try { channel.send({ kind: 'cancel' }); } catch { /* disconnected */ } transport.close(); }

@@ -20,12 +20,15 @@ final class LANConnectionTests: XCTestCase {
       XCTFail("WS must not be probed as HTTPS")
     } catch { XCTAssertEqual((error as? URLError)?.code, .badURL) }
   }
-  func testLANAndRemoteConnectionsToSameMacCoexist() {
-    let remote = ConnectionSettings(relayURL: "wss://relay.example", hostID: "same-mac", secret: "remote", tlsFingerprint: "")
-    let lan = ConnectionSettings(relayURL: "wss://192.168.1.20:7400", hostID: "same-mac", secret: "local", tlsFingerprint: String(repeating: "a", count: 64))
+  func testLANAndRemoteConnectionsToSameMacMergeIntoSingleHostWithAlternateRoutes() {
+    let remote = ConnectionSettings(relayURL: "wss://relay.example", hostID: "same-mac", secret: "remote", tlsFingerprint: "", mode: .relay)
+    let lan = ConnectionSettings(relayURL: "wss://192.168.1.20:7400", hostID: "same-mac", secret: "local", tlsFingerprint: String(repeating: "a", count: 64), mode: .direct)
     let state = ConnectionProfileState(profiles: [], activeID: nil).upserting(remote).upserting(lan)
-    XCTAssertEqual(state.profiles.count, 2)
-    XCTAssertEqual(state.activeID, lan.id)
+    XCTAssertEqual(state.profiles.count, 1)
+    XCTAssertEqual(state.active?.relayURL, lan.relayURL)
+    XCTAssertEqual(state.active?.alternateRoutes.count, 1)
+    XCTAssertEqual(state.active?.alternateRoutes.first?.relayURL, remote.relayURL)
+    XCTAssertEqual(state.active?.routeSummary, "内网直连 · 中继可用")
   }
   func testDesktopPasswordsAreBoundToHostEndpointAndTrustButNotDisplayName() {
     let base = ConnectionSettings(relayURL: "wss://192.168.1.20:7400", hostID: "mac-one", secret: "pairing", tlsFingerprint: String(repeating: "a", count: 64))

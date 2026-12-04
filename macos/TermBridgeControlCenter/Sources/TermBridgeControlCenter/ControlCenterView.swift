@@ -439,7 +439,12 @@ private struct ControlCenterSessionsPage: View {
                 HStack(spacing: 6) {
                     hostTab("本机", id: nil, detail: "这台 Mac 的会话")
                     ForEach(model.profiles) { profile in
-                        hostTab(MacConnectionCatalog.tabTitle(profile, in: model.profiles), id: profile.id, detail: profile.hostID)
+                        let idPart = profile.hostID.isEmpty ? "自动发现" : profile.hostID
+                        hostTab(
+                            MacConnectionCatalog.tabTitle(profile, in: model.profiles),
+                            id: profile.id,
+                            detail: "\(profile.originLabel) · \(profile.routeSummary) · \(idPart)"
+                        )
                     }
                 }
                 .padding(.leading, 14)
@@ -483,7 +488,7 @@ private struct ControlCenterSessionsPage: View {
             .padding(18)
             .frame(maxHeight: .infinity, alignment: .top)
         case .error(let message):
-            emptyState(icon: "bolt.horizontal.circle", title: message, detail: model.activeProfileID == nil ? "Start tb host to restore live Agent status." : "打开右上角设置，检查或添加连接源。")
+            errorState(message: message)
         case .ready where model.agents.isEmpty:
             emptyState(icon: "bubble.left.and.bubble.right", title: "还没有会话",
                        detail: "在当前 Host 新建对话，或打开已有的 TermBridge / Herdr 会话。", canCreate: true)
@@ -503,6 +508,47 @@ private struct ControlCenterSessionsPage: View {
         model.prepareNewSession()
         model.openAppWindow("new-session")
         onClosePopover?()
+    }
+
+    private func errorState(message: String) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Image(systemName: "bolt.horizontal.circle")
+                .font(.system(size: 28, weight: .light))
+                .foregroundStyle(.secondary)
+            Text(message).font(.system(size: 15, weight: .semibold))
+                .fixedSize(horizontal: false, vertical: true)
+            if model.canClearHostIDAndRediscover {
+                HStack(spacing: 8) {
+                    Button("清空 ID 并自动发现") {
+                        _ = try? model.clearActiveHostIDAndRediscover()
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .accessibilityIdentifier("clear-host-id-rediscover")
+                    Button("连接设置") {
+                        model.openAppWindow("connection-settings")
+                        onClosePopover?()
+                    }
+                }
+                .padding(.top, 4)
+            } else if model.localOnlyRelayNotice {
+                Button("切换到本机") {
+                    model.selectProfile(nil)
+                }
+                .buttonStyle(.borderedProminent)
+                .padding(.top, 4)
+            } else if model.activeProfileID == nil {
+                Text("Start tb host to restore live Agent status.")
+                    .font(.system(size: 13)).foregroundStyle(.secondary)
+            } else {
+                Button("打开连接设置") {
+                    model.openAppWindow("connection-settings")
+                    onClosePopover?()
+                }
+                .padding(.top, 4)
+            }
+        }
+        .padding(22)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
     }
 
     private func emptyState(icon: String, title: String, detail: String, canCreate: Bool = false) -> some View {

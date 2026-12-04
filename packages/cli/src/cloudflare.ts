@@ -1,12 +1,11 @@
 import { spawnSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
-import { hostname } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import pc from 'picocolors';
 import QRCode from 'qrcode';
-import { getMiddle, getPin, getSecret, isCloudRoomUrl, resolveStableHostId, setMiddle, setPin, setSecret } from '@termbridge/settings';
+import { getMiddle, getPin, getSecret, isCloudRoomUrl, resolveMachineDisplayName, resolveStableHostId, setMiddle, setPin, setSecret } from '@termbridge/settings';
 import { fail, ok } from './ui.js';
 import { hostedCloudflareRelay, officialConnectionCode, officialPairing, pairingUri, parsePairing, type PairingPayload } from './pairing.js';
 
@@ -113,7 +112,7 @@ function forThisMachine(payload: PairingPayload): PairingPayload {
     relayUrl: payload.relayUrl,
     secret: payload.secret,
     hostId: resolveStableHostId(),
-    hostName: process.env.HOST_NAME?.trim() || hostname(),
+    hostName: resolveMachineDisplayName(),
     tlsPin: payload.tlsPin,
   };
 }

@@ -200,3 +200,76 @@ test('Jev Host-only configuration survives restart; explicit empty key removes i
   assert.doesNotMatch(readFileSync(service.paths.loginPlist, 'utf8'), /fixture-jev-secret|TYPESAFE_API_KEY/);
   assert.match(readFileSync(service.paths.loginPlist, 'utf8'), /<string>off<\/string>/);
 });
+
+test('Linux tb host restart/stop/status genuinely manages systemd user unit when loaded', (t) => {
+  const files = fixture(t);
+  const calls: string[][] = [];
+  let active = true;
+  let pid = 1100;
+  const service = new HostServiceManager(
+    { ...files, shell: files.shell, env: { PATH: '/usr/bin' } },
+    {
+      platform: 'linux',
+      uid: 1000,
+      runSystemctl: (args) => {
+        calls.push(args);
+        if (args[0] === 'show' && args[1] === 'termbridge-host.service') {
+          return {
+            status: 0,
+            stdout: [
+              'LoadState=loaded',
+              `ActiveState=${active ? 'active' : 'inactive'}`,
+              `SubState=${active ? 'running' : 'dead'}`,
+              `MainPID=${active ? pid : 0}`,
+              'UnitFileState=enabled',
+              'FragmentPath=/home/user/.config/systemd/user/termbridge-host.service',
+            ].join('\n'),
+            stderr: '',
+          };
+        }
+        if (args[0] === 'restart') { active = true; pid = 2200; return { status: 0, stdout: '', stderr: '' }; }
+        if (args[0] === 'stop') { active = false; return { status: 0, stdout: '', stderr: '' }; }
+        return { status: 0, stdout: '', stderr: '' };
+      },
+    },
+  );
+
+  const restarted = service.restart();
+  assert.equal(restarted.status.running, true);
+  assert.equal(restarted.status.pid, 2200);
+  assert.equal(restarted.status.loginStart, true);
+  assert.equal(restarted.status.plist, '/home/user/.config/systemd/user/termbridge-host.service');
+  assert.ok(calls.some((args) => args[0] === 'restart' && args[1] === 'termbridge-host.service'));
+
+  const stopped = service.stop();
+  assert.equal(stopped.running, false);
+  assert.equal(stopped.state, 'dead');
+});
+
+test('Linux tb host restart without systemd warns against double-starting when Host PID is running', (t) => {
+  const files = fixture(t);
+  const service = new HostServiceManager(
+    { ...files, shell: files.shell, env: { PATH: '/usr/bin' } },
+    {
+      platform: 'linux',
+      uid: 1000,
+      runSystemctl: () => ({ status: 0, stdout: 'LoadState=not-found\nActiveState=inactive\n', stderr: '' }),
+      findRunningHostPids: () => [345296],
+    },
+  );
+
+  assert.throws(
+    () => service.restart(),
+    (error: Error) => {
+      assert.match(error.message, /PID 345296/);
+      assert.match(error.message, /kill 345296/);
+      assert.match(error.message, /不要手动再启动/);
+      assert.doesNotMatch(error.message, /requires macOS/);
+      return true;
+    },
+  );
+  const status = service.status();
+  assert.equal(status.running, true);
+  assert.equal(status.pid, 345296);
+  assert.match(status.state, /unmanaged/);
+});

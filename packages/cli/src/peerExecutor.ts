@@ -1,9 +1,9 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { readFile, writeFile, readdir, stat, mkdir } from 'node:fs/promises';
 import { appendFileSync } from 'node:fs';
-import { homedir, hostname } from 'node:os';
+import { homedir } from 'node:os';
 import { resolve, relative, isAbsolute, join, dirname } from 'node:path';
-import { getExpose, peerAuditPath, type ExposeSettings } from '@termbridge/settings';
+import { getExpose, peerAuditPath, resolveMachineDisplayName, type ExposeSettings } from '@termbridge/settings';
 
 /**
  * The reverse tool channel, CLIENT side. When the host's agent runs `tb peer …`,
@@ -123,7 +123,7 @@ export async function executeTool(op: string, args: Record<string, unknown> = {}
 
   // `info` is always answerable (it reveals only the consent state, no data).
   if (op === 'info') {
-    return { ok: true, data: { platform: process.platform, hostname: hostname(), exposed: ex.enabled, root: ex.root, fs: ex.fs, exec: ex.exec } };
+    return { ok: true, data: { platform: process.platform, hostname: resolveMachineDisplayName(), exposed: ex.enabled, root: ex.root, fs: ex.fs, exec: ex.exec } };
   }
   if (!ex.enabled) {
     audit(`DENY ${op} (exposure off)`);

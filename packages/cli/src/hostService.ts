@@ -93,6 +93,8 @@ export interface HostServiceDependencies {
   uid: number;
   now: () => Date;
   runLaunchctl: (args: string[]) => CommandResult;
+  runSystemctl: (args: string[]) => CommandResult;
+  findRunningHostPids: (home: string) => number[];
   readPlistValue: (path: string, key: string) => string | undefined;
   repairSpawnHelpers: (hostEntrypoint: string) => { found: string[]; repaired: string[] };
 }
@@ -106,12 +108,53 @@ function defaultRunLaunchctl(args: string[]): CommandResult {
   };
 }
 
+function defaultRunSystemctl(args: string[]): CommandResult {
+  const result = spawnSync('systemctl', ['--user', ...args], { encoding: 'utf8' });
+  return {
+    status: result.status ?? 1,
+    stdout: result.stdout || '',
+    stderr: result.stderr || result.error?.message || '',
+  };
+}
+
+function processIsAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === 'EPERM';
+  }
+}
+
+function defaultFindRunningHostPids(home: string): number[] {
+  const directory = join(resolve(home), '.termbridge');
+  let entries: string[];
+  try {
+    entries = readdirSync(directory);
+  } catch {
+    return [];
+  }
+  const pids = new Set<number>();
+  for (const entry of entries) {
+    if (!entry.endsWith('.pid')) continue;
+    try {
+      const pid = Number.parseInt(readFileSync(join(directory, entry), 'utf8').trim(), 10);
+      if (Number.isSafeInteger(pid) && pid > 0 && processIsAlive(pid)) pids.add(pid);
+    } catch {
+      // Ignore vanished or unreadable lease files.
+    }
+  }
+  return Array.from(pids).sort((a, b) => a - b);
+}
+
 function defaultDependencies(): HostServiceDependencies {
   return {
     platform: process.platform,
     uid: process.getuid?.() ?? -1,
     now: () => new Date(),
     runLaunchctl: defaultRunLaunchctl,
+    runSystemctl: defaultRunSystemctl,
+    findRunningHostPids: defaultFindRunningHostPids,
     readPlistValue: (path, key) => {
       const result = spawnSync('/usr/bin/plutil', ['-extract', key, 'raw', '-o', '-', path], { encoding: 'utf8' });
       // Only the selected credential enters memory; never return diagnostics containing plist data.
@@ -301,10 +344,84 @@ export class HostServiceManager {
     this.dependencies = { ...defaultDependencies(), ...dependencies };
   }
 
+  private isLinux(): boolean {
+    return this.dependencies.platform === 'linux';
+  }
+
   private assertSupported(): void {
+    if (this.isLinux()) return;
     if (this.dependencies.platform !== 'darwin' || this.dependencies.uid < 0) {
-      throw new Error('background Host management currently requires macOS; run `tb host` in the foreground on this platform');
+      throw new Error(
+        'background Host management requires macOS (launchd) or Linux (systemd --user); if another auto-restart service is running, restart or stop that process instead of launching a second `tb host`.',
+      );
     }
+  }
+
+  private linuxUnitCandidates(): string[] {
+    const explicit = (this.spec.env ?? process.env).TB_HOST_SYSTEMD_UNIT?.trim();
+    const candidates = [explicit, 'termbridge-host.service', 'tb-host.service'].filter(
+      (value): value is string => !!value,
+    );
+    return Array.from(new Set(candidates));
+  }
+
+  private detectLinuxSystemdUnit(): {
+    unit: string;
+    activeState: string;
+    subState: string;
+    mainPid?: number;
+    unitFileState: string;
+    fragmentPath: string;
+  } | undefined {
+    for (const unit of this.linuxUnitCandidates()) {
+      const result = this.dependencies.runSystemctl([
+        'show',
+        unit,
+        '--property=LoadState,ActiveState,SubState,MainPID,UnitFileState,FragmentPath',
+      ]);
+      if (result.status !== 0) continue;
+      const props = Object.fromEntries(
+        result.stdout
+          .split(/\r?\n/)
+          .map((line) => line.trim())
+          .filter((line) => line.includes('='))
+          .map((line) => {
+            const index = line.indexOf('=');
+            return [line.slice(0, index), line.slice(index + 1)];
+          }),
+      );
+      if (props.LoadState !== 'loaded') continue;
+      const parsedPid = Number.parseInt(props.MainPID || '', 10);
+      return {
+        unit,
+        activeState: props.ActiveState || 'inactive',
+        subState: props.SubState || '',
+        ...(Number.isSafeInteger(parsedPid) && parsedPid > 0 ? { mainPid: parsedPid } : {}),
+        unitFileState: props.UnitFileState || 'disabled',
+        fragmentPath: props.FragmentPath || unit,
+      };
+    }
+    return undefined;
+  }
+
+  private linuxUnmanagedGuidance(action: string): string {
+    const pids = this.dependencies.findRunningHostPids(this.spec.home!);
+    if (pids.length > 0) {
+      return `Linux 未检测到 systemd 用户服务（如 termbridge-host.service），但已有 Host 进程在运行（PID ${pids.join(', ')}）。如果配置了自启/守护机制，改完配置后直接执行 \`kill ${pids[0]}\` 让自启拉起新进程即可，不要手动再启动 \`tb host\`（会导致同一台机器重复注册）；若无自启，先 \`kill ${pids.join(' ')}\` 结束旧进程，再前台运行 \`tb host\`。`;
+    }
+    return `Linux 未检测到 systemd 用户服务（如 termbridge-host.service），也未发现运行中的 Host 进程。若使用了其他守护/自启机制，请重启对应服务（不要手动再起 \`tb host\`）；若无自启，直接前台运行 \`tb host\`，或配置 ~/.config/systemd/user/termbridge-host.service 后再运行 \`tb host ${action}\`。`;
+  }
+
+  private linuxStatusFromUnit(unit: NonNullable<ReturnType<HostServiceManager['detectLinuxSystemdUnit']>>): HostServiceStatus {
+    const running = unit.activeState === 'active' && (unit.subState === 'running' || unit.subState === '');
+    return {
+      running,
+      state: unit.subState || unit.activeState || 'stopped',
+      ...(unit.mainPid ? { pid: unit.mainPid } : {}),
+      loginStart: unit.unitFileState === 'enabled',
+      plist: unit.fragmentPath,
+      logFile: `journalctl --user -u ${unit.unit}`,
+    };
   }
 
   private domain(): string {
@@ -385,6 +502,21 @@ export class HostServiceManager {
 
   start(loginStart = false): { status: HostServiceStatus; backup?: string; repaired: string[] } {
     this.assertSupported();
+    if (this.isLinux()) {
+      const unit = this.detectLinuxSystemdUnit();
+      if (!unit) throw new Error(this.linuxUnmanagedGuidance('start'));
+      if (loginStart) {
+        requireSuccess(
+          this.dependencies.runSystemctl(['enable', unit.unit]),
+          'could not enable the Linux Host systemd user service',
+        );
+      }
+      requireSuccess(
+        this.dependencies.runSystemctl(['start', unit.unit]),
+        'could not start the Linux Host systemd user service',
+      );
+      return { status: this.status(), repaired: [] };
+    }
     const doctor = this.doctor(true);
     if (!doctor.ok) {
       const failed = doctor.checks.filter((check) => !check.ok).map((check) => check.detail).join('; ');
@@ -397,27 +529,87 @@ export class HostServiceManager {
   }
 
   restart(): { status: HostServiceStatus; backup?: string; repaired: string[] } {
+    this.assertSupported();
+    if (this.isLinux()) {
+      const unit = this.detectLinuxSystemdUnit();
+      if (!unit) throw new Error(this.linuxUnmanagedGuidance('restart'));
+      requireSuccess(
+        this.dependencies.runSystemctl(['restart', unit.unit]),
+        'could not restart the Linux Host systemd user service',
+      );
+      return { status: this.status(), repaired: [] };
+    }
     return this.start(existsSync(this.paths.loginPlist));
   }
 
   enableLoginStart(): { status: HostServiceStatus; backup?: string; repaired: string[] } {
+    this.assertSupported();
+    if (this.isLinux()) {
+      const unit = this.detectLinuxSystemdUnit();
+      if (!unit) throw new Error(this.linuxUnmanagedGuidance('enable'));
+      requireSuccess(
+        this.dependencies.runSystemctl(['enable', '--now', unit.unit]),
+        'could not enable the Linux Host systemd user service',
+      );
+      return { status: this.status(), repaired: [] };
+    }
     return this.start(true);
   }
 
   disableLoginStart(): HostServiceStatus {
     this.assertSupported();
+    if (this.isLinux()) {
+      const unit = this.detectLinuxSystemdUnit();
+      if (!unit) throw new Error(this.linuxUnmanagedGuidance('disable'));
+      requireSuccess(
+        this.dependencies.runSystemctl(['disable', unit.unit]),
+        'could not disable the Linux Host systemd user service',
+      );
+      return this.status();
+    }
     rmSync(this.paths.loginPlist, { force: true });
     return this.status();
   }
 
   stop(): HostServiceStatus {
     this.assertSupported();
+    if (this.isLinux()) {
+      const unit = this.detectLinuxSystemdUnit();
+      if (!unit) throw new Error(this.linuxUnmanagedGuidance('stop'));
+      requireSuccess(
+        this.dependencies.runSystemctl(['stop', unit.unit]),
+        'could not stop the Linux Host systemd user service',
+      );
+      return this.status();
+    }
     this.dependencies.runLaunchctl(['bootout', this.serviceTarget()]);
     return this.status();
   }
 
   status(): HostServiceStatus {
     this.assertSupported();
+    if (this.isLinux()) {
+      const unit = this.detectLinuxSystemdUnit();
+      if (unit) return this.linuxStatusFromUnit(unit);
+      const pids = this.dependencies.findRunningHostPids(this.spec.home!);
+      if (pids.length > 0) {
+        return {
+          running: true,
+          state: 'running (unmanaged)',
+          pid: pids[0],
+          loginStart: false,
+          plist: 'unmanaged (no systemd user unit)',
+          logFile: 'n/a',
+        };
+      }
+      return {
+        running: false,
+        state: 'stopped',
+        loginStart: false,
+        plist: 'unmanaged (no systemd user unit)',
+        logFile: 'n/a',
+      };
+    }
     const result = this.dependencies.runLaunchctl(['print', this.serviceTarget()]);
     const state = result.status === 0
       ? result.stdout.match(/\bstate\s*=\s*([^\s]+)/)?.[1] || 'loaded'
@@ -436,13 +628,37 @@ export class HostServiceManager {
   doctor(fix = false): HostDoctorResult {
     this.assertSupported();
     const environment = serviceEnvironment(this.spec);
-    const shell = this.spec.shell || environment.SHELL || '/bin/zsh';
+    const shell = this.spec.shell || environment.SHELL || (this.isLinux() ? '/bin/sh' : '/bin/zsh');
+    const proxyNames = PROXY_ENV.filter((name) => !!environment[name]);
+    if (this.isLinux()) {
+      const unit = this.detectLinuxSystemdUnit();
+      const pids = this.dependencies.findRunningHostPids(this.spec.home!);
+      const checks: HostDoctorCheck[] = [
+        { name: 'node', ok: executable(this.spec.nodePath), detail: resolve(this.spec.nodePath) },
+        { name: 'host', ok: readable(this.spec.hostEntrypoint), detail: resolve(this.spec.hostEntrypoint) },
+        { name: 'shell', ok: executable(shell), detail: shell },
+        {
+          name: 'systemd',
+          ok: !!unit,
+          detail: unit
+            ? `${unit.unit} (${unit.activeState}/${unit.subState || 'unknown'})`
+            : pids.length > 0
+              ? `no systemd user unit; Host running unmanaged (PID ${pids.join(', ')})`
+              : 'no systemd user unit (expected termbridge-host.service)',
+        },
+        {
+          name: 'proxy',
+          ok: true,
+          detail: proxyNames.length > 0 ? `capturing ${proxyNames.join(', ')}` : 'no proxy variables are set in this shell',
+        },
+      ];
+      return { ok: checks.every((check) => check.ok), repaired: [], checks };
+    }
     const helpers = fix
       ? this.dependencies.repairSpawnHelpers(this.spec.hostEntrypoint)
       : { found: findSpawnHelpers(this.spec.hostEntrypoint), repaired: [] };
     const helpersWithoutExecutePermission = helpers.found.filter((helper) => !executable(helper));
     const helperReady = helpers.found.length > 0 && helpersWithoutExecutePermission.length === 0;
-    const proxyNames = PROXY_ENV.filter((name) => !!environment[name]);
     const checks: HostDoctorCheck[] = [
       { name: 'node', ok: executable(this.spec.nodePath), detail: resolve(this.spec.nodePath) },
       { name: 'host', ok: readable(this.spec.hostEntrypoint), detail: resolve(this.spec.hostEntrypoint) },
@@ -466,6 +682,18 @@ export class HostServiceManager {
   }
 
   showLogs(lines = 100, follow = false): void {
+    this.assertSupported();
+    if (this.isLinux()) {
+      const unit = this.detectLinuxSystemdUnit();
+      if (!unit) throw new Error(this.linuxUnmanagedGuidance('logs'));
+      const args = ['--user', '-u', unit.unit, '-n', String(Math.max(1, Math.floor(lines)))];
+      if (follow) args.push('-f');
+      const child = spawn('journalctl', args, { stdio: 'inherit' });
+      child.once('exit', (code) => {
+        process.exitCode = code ?? 0;
+      });
+      return;
+    }
     const args = ['-n', String(Math.max(1, Math.floor(lines)))];
     if (follow) args.push('-f');
     args.push(this.paths.logFile);

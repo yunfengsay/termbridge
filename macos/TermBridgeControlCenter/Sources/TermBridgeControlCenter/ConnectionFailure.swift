@@ -86,4 +86,11 @@ enum ConnectionFailure {
         }
         return "连接已断开，请检查服务器和 Host 是否在线。"
     }
+
+    static func isTargetHostUnavailable(_ detail: String) -> Bool {
+        let text = detail.lowercased()
+        return text.contains("host not found")
+            || text.contains("no host online")
+            || text.contains("目标 host 不在线")
+    }
 }

@@ -12,9 +12,13 @@ final class MacNotificationCoordinator: NSObject, ObservableObject, @preconcurre
     private var errorHandler: ((String) -> Void)?
     private var pendingError: String?
     // Lazy access permits isolated routing tests without requesting OS permission.
+    private var hasAppBundle: Bool { Bundle.main.bundleURL.pathExtension == "app" }
     private var center: UNUserNotificationCenter { .current() }
 
-    func configure() { center.delegate = self }
+    func configure() {
+        guard hasAppBundle else { return }
+        center.delegate = self
+    }
     func bind(open: @escaping (MacNotificationRoute) -> Void, error: @escaping (String) -> Void) {
         routeHandler = open; errorHandler = error
         let routes = pending; pending = []
@@ -47,6 +51,7 @@ final class MacNotificationCoordinator: NSObject, ObservableObject, @preconcurre
         return UNNotificationRequest(identifier: "tb:\(route.key):\(route.endpoint)", content: content, trigger: nil)
     }
     func deliver(_ request: UNNotificationRequest) {
+        guard hasAppBundle else { return }
         center.add(request) { [weak self] error in
             Task { @MainActor in
                 self?.deliveryError = error == nil ? nil : "通知发送失败，请检查系统通知权限。"
@@ -54,6 +59,7 @@ final class MacNotificationCoordinator: NSObject, ObservableObject, @preconcurre
         }
     }
     func refreshPermission(requestIfNeeded: Bool = false) {
+        guard hasAppBundle else { return }
         Task {
             var settings = await center.notificationSettings()
             if requestIfNeeded && settings.authorizationStatus == .notDetermined {

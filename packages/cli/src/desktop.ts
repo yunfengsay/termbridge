@@ -1,7 +1,7 @@
 import { createInterface } from 'node:readline';
-import { hostname } from 'node:os';
 import { WebSocket } from 'ws';
 import { FrameType, parseFrame, encodeControl, framePtyIn, framePtyResize, ControlMessageSchema } from '@termbridge/protocol';
+import { resolveMachineDisplayName } from '@termbridge/settings';
 import { dial, handshake } from './client.js';
 
 /**
@@ -60,7 +60,7 @@ export function runDesktop(host: string): void {
     handshake(ws,host,()=>{
       ws.send(encodeControl({t:'config_get'}));refresh();
       if(process.env.TB_DESKTOP_DEVICE_ID)ws.send(encodeControl({t:'peer_register',deviceId:process.env.TB_DESKTOP_DEVICE_ID,
-        platform:process.platform,name:hostname(),role:'manager',capabilities:['computer.tools','computer.call']}));
+        platform:process.platform,name:resolveMachineDisplayName(),role:'manager',capabilities:['computer.tools','computer.call']}));
     },true);
     ws.on('message',raw=>{
       if(manager!==ws||closing)return;
@@ -102,7 +102,7 @@ export function runDesktop(host: string): void {
     },20000);
     handshake(ws,selectedHost,()=>ws.send(encodeControl(sessionId
       ? {t:'attach',sessionId,cols,rows,nativeTerminal:true}
-      : {t:'session_create',agent,cwd,cols,rows,clientPlatform:process.platform,clientName:hostname()})));
+      : {t:'session_create',agent,cwd,cols,rows,clientPlatform:process.platform,clientName:resolveMachineDisplayName()})));
     ws.on('message',raw=>{
       if(terminal!==ws||closing)return;
       try{

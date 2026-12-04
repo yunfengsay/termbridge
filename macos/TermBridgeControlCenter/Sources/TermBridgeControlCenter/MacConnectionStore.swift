@@ -14,13 +14,19 @@ struct MacConnectionStore {
         let secret: String
         let fingerprint: String
         let mode: ConnectionMode?
+        let origin: ConnectionOrigin?
+        let routes: [ConnectionRoute]?
         init(_ settings: ConnectionSettings) {
-            id = settings.profileID; name = settings.hostName; relay = settings.relayURL
-            host = settings.hostID; secret = settings.secret; fingerprint = settings.tlsFingerprint; mode = settings.mode
+            let normalized = settings.normalized()
+            id = normalized.profileID; name = normalized.hostName; relay = normalized.relayURL
+            host = normalized.hostID; secret = normalized.secret; fingerprint = normalized.tlsFingerprint
+            mode = normalized.mode; origin = normalized.origin
+            routes = normalized.alternateRoutes.isEmpty ? nil : normalized.alternateRoutes
         }
         var settings: ConnectionSettings {
             ConnectionSettings(profileID: id, relayURL: relay, hostID: host, secret: secret,
-                               tlsFingerprint: fingerprint, hostName: name, mode: mode)
+                               tlsFingerprint: fingerprint, hostName: name, mode: mode,
+                               origin: origin ?? .manual, alternateRoutes: routes ?? []).normalized()
         }
     }
 
@@ -137,37 +143,212 @@ struct MacConnectionStore {
     }
 }
 
-/// A connection is scoped by endpoint and Host identity, independent of roster order.
+/// A connection is identified strictly by stable Host ID, never by display name.
+/// Same-host entries across multiple channels (e.g., Relay + LAN) fold into one
+/// machine entry carrying alternate routes; the local machine is never listed as remote.
 enum MacConnectionCatalog {
+    static func isLocalHost(_ hostID: String, localHostID: String?) -> Bool {
+        guard let local = localHostID?.trimmingCharacters(in: .whitespacesAndNewlines), !local.isEmpty else {
+            return false
+        }
+        return hostID.trimmingCharacters(in: .whitespacesAndNewlines) == local
+    }
+
     static func tabTitle(_ profile: ConnectionSettings, in profiles: [ConnectionSettings]) -> String {
         let matches = profiles.filter { $0.displayName == profile.displayName }
-        guard matches.count > 1, let index = matches.firstIndex(where: { $0.id == profile.id }) else { return profile.displayName }
-        return "\(profile.displayName) · 连接\(index + 1)"
+        guard matches.count > 1 else { return profile.displayName }
+        let hostID = profile.hostID.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !hostID.isEmpty {
+            let suffix = hostID.count <= 8 ? hostID : String(hostID.suffix(6))
+            let sameSuffix = matches.filter {
+                let other = $0.hostID.trimmingCharacters(in: .whitespacesAndNewlines)
+                return (other.count <= 8 ? other : String(other.suffix(6))) == suffix
+            }
+            return "\(profile.displayName) (\(sameSuffix.count > 1 ? hostID : suffix))"
+        }
+        guard let index = matches.firstIndex(where: { $0.id == profile.id }) else { return profile.displayName }
+        return "\(profile.displayName) · \(profile.channelLabel) \(index + 1)"
     }
 
     static func terminalKey(profileID: UUID?, sessionID: String) -> String {
         "\(profileID?.uuidString ?? "local"):\(sessionID)"
     }
 
-    static func merging(_ state: ConnectionProfileState, base: ConnectionSettings,
-                        hosts: [HostInfo], selectedHostID: String) -> ConnectionProfileState {
-        var profiles = state.profiles
-        var selected = state.activeID
-        for host in hosts {
-            let exact = profiles.firstIndex { $0.hostID == host.hostID && $0.sharesEndpoint(with: base) }
-            let resolvesBase = host.hostID == selectedHostID ? profiles.firstIndex { $0.id == base.id } : nil
-            let index = exact ?? resolvesBase
-            let existing = index.map { profiles[$0] }
-            let retainedName = existing.flatMap { $0.hostID.isEmpty || $0.hostName.isEmpty ? nil : $0.hostName }
-            let candidate = ConnectionSettings(profileID: existing?.id ?? UUID(), relayURL: base.relayURL,
-                hostID: host.hostID, secret: base.secret, tlsFingerprint: base.tlsFingerprint,
-                hostName: retainedName ?? host.name, mode: base.mode)
-            if let index { profiles[index] = candidate } else { profiles.append(candidate) }
-            if host.hostID == selectedHostID {
-                selected = candidate.id
-                if base.hostID.isEmpty && candidate.id != base.id { profiles.removeAll { $0.id == base.id } }
+    /// Removes any profile pointing to this Mac's own Host ID and merges duplicate
+    /// profiles that share the same non-empty Host ID into a single multi-route entry.
+    static func sanitizing(_ state: ConnectionProfileState, localHostID: String?) -> ConnectionProfileState {
+        var result: [ConnectionSettings] = []
+        var remappedIDs: [UUID: UUID] = [:]
+        var removedLocalIDs = Set<UUID>()
+
+        for raw in state.profiles {
+            let profile = raw.normalized()
+            if isLocalHost(profile.hostID, localHostID: localHostID) {
+                removedLocalIDs.insert(profile.id)
+                continue
+            }
+            if !profile.hostID.isEmpty,
+               let existingIndex = result.firstIndex(where: { $0.hostID == profile.hostID })
+            {
+                var merged = result[existingIndex]
+                // Prefer keeping the currently active profile or a manually paired profile as primary route.
+                let preferIncomingAsPrimary =
+                    (profile.id == state.activeID && merged.id != state.activeID)
+                    || (merged.origin == .discovered && profile.origin == .manual && merged.id != state.activeID)
+                if preferIncomingAsPrimary {
+                    let oldPrimary = merged.primaryRoute
+                    let oldAlternates = merged.alternateRoutes
+                    let oldName = merged.hostName
+                    var updated = ConnectionSettings(
+                        profileID: merged.id,
+                        relayURL: profile.relayURL,
+                        hostID: merged.hostID,
+                        secret: profile.secret,
+                        tlsFingerprint: profile.tlsFingerprint,
+                        hostName: preferredDisplayName(primary: profile.hostName, fallback: oldName),
+                        mode: profile.mode,
+                        origin: (merged.origin == .manual || profile.origin == .manual) ? .manual : .discovered,
+                        alternateRoutes: profile.alternateRoutes
+                    ).normalized()
+                    updated = updated.addingAlternateRoute(oldPrimary)
+                    for route in oldAlternates { updated = updated.addingAlternateRoute(route) }
+                    merged = updated
+                } else {
+                    if profile.origin == .manual { merged.origin = .manual }
+                    merged.hostName = preferredDisplayName(primary: merged.hostName, fallback: profile.hostName)
+                    for route in profile.allRoutes {
+                        merged = merged.addingAlternateRoute(route)
+                    }
+                }
+                result[existingIndex] = merged.normalized()
+                remappedIDs[profile.id] = merged.id
+            } else {
+                result.append(profile)
             }
         }
-        return ConnectionProfileState(profiles: profiles, activeID: selected)
+
+        let nextActive: UUID?
+        if let activeID = state.activeID {
+            if removedLocalIDs.contains(activeID) {
+                nextActive = nil
+            } else if let mapped = remappedIDs[activeID] {
+                nextActive = mapped
+            } else if result.contains(where: { $0.id == activeID }) {
+                nextActive = activeID
+            } else {
+                nextActive = nil
+            }
+        } else {
+            nextActive = nil
+        }
+        return ConnectionProfileState(profiles: result, activeID: nextActive)
+    }
+
+    static func merging(_ state: ConnectionProfileState, base: ConnectionSettings,
+                        hosts: [HostInfo], selectedHostID: String,
+                        localHostID: String? = nil) -> ConnectionProfileState {
+        let sanitized = sanitizing(state, localHostID: localHostID)
+        let remoteHosts = hosts.filter { !isLocalHost($0.hostID, localHostID: localHostID) }
+        guard !remoteHosts.isEmpty else { return sanitized }
+
+        let effectiveSelected: String
+        if !selectedHostID.isEmpty, !isLocalHost(selectedHostID, localHostID: localHostID),
+           remoteHosts.contains(where: { $0.hostID == selectedHostID })
+        {
+            effectiveSelected = selectedHostID
+        } else if base.hostID.isEmpty, let firstRemote = remoteHosts.first {
+            effectiveSelected = firstRemote.hostID
+        } else {
+            effectiveSelected = ""
+        }
+
+        var profiles = sanitized.profiles
+        var selected = sanitized.activeID
+        let normalizedBase = base.normalized()
+
+        for host in remoteHosts {
+            let sameHost = profiles.firstIndex { !$0.hostID.isEmpty && $0.hostID == host.hostID }
+            let resolvesBase = (host.hostID == effectiveSelected && normalizedBase.hostID.isEmpty)
+                ? profiles.firstIndex { $0.id == normalizedBase.id }
+                : nil
+
+            if let index = sameHost {
+                var existing = profiles[index]
+                let keepCustomName = existing.origin == .manual
+                    && !existing.hostID.isEmpty
+                    && !existing.hostName.isEmpty
+                    && !existing.hostName.lowercased().hasSuffix(".local")
+                let nextName = keepCustomName ? existing.hostName : host.name
+                let nextOrigin: ConnectionOrigin =
+                    (existing.origin == .manual || (host.hostID == effectiveSelected && normalizedBase.hostID.isEmpty && normalizedBase.origin == .manual))
+                    ? .manual : .discovered
+
+                if existing.sharesEndpoint(with: normalizedBase) {
+                    existing = ConnectionSettings(
+                        profileID: existing.id,
+                        relayURL: normalizedBase.relayURL,
+                        hostID: host.hostID,
+                        secret: normalizedBase.secret,
+                        tlsFingerprint: normalizedBase.tlsFingerprint,
+                        hostName: nextName,
+                        mode: normalizedBase.mode,
+                        origin: nextOrigin,
+                        alternateRoutes: existing.alternateRoutes
+                    ).normalized()
+                } else {
+                    existing.hostName = nextName
+                    existing.origin = nextOrigin
+                    existing = existing.addingAlternateRoute(normalizedBase.primaryRoute)
+                }
+                profiles[index] = existing
+                if host.hostID == effectiveSelected {
+                    selected = existing.id
+                    if normalizedBase.hostID.isEmpty && existing.id != normalizedBase.id {
+                        profiles.removeAll { $0.id == normalizedBase.id }
+                    }
+                }
+            } else if let index = resolvesBase {
+                let existing = profiles[index]
+                let resolved = ConnectionSettings(
+                    profileID: existing.id,
+                    relayURL: normalizedBase.relayURL,
+                    hostID: host.hostID,
+                    secret: normalizedBase.secret,
+                    tlsFingerprint: normalizedBase.tlsFingerprint,
+                    hostName: host.name,
+                    mode: normalizedBase.mode,
+                    origin: existing.origin,
+                    alternateRoutes: existing.alternateRoutes
+                ).normalized()
+                profiles[index] = resolved
+                selected = resolved.id
+            } else {
+                let discovered = ConnectionSettings(
+                    profileID: UUID(),
+                    relayURL: normalizedBase.relayURL,
+                    hostID: host.hostID,
+                    secret: normalizedBase.secret,
+                    tlsFingerprint: normalizedBase.tlsFingerprint,
+                    hostName: host.name,
+                    mode: normalizedBase.mode,
+                    origin: .discovered
+                ).normalized()
+                profiles.append(discovered)
+                if host.hostID == effectiveSelected {
+                    selected = discovered.id
+                }
+            }
+        }
+        return sanitizing(ConnectionProfileState(profiles: profiles, activeID: selected), localHostID: localHostID)
+    }
+
+    private static func preferredDisplayName(primary: String, fallback: String) -> String {
+        let p = primary.trimmingCharacters(in: .whitespacesAndNewlines)
+        let f = fallback.trimmingCharacters(in: .whitespacesAndNewlines)
+        if p.isEmpty { return f }
+        if p.lowercased().hasSuffix(".local"), !f.isEmpty, !f.lowercased().hasSuffix(".local") {
+            return f
+        }
+        return p
     }
 }
