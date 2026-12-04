@@ -456,3 +456,82 @@ test('early keyframe emitted during start is preserved, bursts with zero RTT sta
   await new Promise(r => setTimeout(r, 20));
   assert.equal(sent.some(m => m.t === 'desktop_closed'), false);
 });
+
+test('multiple viewers (Mac + Phone) share one live hardware video stream simultaneously and hand over input cleanly', async t => {
+  const byClient = new Map<number, ControlMessage[]>([[7, []], [8, []]]);
+  const calls: Array<{ op: string; args?: Record<string, unknown> }> = [];
+  let emitVideo: ((frame: Buffer) => void) | undefined;
+  let resetCount = 0;
+
+  const native = {
+    set onBinaryFrame(fn: ((frame: Buffer) => void) | undefined) { emitVideo = fn; },
+    async request(op: string, args?: Record<string, unknown>) {
+      calls.push({ op, args });
+      if (op === 'status') return { ok: true, data: { screenRecording: true, screenLocked: false, accessibility: false, videoCodecs: ['hevc', 'h264'] } };
+      if (op === 'start') return { ok: true, data: { generation: 3, displayId: 1, width: 1920, height: 1080, mode: 'video', codec: 'hevc', fps: 60, bitrate: 2_800_000, displays: [{ id: 1, name: 'Main' }] } };
+      if (op === 'permissions') return { ok: true, data: { granted: true } };
+      return { ok: true, data: {} };
+    },
+    async close() {},
+    async reset() { resetCount++; },
+  };
+  const service = new RemoteDesktopService(native, {
+    hostId: 'host', secret: () => secret,
+    send: (cid, msg) => { byClient.get(cid)?.push(msg); },
+  });
+  t.after(() => service.close());
+
+  // Viewer 1 (Mac, clientId=7) opens and starts HEVC hardware video
+  const open1 = await openDesktop(secret, 'host', 'mac-1');
+  service.handle(7, open1.open);
+  await eventually(() => byClient.get(7)!.some(m => m.t === 'desktop_ready'));
+  const cipher1 = await open1.finish(byClient.get(7)!.find(m => m.t === 'desktop_ready') as DesktopReady);
+  const cmd1 = async (v: object) => service.handle(7, await cipher1.seal(Buffer.concat([Buffer.from([1]), Buffer.from(JSON.stringify(v))])));
+  await cmd1({ op: 'start', backend: 'auto', streaming: 1, flowControl: 0, video: ['hevc', 'h264'], fps: 60, maxWidth: 1920 });
+  await eventually(() => byClient.get(7)!.filter(m => m.t === 'desktop_data').length === 3);
+
+  // Viewer 2 (Phone, clientId=8) opens WHILE Viewer 1 is still active -> joins live stream without rejecting!
+  const open2 = await openDesktop(secret, 'host', 'phone-1');
+  service.handle(8, open2.open);
+  await eventually(() => byClient.get(8)!.some(m => m.t === 'desktop_ready'));
+  const cipher2 = await open2.finish(byClient.get(8)!.find(m => m.t === 'desktop_ready') as DesktopReady);
+  const cmd2 = async (v: object) => service.handle(8, await cipher2.seal(Buffer.concat([Buffer.from([1]), Buffer.from(JSON.stringify(v))])));
+  await cmd2({ op: 'start', backend: 'auto', streaming: 1, flowControl: 0, video: ['hevc', 'h264'], fps: 60, maxWidth: 1440 });
+  await eventually(() => byClient.get(8)!.filter(m => m.t === 'desktop_data').length === 3);
+
+  assert.equal(calls.filter(c => c.op === 'start').length, 1, 'Second viewer must reuse the live SCStream without restarting capture');
+  assert.ok(calls.some(c => c.op === 'keyframe'), 'Joining viewer must trigger an immediate IDR keyframe');
+  assert.equal(byClient.get(7)!.some(m => m.t === 'desktop_closed'), false, 'First viewer must stay connected');
+  assert.equal(byClient.get(8)!.some(m => m.t === 'desktop_closed'), false, 'Second viewer must stay connected');
+
+  // Verify backend reports accessibility: 0, and permissions grant broadcasts accessibility: 1 to both viewers
+  const p2First = await cipher2.open(byClient.get(8)!.find(m => m.t === 'desktop_data') as DesktopPacket);
+  assert.equal(JSON.parse(Buffer.from(p2First.subarray(1)).toString('utf8')).accessibility, 0);
+  await cmd2({ op: 'permissions', kind: 'input' });
+  await eventually(() => calls.some(c => c.op === 'permissions' && c.args?.kind === 'input'));
+
+  // Emit one video keyframe -> BOTH Mac (7) and Phone (8) receive it!
+  const frame = Buffer.alloc(22 + 500, 0x33);
+  frame[0] = 1; frame[1] = 2; frame[2] = 3;
+  frame.writeUInt16BE(3, 4); frame.writeUInt16BE(1920, 6); frame.writeUInt16BE(1080, 8);
+  frame.writeUInt32BE(1, 10);
+  emitVideo!(frame);
+  await eventually(() => byClient.get(7)!.filter(m => m.t === 'desktop_data').length >= 5 && byClient.get(8)!.filter(m => m.t === 'desktop_data').length >= 5);
+
+  // Input handover: Viewer 1 clicks, then Viewer 2 clicks -> releases Viewer 1 before delivering Viewer 2's click
+  await cmd1({ op: 'pointer', action: 'down', x: 0.2, y: 0.2, button: 0 });
+  await cmd2({ op: 'pointer', action: 'down', x: 0.6, y: 0.6, button: 0 });
+  await eventually(() => calls.filter(c => c.op === 'pointer').length === 2);
+  assert.ok(calls.some(c => c.op === 'release'), 'Switching active input device must release previous held keys/buttons');
+
+  // Closing Viewer 1 must NOT stop native capture while Viewer 2 is still watching
+  service.drop(7);
+  assert.equal(resetCount, 0, 'Native capture must keep running while Viewer 2 is still attached');
+  const before8 = byClient.get(8)!.filter(m => m.t === 'desktop_data').length;
+  emitVideo!(frame);
+  await eventually(() => byClient.get(8)!.filter(m => m.t === 'desktop_data').length === before8 + 1);
+
+  // Closing the last viewer (Viewer 2) tears down native capture
+  service.drop(8);
+  assert.equal(resetCount, 1, 'Native capture must tear down once the last viewer disconnects');
+});

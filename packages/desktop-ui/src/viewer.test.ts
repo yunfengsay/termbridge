@@ -369,3 +369,57 @@ test('viewer batches cumulative ACKs and automatically downgrades HEVC to H.264 
     (globalThis as any).document = origDocument;
   }
 });
+
+test('missing Accessibility permission shows actionable banner without dropping live video and clears once granted', async () => {
+  class SimpleDecoder {
+    state = 'unconfigured';
+    decodeQueueSize = 0;
+    private out: Function;
+    constructor(init: any) { this.out = init.output; }
+    configure() { this.state = 'configured'; }
+    decode() { this.out({ displayWidth: 1280, displayHeight: 720, close() {} }); }
+    close() { this.state = 'closed'; }
+  }
+  class SimpleChunk {
+    init: any;
+    constructor(init: any) { this.init = init; }
+  }
+  (globalThis as any).VideoDecoder = SimpleDecoder;
+  (globalThis as any).EncodedVideoChunk = SimpleChunk;
+  const origDocument = (globalThis as any).document;
+  try {
+    const f = fixture(true, { videoCodecs: ['hevc'] });
+    (globalThis as any).document = { createElement: () => f.element('video-canvas') };
+    await f.window.Desktop.start({});
+    const id = f.messages.filter(m => m.t === 'desktop_open').at(-1).id;
+    f.window.Desktop.receive({ t: 'desktop_ready', id }); await f.flush();
+
+    f.window.Desktop.receive({
+      t: 'desktop_data', id, sequence: 1,
+      bytes: new Uint8Array([1, ...new TextEncoder().encode(JSON.stringify({
+        event: 'backend', mode: 'native', streaming: 1, flowControl: 0, video: 1, codec: 'hevc', fps: 60, accessibility: 0,
+      }))]),
+    });
+    await f.flush();
+    assert.equal(f.element('access-banner').hidden, false);
+
+    // Clicking "去授权" requests macOS Accessibility prompt on Host
+    f.element('grant-access').onclick();
+    await f.flush();
+    const cmds = f.sent.filter(b => b[0] === 1).map(b => JSON.parse(new TextDecoder().decode(new Uint8Array(b.slice(1)))));
+    assert.ok(cmds.some(c => c.op === 'permissions' && c.kind === 'input'));
+
+    // Once Host reports permissions granted, banner disappears automatically
+    f.window.Desktop.receive({
+      t: 'desktop_data', id, sequence: 2,
+      bytes: new Uint8Array([1, ...new TextEncoder().encode(JSON.stringify({ event: 'permissions', accessibility: 1 }))]),
+    });
+    await f.flush();
+    assert.equal(f.element('access-banner').hidden, true);
+    f.window.Desktop.disconnected();
+  } finally {
+    delete (globalThis as any).VideoDecoder;
+    delete (globalThis as any).EncodedVideoChunk;
+    (globalThis as any).document = origDocument;
+  }
+});

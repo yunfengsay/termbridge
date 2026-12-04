@@ -157,7 +157,7 @@ function stop(reason = '连接已结束') {
   mouseMask = 0; videoButtons = 0; pendingVideoMove = null;
   if (videoMoveRaf) { cancelAnimationFrame(videoMoveRaf); videoMoveRaf = 0; }
   clearTimeout(hold); fingers.clear(); gesture = undefined;
-  attention = undefined; $('highlight').hidden = true;
+  attention = undefined; $('highlight').hidden = true; $('access-banner').hidden = true;
   if (session) {
     native({ t: 'desktop_auth', requestId: session.handshake?.open.id, state: 'closed' });
     session.closed = true; session.requests?.close(); session.videoPlayer?.close();
@@ -232,6 +232,13 @@ function awaitFirstFrame(session) {
     status(attention?.title || '已连接');
   }, 250);
 }
+function setAccessibilityBanner(missing, message) {
+  if (active) active.accessibilityMissing = missing;
+  const banner = $('access-banner');
+  if (banner) banner.hidden = !missing;
+  if (missing && message && $('access-text')) $('access-text').textContent = message;
+  else if (missing && $('access-text')) $('access-text').textContent = '仅查看：被控 Mac 需允许「辅助功能」才能点击操作';
+}
 function startVideoPlayer(session, codecName) {
   session.videoMode = true;
   session.videoCodec = codecName || 'h264';
@@ -244,7 +251,11 @@ function startVideoPlayer(session, codecName) {
       if (w > 0 && h > 0) { width = w; height = h; layout(); }
       session.frameReady = true;
       clearTimeout(session.frameTimeout);
-      status(attention?.title || `已连接 · ${codec || session.videoCodec.toUpperCase()}`);
+      if (session.accessibilityMissing) {
+        status('请在 Mac 的系统设置中允许辅助功能，以便操作电脑。');
+      } else {
+        status(attention?.title || `已连接 · ${codec || session.videoCodec.toUpperCase()}`);
+      }
     },
     onResize(w, h) {
       if (active !== session || (w === width && h === height)) return;
@@ -259,7 +270,7 @@ function startVideoPlayer(session, codecName) {
       command('codec', { codec: nextCodec });
     },
     onStats({ codec, fps, kbps }) {
-      if (active !== session || !connected || !session.frameReady || attention?.title) return;
+      if (active !== session || !connected || !session.frameReady || attention?.title || session.accessibilityMissing) return;
       const rate = kbps >= 1000 ? `${(kbps / 1000).toFixed(1)} Mbps` : `${Math.round(kbps / 8)} KB/s`;
       const label = fps > 0 ? `已连接 · ${codec} · ${fps} FPS · ${rate}` : `已连接 · ${codec} · 静止 0 KB/s`;
       if ($('status').textContent !== label) status(label);
@@ -274,8 +285,19 @@ function event(message) {
       active.streaming = message.streaming === 1;
       active.flowControl = message.flowControl === 1;
       active.cumulativeAck = message.cumulativeAck === 1;
-      if (message.video === 1) startVideoPlayer(active, message.codec);
-      else ensureRfb(active);
+      if (message.video === 1) {
+        setAccessibilityBanner(message.accessibility === 0);
+        startVideoPlayer(active, message.codec);
+      } else {
+        setAccessibilityBanner(false);
+        ensureRfb(active);
+      }
+    }
+  } else if (message.event === 'permissions') {
+    const missing = message.accessibility === 0;
+    setAccessibilityBanner(missing);
+    if (!missing && active?.videoMode && active.frameReady) {
+      status(attention?.title || `已连接 · ${(active.videoCodec || 'HEVC').toUpperCase()}`);
     }
   } else if (message.event === 'display') {
     attention = undefined; $('highlight').hidden = true;
@@ -291,6 +313,7 @@ function event(message) {
     const errText = message.error || '桌面操作失败';
     if (active?.videoMode && active.frameReady && /Accessibility permission/i.test(errText)) {
       // Keep live 60fps video visible while prompting user to grant Accessibility for clicks/keys.
+      setAccessibilityBanner(true);
       status(errText);
     } else {
       connected = false; retry = true; status(errText); $('reconnect').hidden = false;
@@ -460,6 +483,15 @@ $('keyboard').onclick = () => { $('typing').hidden = !$('typing').hidden; if (!$
 $('type').onsubmit = e => { e.preventDefault(); if ($('text').value) command('text', { text: $('text').value }); $('text').value = ''; };
 for (const [id, code] of [['escape', 53], ['enter', 36], ['tab', 48], ['backspace', 51]]) $(id).onclick = () => { command('key', { code, down: true }); command('key', { code, down: false }); };
 $('reconnect').onclick = () => native({ t: 'desktop_reconnect' });
+$('grant-access').onclick = () => {
+  if (!connected || !active?.videoMode) return;
+  command('permissions', { kind: 'input' });
+  setAccessibilityBanner(true, '已在被控 Mac 弹出辅助功能授权窗口，勾选允许后即可直接点击');
+};
+$('switch-system').onclick = () => {
+  preferredBackend = 'system';
+  native({ t: 'desktop_reconnect' });
+};
 window.addEventListener('resize', layout);
 window.addEventListener('blur', release);
 function handleHardwareKey(e, down) {
