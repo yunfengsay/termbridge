@@ -531,7 +531,7 @@ private struct AgentRow: View {
             Button(action: open) {
                 HStack(alignment: .top, spacing: 11) {
                     Circle()
-                        .fill(statusColor)
+                        .fill(statusDotColor)
                         .frame(width: 8, height: 8)
                         .padding(.top, 7)
                     VStack(alignment: .leading, spacing: 4) {
@@ -541,7 +541,7 @@ private struct AgentRow: View {
                                 .lineLimit(1)
                             Text(agent.status.uppercased())
                                 .font(.system(size: 9, weight: .bold, design: .monospaced))
-                                .foregroundStyle(statusColor)
+                                .foregroundStyle(statusTextColor)
                         }
                         Text(agent.summary)
                             .font(.system(size: 11))
@@ -569,10 +569,18 @@ private struct AgentRow: View {
         .padding(.vertical, 10)
     }
 
-    private var statusColor: Color {
+    private var statusDotColor: Color {
         switch agent.status {
         case "blocked", "waiting_approval", "error": return .red
-        case "done": return .green
+        case "working": return .blue
+        case "done": return .secondary.opacity(0.45)
+        default: return .secondary.opacity(0.35)
+        }
+    }
+
+    private var statusTextColor: Color {
+        switch agent.status {
+        case "blocked", "waiting_approval", "error": return .red
         case "working": return .blue
         default: return .secondary
         }

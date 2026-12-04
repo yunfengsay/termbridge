@@ -323,7 +323,7 @@ private struct SessionCardView: View {
   }
   private var statusColor: Color {
     if session.isWorking || session.isActive { return .green }
-    if session.isDone { return .cyan }
+    if session.isDone { return .secondary }
     if session.status?.lowercased() == "error" { return .red }
     return .secondary
   }
