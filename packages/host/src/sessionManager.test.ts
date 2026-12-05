@@ -115,3 +115,62 @@ test('PTY masters close on exit, kill, failed setup and shutdown; detach and res
       assert.equal(ptmxCount(), baseline, 'native spare master/slave FDs must also return to baseline');
     } finally { manager.dispose(); }
   });
+
+test('PTY sessions answer OSC 7501 probe, strip 7501 from viewer bytes, and track OSC 7 / 133 live',
+  { skip: process.platform === 'win32', timeout: 15000 }, async () => {
+    const outputChunks: Buffer[] = [];
+    const statusEvents: string[] = [];
+    const manager = new SessionManager(
+      (_session, data) => outputChunks.push(data),
+      () => {},
+      directBackend,
+      (_session, snap) => statusEvents.push(`${snap.status}:${snap.statusKind ?? ''}:${snap.progress ?? ''}:${snap.statusTitle ?? ''}`),
+    );
+    const titleB64 = Buffer.from('Allow pnpm db:migrate?', 'utf8').toString('base64');
+    const msgB64 = Buffer.from('Apply pending migration', 'utf8').toString('base64');
+    const script = [
+      'stty -echo raw 2>/dev/null || true',
+      'printf "\\033]7501;?\\033\\\\"',
+      'reply=$(dd bs=1 count=10 2>/dev/null)',
+      'printf "PROBE=%s\\n" "$reply"',
+      `printf "\\033]7501;state=working:app=codex:progress=42\\033\\\\"`,
+      `printf "\\033]7501;state=blocked:kind=permission:app=codex:title=${titleB64}:msg=${msgB64}\\007"`,
+      'printf "\\033]7;file://localhost/tmp/osc7-demo\\007"',
+      'printf "VISIBLE_OK\\n"',
+      'sleep 0.4',
+    ].join('; ');
+    try {
+      const session = manager.create({
+        command: '/bin/sh',
+        args: ['-c', script],
+        cols: 80,
+        rows: 24,
+        durable: false,
+      });
+      for (let i = 0; i < 150; i++) {
+        if (session.tracker.getSnapshot().status === 'waiting_approval' && session.cwd === '/tmp/osc7-demo') break;
+        await delay(20);
+      }
+      const snap = session.tracker.getSnapshot();
+      assert.equal(snap.status, 'waiting_approval');
+      assert.equal(snap.statusKind, 'permission');
+      assert.equal(snap.statusApp, 'codex');
+      assert.equal(snap.statusTitle, 'Allow pnpm db:migrate?');
+      assert.equal(snap.preview, 'Apply pending migration');
+      assert.equal(session.cwd, '/tmp/osc7-demo');
+      assert.equal(snap.workspace, 'osc7-demo');
+      assert.ok(statusEvents.some((e) => e.includes('waiting_approval:permission::Allow pnpm db:migrate?')));
+
+      // Wait briefly for visible markers to flush
+      for (let i = 0; i < 100; i++) {
+        if (Buffer.concat(outputChunks).toString('utf8').includes('VISIBLE_OK')) break;
+        await delay(20);
+      }
+      const viewerText = Buffer.concat(outputChunks).toString('utf8');
+      assert.match(viewerText, /VISIBLE_OK/);
+      assert.match(viewerText, /PROBE=/);
+      assert.equal(viewerText.includes('7501;state='), false, 'OSC 7501 status sequences must be stripped from viewer output');
+    } finally {
+      manager.dispose();
+    }
+  });

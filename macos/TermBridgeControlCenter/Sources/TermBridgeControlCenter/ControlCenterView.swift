@@ -424,6 +424,19 @@ private struct ControlCenterGlobalChatPage: View {
 private struct ControlCenterSessionsPage: View {
     @ObservedObject var model: ControlCenterModel
     let onClosePopover: (() -> Void)?
+    @State private var activeOnly = false
+
+    private var visibleAgents: [AgentRecord] {
+        activeOnly ? model.agents.filter { $0.needsAttention || $0.isWorking } : model.agents
+    }
+
+    private var activeCount: Int {
+        model.agents.filter { $0.needsAttention || $0.isWorking }.count
+    }
+
+    private var attentionCount: Int {
+        model.agents.filter(\.needsAttention).count
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -451,6 +464,26 @@ private struct ControlCenterSessionsPage: View {
                 .padding(.trailing, 4)
                 .padding(.vertical, 9)
             }
+            Button {
+                activeOnly.toggle()
+            } label: {
+                ZStack(alignment: .topTrailing) {
+                    Image(systemName: activeOnly ? "eye.fill" : "eye")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(activeOnly ? Color.accentColor : Color.primary.opacity(0.68))
+                        .frame(width: 26, height: 26)
+                        .contentShape(Rectangle())
+                    if !activeOnly && activeCount > 0 {
+                        Circle()
+                            .fill(attentionCount > 0 ? Color.red : Color.blue)
+                            .frame(width: 5, height: 5)
+                            .offset(x: -4, y: 5)
+                    }
+                }
+            }
+            .buttonStyle(.plain)
+            .help(activeOnly ? "显示全部会话" : "仅看工作中或待处理会话")
+            .accessibilityLabel(activeOnly ? "显示全部会话" : "仅看活跃会话")
             Button {
                 model.openAppWindow("connection-settings")
                 onClosePopover?()
@@ -491,11 +524,22 @@ private struct ControlCenterSessionsPage: View {
             errorState(message: message)
         case .ready where model.agents.isEmpty:
             emptyState(icon: "bubble.left.and.bubble.right", title: "还没有会话",
-                       detail: "在当前 Host 新建对话，或打开已有的 TermBridge / Herdr 会话。", canCreate: true)
+                       detail: nil, canCreate: true)
+        case .ready where visibleAgents.isEmpty:
+            VStack(alignment: .leading, spacing: 10) {
+                Text("当前没有运行中或待处理的会话")
+                    .font(.system(size: 14, weight: .medium))
+                    .foregroundStyle(.secondary)
+                Button("显示全部") { activeOnly = false }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+            }
+            .padding(22)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         case .ready:
             ScrollView {
                 LazyVStack(spacing: 0) {
-                    ForEach(model.agents) { agent in
+                    ForEach(visibleAgents) { agent in
                         AgentRow(agent: agent, open: { model.open(agent) }, copy: { model.copySessionId(agent) })
                         Divider().padding(.leading, 44)
                     }
@@ -551,13 +595,15 @@ private struct ControlCenterSessionsPage: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
     }
 
-    private func emptyState(icon: String, title: String, detail: String, canCreate: Bool = false) -> some View {
+    private func emptyState(icon: String, title: String, detail: String?, canCreate: Bool = false) -> some View {
         VStack(alignment: .leading, spacing: 10) {
             Image(systemName: icon)
                 .font(.system(size: 28, weight: .light))
                 .foregroundStyle(Color.accentColor.opacity(0.75))
             Text(title).font(.system(size: 16, weight: .semibold))
-            Text(detail).font(.system(size: 13)).foregroundStyle(.secondary)
+            if let detail, !detail.isEmpty {
+                Text(detail).font(.system(size: 13)).foregroundStyle(.secondary)
+            }
             if canCreate {
                 Button("新建对话", action: newSession).buttonStyle(.borderedProminent).padding(.top, 6)
             }
@@ -572,6 +618,28 @@ private struct AgentRow: View {
     let open: () -> Void
     let copy: () -> Void
 
+    private var primaryTitle: String {
+        agent.blockedActionTitle ?? agent.displayName
+    }
+
+    private var statusTagText: String {
+        agent.blockedKindLabel ?? agent.status.uppercased()
+    }
+
+    private var secondarySummary: String {
+        if agent.blockedActionTitle != nil {
+            let liveContext = agent.preview?.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let liveContext, !liveContext.isEmpty, liveContext != agent.blockedActionTitle {
+                return "\(agent.displayName) · \(liveContext)"
+            }
+            if let path = agent.compactPath {
+                return "\(agent.displayName) · \(path)"
+            }
+            return agent.displayName
+        }
+        return agent.summary
+    }
+
     var body: some View {
         HStack(alignment: .top, spacing: 11) {
             Button(action: open) {
@@ -582,19 +650,39 @@ private struct AgentRow: View {
                         .padding(.top, 7)
                     VStack(alignment: .leading, spacing: 4) {
                         HStack(spacing: 6) {
-                            Text(agent.displayName)
+                            Text(primaryTitle)
                                 .font(.system(size: 13, weight: .semibold))
                                 .lineLimit(1)
-                            Text(agent.status.uppercased())
+                            Text(statusTagText)
                                 .font(.system(size: 9, weight: .bold, design: .monospaced))
                                 .foregroundStyle(statusTextColor)
+                                .fixedSize()
+                            Spacer(minLength: 4)
+                            if let pct = agent.clampedProgress {
+                                Text("\(pct)%")
+                                    .font(.system(size: 10, weight: .medium, design: .monospaced))
+                                    .monospacedDigit()
+                                    .foregroundStyle(.secondary)
+                                    .fixedSize()
+                            }
                         }
-                        Text(agent.summary)
+                        if let pct = agent.clampedProgress {
+                            GeometryReader { proxy in
+                                ZStack(alignment: .leading) {
+                                    Capsule().fill(Color.primary.opacity(0.08))
+                                    Capsule()
+                                        .fill(agent.needsAttention ? Color.red : Color.blue)
+                                        .frame(width: max(2, proxy.size.width * CGFloat(pct) / 100.0))
+                                }
+                            }
+                            .frame(height: 2)
+                        }
+                        Text(secondarySummary)
                             .font(.system(size: 11))
                             .foregroundStyle(.secondary)
                             .lineLimit(2)
                     }
-                    Spacer(minLength: 8)
+                    Spacer(minLength: 4)
                 }
                 .contentShape(Rectangle())
             }
@@ -616,19 +704,15 @@ private struct AgentRow: View {
     }
 
     private var statusDotColor: Color {
-        switch agent.status {
-        case "blocked", "waiting_approval", "error": return .red
-        case "working": return .blue
-        case "done": return .secondary.opacity(0.45)
-        default: return .secondary.opacity(0.35)
-        }
+        if agent.needsAttention { return .red }
+        if agent.isWorking { return .blue }
+        if agent.status.lowercased() == "done" { return .secondary.opacity(0.45) }
+        return .secondary.opacity(0.35)
     }
 
     private var statusTextColor: Color {
-        switch agent.status {
-        case "blocked", "waiting_approval", "error": return .red
-        case "working": return .blue
-        default: return .secondary
-        }
+        if agent.needsAttention { return .red }
+        if agent.isWorking { return .blue }
+        return .secondary
     }
 }

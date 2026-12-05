@@ -188,6 +188,11 @@ struct SessionInfo: Identifiable, Hashable {
   let paneID: String?
   let agent: String?
   let status: String?
+  let statusKind: String?
+  let progress: Int?
+  let statusTitle: String?
+  let statusApp: String?
+  let cwd: String?
   let completedAtMilliseconds: Double?
   let preview: String?
 
@@ -196,6 +201,10 @@ struct SessionInfo: Identifiable, Hashable {
   var isHerdr: Bool { source == "herdr" }
   var isWorking: Bool { status?.lowercased() == "working" }
   var isDone: Bool { status?.lowercased() == "done" }
+  var needsAttention: Bool {
+    let normalized = status?.lowercased() ?? ""
+    return ["waiting", "waiting_approval", "approval", "blocked", "failed", "error"].contains(normalized)
+  }
   var createdAt: Date { Date(timeIntervalSince1970: createdAtMilliseconds / 1_000) }
   var completedAt: Date? { completedAtMilliseconds.map { Date(timeIntervalSince1970: $0 / 1_000) } }
   var displayName: String { name?.nonEmpty ?? workspace?.nonEmpty ?? agent?.nonEmpty ?? command }
@@ -214,6 +223,11 @@ struct SessionInfo: Identifiable, Hashable {
     paneID = map["paneId"]?.stringValue
     agent = map["agent"]?.stringValue
     status = map["status"]?.stringValue
+    statusKind = map["statusKind"]?.stringValue
+    progress = map["progress"]?.intValue
+    statusTitle = map["statusTitle"]?.stringValue
+    statusApp = map["statusApp"]?.stringValue
+    cwd = map["cwd"]?.stringValue
     completedAtMilliseconds = map["completedAt"]?.doubleValue
     preview = map["preview"]?.stringValue
   }
@@ -222,7 +236,9 @@ struct SessionInfo: Identifiable, Hashable {
     sessionID: String, command: String, cols: Int, rows: Int,
     createdAtMilliseconds: Double, viewers: Int, source: String = "pty",
     name: String? = nil, workspace: String? = nil, paneID: String? = nil, agent: String? = nil,
-    status: String? = nil, completedAtMilliseconds: Double? = nil,
+    status: String? = nil, statusKind: String? = nil, progress: Int? = nil,
+    statusTitle: String? = nil, statusApp: String? = nil, cwd: String? = nil,
+    completedAtMilliseconds: Double? = nil,
     preview: String? = nil
   ) {
     self.sessionID = sessionID
@@ -237,6 +253,11 @@ struct SessionInfo: Identifiable, Hashable {
     self.paneID = paneID
     self.agent = agent
     self.status = status
+    self.statusKind = statusKind
+    self.progress = progress
+    self.statusTitle = statusTitle
+    self.statusApp = statusApp
+    self.cwd = cwd
     self.completedAtMilliseconds = completedAtMilliseconds
     self.preview = preview
   }

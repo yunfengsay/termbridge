@@ -565,7 +565,11 @@ function publishBackgroundSessions(): void {
   const sessions = agentContexts.getSnapshot().records.map((record) => ({
     sessionId: record.sessionId, command: record.command ?? record.name ?? '',
     name: record.name, source: record.source, agent: record.agent, workspace: record.workspace,
-    status: record.status, createdAt: record.createdAt ?? 0, completedAt: record.completedAt,
+    status: record.status,
+    ...(record.statusKind ? { statusKind: record.statusKind } : {}),
+    ...(record.statusTitle ? { statusTitle: record.statusTitle } : {}),
+    ...(record.statusApp ? { statusApp: record.statusApp } : {}),
+    createdAt: record.createdAt ?? 0, completedAt: record.completedAt,
     cols: 0, rows: 0, viewers: 0,
   }));
   for (const [clientId, state] of clients) {
@@ -594,6 +598,18 @@ function consumeBrainQuota(now = Date.now()): boolean {
   if (brainRequestTimes.length >= MAX_BRAIN_REQUESTS_PER_MINUTE) return false;
   brainRequestTimes.push(now);
   return true;
+}
+
+let ptyStatusRefreshTimer: ReturnType<typeof setTimeout> | undefined;
+function schedulePtyStatusRefresh(): void {
+  if (ptyStatusRefreshTimer) return;
+  ptyStatusRefreshTimer = setTimeout(() => {
+    ptyStatusRefreshTimer = undefined;
+    void refreshAgentContexts().catch((error) => {
+      console.error('[host] PTY status refresh failed:', (error as Error).message);
+    });
+  }, 150);
+  ptyStatusRefreshTimer.unref?.();
 }
 
 const mgr = new SessionManager(
@@ -628,6 +644,7 @@ const mgr = new SessionManager(
     if (brain.finishSession(session.id, exitCode, Date.now(), resultText)) broadcastBrainSnapshot();
   },
   backend,
+  () => schedulePtyStatusRefresh(),
 );
 function flushHostBrainState(): void {
   try { brain.flushSync(); } catch { /* ignore */ }
@@ -761,16 +778,27 @@ function refreshAgentContexts(): Promise<void> {
       context: await herdr.getContext(session),
     })));
     agentContexts.observe([
-      ...[...mgr.sessions.values()].map((session) => ({
-        sessionId: session.id,
-        source: 'pty' as const,
-        name: session.label,
-        command: session.label,
-        agent: session.label,
-        status: 'working',
-        createdAt: session.createdAt,
-        context: mgr.getScrollback(session).toString('utf8'),
-      })),
+      ...[...mgr.sessions.values()].map((session) => {
+        const ps = session.tracker.getSnapshot();
+        return {
+          sessionId: session.id,
+          source: 'pty' as const,
+          name: ps.statusApp || session.label,
+          workspace: ps.workspace,
+          command: session.label,
+          agent: ps.statusApp || session.label,
+          status: ps.status,
+          statusKind: ps.statusKind,
+          progress: ps.progress,
+          statusTitle: ps.statusTitle,
+          statusApp: ps.statusApp,
+          cwd: ps.cwd ?? session.cwd,
+          createdAt: session.createdAt,
+          completedAt: ps.completedAt,
+          preview: ps.preview,
+          context: mgr.getScrollback(session).toString('utf8'),
+        };
+      }),
       ...herdrSessions.map((session, index) => {
         const effectiveStatus = session.status !== 'working' && session.liveWorking
           ? 'working'
@@ -786,6 +814,7 @@ function refreshAgentContexts(): Promise<void> {
           agent: session.agent,
           command: session.command,
           status: effectiveStatus,
+          cwd: session.cwd,
           createdAt: session.createdAt,
           completedAt: effectiveCompletedAt,
           revision: effectiveRevision,
@@ -1782,15 +1811,30 @@ async function handleClientControl(clientId: number, msg: ControlMessage): Promi
         publishBackgroundSessions();
         break;
       }
-      const sessions: Extract<ControlMessage, { t: 'session_list_result' }>['sessions'] = [...mgr.sessions.values()].map((s) => ({
-        sessionId: s.id,
-        command: s.label,
-        cols: s.cols,
-        rows: s.rows,
-        createdAt: s.createdAt,
-        viewers: s.viewers.length,
-        source: 'pty' as const,
-      }));
+      const sessions: Extract<ControlMessage, { t: 'session_list_result' }>['sessions'] = [...mgr.sessions.values()].map((s) => {
+        const ps = s.tracker.getSnapshot();
+        const cwd = ps.cwd ?? s.cwd;
+        return {
+          sessionId: s.id,
+          command: s.label,
+          cols: s.cols,
+          rows: s.rows,
+          createdAt: s.createdAt,
+          viewers: s.viewers.length,
+          source: 'pty' as const,
+          name: ps.statusApp || s.label,
+          ...(ps.workspace ? { workspace: ps.workspace } : {}),
+          agent: ps.statusApp || s.label,
+          status: ps.status,
+          ...(ps.statusKind ? { statusKind: ps.statusKind } : {}),
+          ...(ps.progress !== undefined ? { progress: ps.progress } : {}),
+          ...(ps.statusTitle ? { statusTitle: ps.statusTitle } : {}),
+          ...(ps.statusApp ? { statusApp: ps.statusApp } : {}),
+          ...(cwd ? { cwd } : {}),
+          ...(ps.completedAt !== undefined ? { completedAt: ps.completedAt } : {}),
+          ...(ps.preview ? { preview: ps.preview } : {}),
+        };
+      });
       const herdrSessions = [...herdr.sessions.values()];
       const indexedContexts = new Map(
         agentContexts.getSnapshot().records.map((record) => [record.sessionId, record]),
@@ -1810,6 +1854,7 @@ async function handleClientControl(clientId: number, msg: ControlMessage): Promi
           paneId: s.paneId,
           agent: s.agent,
           status: s.status,
+          ...(s.cwd ? { cwd: s.cwd } : {}),
           completedAt: indexed?.completedAt ?? s.completedAt,
           preview: indexed?.preview,
         });

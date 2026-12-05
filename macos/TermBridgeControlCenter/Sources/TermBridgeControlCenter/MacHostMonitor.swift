@@ -10,6 +10,7 @@ final class MacHostMonitor: @preconcurrency TermbridgeClientListener {
     private var client: TermbridgeClient?
     private var ready = false
     private var retryAt = Date.distantPast
+    private var consecutiveFailures = 0
     private var responseDeadline = Date.distantPast
     private var awaitingSnapshot = false
 
@@ -29,7 +30,9 @@ final class MacHostMonitor: @preconcurrency TermbridgeClientListener {
     }
     private func failed(now: Date = Date()) {
         disconnect()
-        retryAt = now.addingTimeInterval(6)
+        let backoff = min(60.0, 6.0 * pow(2.0, Double(min(consecutiveFailures, 4))))
+        consecutiveFailures += 1
+        retryAt = now.addingTimeInterval(backoff)
         onDisconnected?()
     }
     private func requestSnapshot(_ client: TermbridgeClient, now: Date = Date()) {
@@ -50,6 +53,7 @@ final class MacHostMonitor: @preconcurrency TermbridgeClientListener {
         switch message.type {
         case "session_list_result":
             awaitingSnapshot = false
+            consecutiveFailures = 0
             onSnapshot?(AgentRecord.remoteRecords(message.sessions()))
         case "host_list_result": onHosts?(message.hosts(), message.string("selectedHostId") ?? profile.hostID)
         case "error": failed()

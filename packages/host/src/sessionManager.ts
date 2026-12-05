@@ -1,6 +1,7 @@
 import ptyPkg from 'node-pty';
 import type { IPty, IDisposable } from 'node-pty';
 import type { SessionBackend, SpawnSpec } from './backend.js';
+import { TerminalProtocolTracker, type ProgramStatusSnapshot } from './terminalProtocols.js';
 
 const { spawn } = ptyPkg;
 
@@ -39,12 +40,15 @@ export interface Session {
   scrollback: Buffer[];
   scrollbackBytes: number;
   viewers: Viewer[];
+  /** Live OSC 7501 / OSC 133 / OSC 7 state tracked from raw PTY output. */
+  tracker: TerminalProtocolTracker;
 }
 
 const SCROLLBACK_LIMIT = 512 * 1024; // 512 KB per session
 
 export type OutputHandler = (session: Session, data: Buffer) => void;
 export type ExitHandler = (session: Session, exitCode: number) => void;
+export type StatusChangeHandler = (session: Session, snapshot: ProgramStatusSnapshot) => void;
 
 /**
  * Owns all PTYs on this host. Sessions outlive the viewer that created them —
@@ -66,6 +70,7 @@ export class SessionManager {
     private readonly onOutput: OutputHandler,
     private readonly onExit: ExitHandler,
     private readonly backend: SessionBackend,
+    private readonly onStatusChange?: StatusChangeHandler,
   ) {}
 
   create(opts: {
@@ -107,7 +112,23 @@ export class SessionManager {
       throw new TerminalSpawnError(error);
     }
 
-    const session: Session = {
+    let session!: Session;
+    const tracker = new TerminalProtocolTracker(cwd, {
+      onQueryReply: (reply) => {
+        if (this.sessions.get(session.id) !== session) return;
+        try { pty.write(reply); } catch { /* pty may already be gone */ }
+      },
+      onCwdChange: (nextCwd) => {
+        if (this.sessions.get(session.id) !== session) return;
+        session.cwd = nextCwd;
+      },
+      onStatusChange: (snapshot) => {
+        if (this.sessions.get(session.id) !== session) return;
+        this.onStatusChange?.(session, snapshot);
+      },
+    });
+
+    session = {
       id,
       command,
       cwd,
@@ -120,14 +141,17 @@ export class SessionManager {
       scrollback: [],
       scrollbackBytes: 0,
       viewers: [],
+      tracker,
     };
     this.sessions.set(session.id, session);
 
     const dataListener = pty.onData((d) => {
       if (!this.sessions.has(session.id)) return;
       const buf = Buffer.from(d, 'utf8');
-      this.pushScrollback(session, buf);
-      this.onOutput(session, buf);
+      const cleaned = session.tracker.feed(buf);
+      if (cleaned.length === 0) return;
+      this.pushScrollback(session, cleaned);
+      this.onOutput(session, cleaned);
     });
     const exitListener = pty.onExit(({ exitCode }) => this.finish(session, exitCode));
     this.listeners.set(session, [dataListener, exitListener]);
@@ -143,6 +167,7 @@ export class SessionManager {
   private finish(s: Session, exitCode: number): void {
     if (this.sessions.get(s.id) !== s) return;
     this.sessions.delete(s.id); // retire before external callbacks can re-enter
+    s.tracker.onProcessExit(exitCode);
     for (const listener of this.listeners.get(s) ?? []) listener.dispose();
     this.listeners.delete(s);
     try {

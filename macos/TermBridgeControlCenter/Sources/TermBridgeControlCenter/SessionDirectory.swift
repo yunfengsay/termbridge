@@ -59,11 +59,22 @@ enum SessionDirectory {
         let agent: AgentRecord
         let title: String
         var id: String { agent.sessionId }
+        /// Blocked-state title takeover: show the concrete OSC 7501 prompt as the primary line.
+        var primaryTitle: String { agent.blockedActionTitle ?? title }
         /// The status, then the Agent's latest summary on the same line.
         var detail: String {
-            let status = SessionDirectory.statusLabel(agent.status)
-            guard let preview = clean(agent.preview?.replacingOccurrences(of: "\n", with: " ")) else { return status }
-            return status + " · " + String(preview.prefix(160))
+            let status = SessionDirectory.statusLabel(for: agent)
+            let context = clean(agent.preview?.replacingOccurrences(of: "\n", with: " "))
+                ?? clean(agent.statusTitle)
+                ?? agent.compactPath
+            guard let context else { return status }
+            return status + " · " + String(context.prefix(160))
+        }
+        var secondaryLine: String {
+            if agent.blockedActionTitle != nil {
+                return title + " · " + detail
+            }
+            return detail
         }
     }
 
@@ -115,11 +126,23 @@ enum SessionDirectory {
         return String(agent.sessionId.prefix(8))
     }
 
+    static func statusLabel(for agent: AgentRecord) -> String {
+        if agent.needsAttention {
+            switch agent.statusKind?.lowercased() {
+            case "permission": return "等待审批"
+            case "question": return "等待回复"
+            case "auth": return "等待认证"
+            default: break
+            }
+        }
+        return statusLabel(agent.status)
+    }
+
     static func statusLabel(_ status: String) -> String {
         switch status.lowercased() {
         case "working", "running", "active": return "工作中"
         case "waiting", "blocked": return "等待处理"
-        case "approval": return "等待批准"
+        case "approval", "waiting_approval": return "等待批准"
         case "failed", "error": return "出错"
         case "done": return "已完成"
         case "idle": return "空闲"

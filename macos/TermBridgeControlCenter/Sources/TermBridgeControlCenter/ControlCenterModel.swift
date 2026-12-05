@@ -58,6 +58,7 @@ final class ControlCenterModel: ObservableObject, @preconcurrency TermbridgeClie
     private let localHostIDProvider: @MainActor () -> String?
     private var remote: TermbridgeClient?
     private var retryAt = Date.distantPast
+    private var remoteConsecutiveFailures = 0
     private var remoteReady = false
     var activeProfile: ConnectionSettings? { profiles.first { $0.id == activeProfileID } }
     var sourceName: String { activeProfile?.displayName ?? "本机" }
@@ -646,7 +647,7 @@ final class ControlCenterModel: ObservableObject, @preconcurrency TermbridgeClie
         if servicesEnabled { UserDefaults.standard.set(id?.uuidString ?? "local", forKey: "activeMacConnection") }
         agents = []; generatedAt = nil; state = .loading
         phoneHubOnline = false; phoneHubStatus = id == nil ? "Checking Phone / Watch Hub" : "正在连接"
-        retryAt = .distantPast; lastPhoneProbeAt = .distantPast
+        retryAt = .distantPast; remoteConsecutiveFailures = 0; lastPhoneProbeAt = .distantPast
         refresh()
     }
 
@@ -841,7 +842,9 @@ final class ControlCenterModel: ObservableObject, @preconcurrency TermbridgeClie
                     hostID: profile.hostID
                 )
             }
-            client.disconnect(); remote = nil; remoteReady = false; retryAt = Date().addingTimeInterval(6)
+            let backoff = min(45.0, 6.0 * pow(2.0, Double(min(remoteConsecutiveFailures, 3))))
+            remoteConsecutiveFailures += 1
+            client.disconnect(); remote = nil; remoteReady = false; retryAt = Date().addingTimeInterval(backoff)
         default: break
         }
     }
@@ -882,6 +885,7 @@ final class ControlCenterModel: ObservableObject, @preconcurrency TermbridgeClie
                 return
             }
         case "session_list_result":
+            remoteConsecutiveFailures = 0
             let nextAgents = AgentRecord.remoteRecords(message.sessions())
             agents = nextAgents
             generatedAt = Date(); state = .ready; phoneHubOnline = true
@@ -922,7 +926,9 @@ final class ControlCenterModel: ObservableObject, @preconcurrency TermbridgeClie
                     hostID: profile.hostID
                 )
             }
-            remoteReady = false; client.disconnect(); remote = nil; retryAt = Date().addingTimeInterval(10)
+            let backoff = min(60.0, 10.0 * pow(2.0, Double(min(remoteConsecutiveFailures, 3))))
+            remoteConsecutiveFailures += 1
+            remoteReady = false; client.disconnect(); remote = nil; retryAt = Date().addingTimeInterval(backoff)
         default: break
         }
     }

@@ -18,6 +18,11 @@ export interface AgentContextObservation {
   agent?: string;
   command: string;
   status: string;
+  statusKind?: 'permission' | 'question' | 'auth';
+  progress?: number;
+  statusTitle?: string;
+  statusApp?: string;
+  cwd?: string;
   createdAt?: number;
   completedAt?: number;
   revision?: number;
@@ -459,7 +464,8 @@ export class AgentContextIndex {
 
 function snapshotSignature(snapshot: AgentContextSnapshot): string {
   const records = snapshot.records.map((r) => [
-    r.sessionId, r.present ? 1 : 0, r.status, r.revision ?? 0,
+    r.sessionId, r.present ? 1 : 0, r.status, r.statusKind ?? '', r.progress ?? -1,
+    r.statusTitle ?? '', r.statusApp ?? '', r.cwd ?? '', r.revision ?? 0,
     r.completedAt ?? 0, r.preview ?? '', r.history.length,
   ]);
   const lastMsg = snapshot.userMessages.at(-1);
@@ -511,7 +517,10 @@ function tokenizeIdentity(value: string): Set<string> {
 }
 
 function contextScore(record: AgentContextRecord, query: string, now: number): number {
-  const statusScore: Record<string, number> = { working: 4_000, done: 3_000, idle: 1_600, queued: 1_300, unknown: 700 };
+  const statusScore: Record<string, number> = {
+    waiting_approval: 4_500, blocked: 4_400, error: 4_200,
+    working: 4_000, done: 3_000, idle: 1_600, queued: 1_300, unknown: 700,
+  };
   const activityAt = record.status === 'done'
     ? (record.completedAt || record.statusChangedAt || record.lastSeenAt)
     : (record.statusChangedAt || record.lastSeenAt);
@@ -555,6 +564,12 @@ function matchingSemanticTopic(record: AgentContextRecord, query: string): strin
 }
 
 function cleanObservation(input: AgentContextObservation): AgentContextObservation {
+  const progress = typeof input.progress === 'number' && Number.isFinite(input.progress)
+    ? Math.max(0, Math.min(100, Math.round(input.progress)))
+    : undefined;
+  const statusKind = input.statusKind === 'permission' || input.statusKind === 'question' || input.statusKind === 'auth'
+    ? input.statusKind
+    : undefined;
   return {
     ...input,
     sessionId: cleanInline(input.sessionId, 256),
@@ -564,6 +579,11 @@ function cleanObservation(input: AgentContextObservation): AgentContextObservati
     agent: input.agent ? cleanInline(input.agent, 256) : undefined,
     command: cleanInline(input.command, 512),
     status: cleanInline(input.status || 'unknown', 64).toLowerCase(),
+    statusKind,
+    progress,
+    statusTitle: input.statusTitle ? cleanInline(input.statusTitle, 192) : undefined,
+    statusApp: input.statusApp ? cleanInline(input.statusApp, 32) : undefined,
+    cwd: input.cwd ? cleanInline(input.cwd, 4096) : undefined,
     preview: input.preview ? cleanInline(input.preview, 1_000) : undefined,
     context: input.context ? cleanMultiline(input.context, MAX_CONTEXT_CHARS) : undefined,
   };

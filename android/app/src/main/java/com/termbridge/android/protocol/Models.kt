@@ -130,6 +130,11 @@ data class SessionInfo(
     val paneId: String? = null,
     val agent: String? = null,
     val status: String? = null,
+    val statusKind: String? = null,
+    val progress: Int? = null,
+    val statusTitle: String? = null,
+    val statusApp: String? = null,
+    val cwd: String? = null,
     val completedAt: Long? = null,
     val preview: String? = null,
 ) {
@@ -153,6 +158,11 @@ data class SessionInfo(
                 paneId = map["paneId"] as? String,
                 agent = map["agent"] as? String,
                 status = map["status"] as? String,
+                statusKind = map["statusKind"] as? String,
+                progress = (map["progress"] as? Number)?.toInt(),
+                statusTitle = map["statusTitle"] as? String,
+                statusApp = map["statusApp"] as? String,
+                cwd = map["cwd"] as? String,
                 completedAt = (map["completedAt"] as? Number)?.toLong(),
                 preview = map["preview"] as? String,
             )

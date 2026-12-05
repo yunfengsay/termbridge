@@ -562,6 +562,13 @@ export const ControlMessageSchema = z.discriminatedUnion('t', [
         paneId: z.string().optional(),
         agent: z.string().optional(),
         status: z.string().optional(),
+        // OSC 7501 structured blocked kind, progress (0..100), concise action title,
+        // app label, and live working directory (from OSC 7 or Herdr cwd).
+        statusKind: z.enum(['permission', 'question', 'auth']).optional(),
+        progress: z.number().int().min(0).max(100).optional(),
+        statusTitle: z.string().max(192).optional(),
+        statusApp: z.string().max(32).optional(),
+        cwd: z.string().max(4096).optional(),
         // Set when the host observes an agent transition into `done`. Herdr's
         // snapshot has no historical timestamp, so older finished panes may
         // legitimately omit this field.

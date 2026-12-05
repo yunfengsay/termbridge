@@ -73,6 +73,7 @@ final class MacPeerLink: @preconcurrency TermbridgeClientListener {
     private let permission: () -> MacPeerPermission
     private var client: TermbridgeClient?
     private var retryAt = Date.distantPast
+    private var consecutiveFailures = 0
     private var deadline = Date.distantFuture
     private var lastLivenessAt = Date.distantPast
     private var awaitingLivenessProbe = false
@@ -116,8 +117,10 @@ final class MacPeerLink: @preconcurrency TermbridgeClientListener {
     }
     private func failed(now: Date = Date()) {
         disconnect()
-        retryAt = now.addingTimeInterval(2)
-        onStatus?("连接中断，正在重试")
+        let backoff = min(60.0, 2.0 * pow(2.0, Double(min(consecutiveFailures, 5))))
+        consecutiveFailures += 1
+        retryAt = now.addingTimeInterval(backoff)
+        onStatus?("连接中断，\(Int(backoff))s 后重试")
     }
     func clientIsReady(_ client: TermbridgeClient) {
         guard client === self.client else { return }
@@ -132,6 +135,7 @@ final class MacPeerLink: @preconcurrency TermbridgeClientListener {
         guard client === self.client else { return }
         if message.type == "agents_result" {
             let now = Date()
+            consecutiveFailures = 0
             awaitingLivenessProbe = false
             probeDeadline = Date.distantFuture
             lastLivenessAt = now

@@ -49,6 +49,32 @@ final class TermbridgeClient: NSObject {
   private(set) var transportError: NSError?
   private let acceptsPeerTools: Bool
 
+  /// Breaks the strong `URLSession -> delegate` cycle so sessions are always invalidated and released.
+  private final class WeakSessionDelegate: NSObject, URLSessionWebSocketDelegate {
+    weak var owner: TermbridgeClient?
+    init(owner: TermbridgeClient) { self.owner = owner }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didFinishCollecting metrics: URLSessionTaskMetrics) {
+      owner?.handleDidFinishCollecting(session, task: task, metrics: metrics)
+    }
+    func urlSession(_ session: URLSession, webSocketTask: URLSessionWebSocketTask, didOpenWithProtocol protocol: String?) {
+      owner?.handleWebSocketDidOpen(session, task: webSocketTask, protocol: `protocol`)
+    }
+    func urlSession(_ session: URLSession, webSocketTask: URLSessionWebSocketTask, didCloseWith closeCode: URLSessionWebSocketTask.CloseCode, reason: Data?) {
+      owner?.handleWebSocketDidClose(session, task: webSocketTask, code: closeCode, reason: reason)
+    }
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+      owner?.handleTaskDidComplete(session, task: task, error: error)
+    }
+    func urlSession(_ session: URLSession, didReceive challenge: URLAuthenticationChallenge, completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
+      guard let owner else {
+        completionHandler(.cancelAuthenticationChallenge, nil)
+        return
+      }
+      owner.handleAuthChallenge(session, challenge: challenge, completionHandler: completionHandler)
+    }
+  }
+
   init(settings: ConnectionSettings, listener: TermbridgeClientListener, acceptsPeerTools: Bool = false,
        diagnostics: DiagnosticHandler? = nil) {
     self.settings = settings
@@ -56,6 +82,10 @@ final class TermbridgeClient: NSObject {
     self.acceptsPeerTools = acceptsPeerTools
     self.diagnosticHandler = diagnostics ?? Self.diagnostics.get()
     super.init()
+  }
+
+  deinit {
+    teardownTransport(closeCode: .normalClosure, reason: nil)
   }
 
   /// Transfer an already authenticated transport without dropping queued frames.
@@ -109,7 +139,7 @@ final class TermbridgeClient: NSObject {
     let queue = OperationQueue()
     queue.name = "com.termbridge.ios.urlsession"
     queue.maxConcurrentOperationCount = 1
-    let session = URLSession(configuration: configuration, delegate: self, delegateQueue: queue)
+    let session = URLSession(configuration: configuration, delegate: WeakSessionDelegate(owner: self), delegateQueue: queue)
     var request = URLRequest(url: url)
     if url.scheme?.lowercased() == "wss",
       settings.isHostedRoom,
@@ -119,8 +149,10 @@ final class TermbridgeClient: NSObject {
     }
     let task = session.webSocketTask(with: request)
     task.maximumMessageSize = 2 * 1024 * 1024
-    urlSession = session
-    socketLock.withLock { socket = task }
+    socketLock.withLock {
+      urlSession = session
+      socket = task
+    }
     task.resume()
     receiveNext(from: task)
     startPingTimer(for: task)
@@ -129,6 +161,9 @@ final class TermbridgeClient: NSObject {
   static func sessionConfiguration(for settings: ConnectionSettings) -> URLSessionConfiguration {
     let url = URL(string: settings.relayURL)
     let configuration = URLSessionConfiguration.ephemeral
+    configuration.urlCache = nil
+    configuration.httpCookieStorage = nil
+    configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
     if LANConnection.isPrivate(url?.host ?? "") || settings.isDirectConnection {
       configuration.connectionProxyDictionary = [:]
     }
@@ -137,20 +172,33 @@ final class TermbridgeClient: NSObject {
     return configuration
   }
 
-  func disconnect() {
-    let task = socketLock.withLock { () -> RelayWebSocket? in
-      let current = socket
+  @discardableResult
+  private func teardownTransport(
+    closeCode: URLSessionWebSocketTask.CloseCode?,
+    reason: Data?
+  ) -> Bool {
+    let (task, session, timer) = socketLock.withLock { () -> (RelayWebSocket?, URLSession?, DispatchSourceTimer?) in
+      let currentTask = socket
+      let currentSession = urlSession
+      let currentTimer = pingTimer
       socket = nil
+      urlSession = nil
+      pingTimer = nil
       awaitingPongSequence = 0
-      return current
+      return (currentTask, currentSession, currentTimer)
     }
-    if task != nil { diagnose("disconnect_requested") }
+    timer?.cancel()
+    if let closeCode {
+      task?.cancel(with: closeCode, reason: reason)
+    }
+    session?.invalidateAndCancel()
+    return task != nil
+  }
+
+  func disconnect() {
     closedByClient = true
-    pingTimer?.cancel()
-    pingTimer = nil
-    task?.cancel(with: .normalClosure, reason: nil)
-    urlSession?.invalidateAndCancel()
-    urlSession = nil
+    let hadTask = teardownTransport(closeCode: .normalClosure, reason: nil)
+    if hadTask { diagnose("disconnect_requested") }
   }
 
   @discardableResult
@@ -316,7 +364,7 @@ final class TermbridgeClient: NSObject {
         self.fail(error)
       }
     }
-    pingTimer = timer
+    socketLock.withLock { pingTimer = timer }
     timer.resume()
   }
 
@@ -324,7 +372,8 @@ final class TermbridgeClient: NSObject {
     guard !closedByClient, !failureReported else { return }
     transportError = error as NSError
     var fields = ["domain": (error as NSError).domain, "code": String((error as NSError).code)]
-    if let response = (socket as? URLSessionWebSocketTask)?.response as? HTTPURLResponse { fields["httpStatus"] = String(response.statusCode) }
+    let currentSocket = socketLock.withLock { socket }
+    if let response = (currentSocket as? URLSessionWebSocketTask)?.response as? HTTPURLResponse { fields["httpStatus"] = String(response.statusCode) }
     else if let status = DirectSocketError.httpStatus(of: error) { fields["httpStatus"] = String(status) }
     if let stage = DirectSocketError.stage(of: error) { fields["stage"] = stage }
     if let underlying = (error as NSError).userInfo[NSUnderlyingErrorKey] as? NSError {
@@ -338,17 +387,7 @@ final class TermbridgeClient: NSObject {
     guard !closedByClient, !failureReported else { return }
     failureReported = true
     diagnose("failed", ["cause": Self.failureCategory(message)])
-    pingTimer?.cancel()
-    pingTimer = nil
-    let failedTask = socketLock.withLock { () -> RelayWebSocket? in
-      let current = socket
-      socket = nil
-      awaitingPongSequence = 0
-      return current
-    }
-    failedTask?.cancel(with: .protocolError, reason: Data(message.utf8.prefix(100)))
-    urlSession?.invalidateAndCancel()
-    urlSession = nil
+    teardownTransport(closeCode: .protocolError, reason: Data(message.utf8.prefix(100)))
     emitState(.failed(message))
   }
 
@@ -385,10 +424,10 @@ final class TermbridgeClient: NSObject {
   }
 }
 
-extension TermbridgeClient: URLSessionWebSocketDelegate {
-  func urlSession(_ session: URLSession, task: URLSessionTask, didFinishCollecting metrics: URLSessionTaskMetrics) {
-    guard session === urlSession, let task = task as? URLSessionWebSocketTask, task === socket,
-      let transaction = metrics.transactionMetrics.last else { return }
+extension TermbridgeClient {
+  private func handleDidFinishCollecting(_ session: URLSession, task: URLSessionTask, metrics: URLSessionTaskMetrics) {
+    let matches = socketLock.withLock { session === urlSession && (task as? URLSessionWebSocketTask) === socket }
+    guard matches, let transaction = metrics.transactionMetrics.last else { return }
     var fields = ["proxy": String(transaction.isProxyConnection),
       "durationMs": String(Int(metrics.taskInterval.duration * 1000))]
     if let name = transaction.networkProtocolName { fields["protocol"] = name }
@@ -396,54 +435,44 @@ extension TermbridgeClient: URLSessionWebSocketDelegate {
     diagnose("transport_metrics", fields)
   }
 
-  func urlSession(
-    _ session: URLSession,
-    webSocketTask: URLSessionWebSocketTask,
-    didOpenWithProtocol protocol: String?
-  ) {
-    guard socket === webSocketTask else { return }
+  private func handleWebSocketDidOpen(_ session: URLSession, task: URLSessionWebSocketTask, protocol: String?) {
+    let matches = socketLock.withLock { session === urlSession && socket === task }
+    guard matches else { return }
     diagnose("websocket_open")
     emitState(.authenticating)
   }
 
-  func urlSession(
+  private func handleWebSocketDidClose(
     _ session: URLSession,
-    webSocketTask: URLSessionWebSocketTask,
-    didCloseWith closeCode: URLSessionWebSocketTask.CloseCode,
+    task: URLSessionWebSocketTask,
+    code closeCode: URLSessionWebSocketTask.CloseCode,
     reason: Data?
   ) {
-    didClose(webSocketTask, code: closeCode, reason: reason)
+    didClose(task, code: closeCode, reason: reason)
   }
 
   private func didClose(_ task: RelayWebSocket, code closeCode: URLSessionWebSocketTask.CloseCode, reason: Data?) {
-    guard socket === task else { return }
+    let matches = socketLock.withLock { socket === task }
+    guard matches else { return }
     diagnose("websocket_closed", ["closeCode": String(closeCode.rawValue),
       "cause": Self.failureCategory(reason.flatMap { String(data: $0, encoding: .utf8) } ?? "")])
-    socketLock.withLock {
-      if socket === task {
-        socket = nil
-        awaitingPongSequence = 0
-      }
-    }
-    pingTimer?.cancel()
-    pingTimer = nil
+    teardownTransport(closeCode: nil, reason: nil)
     if !closedByClient && !failureReported { emitState(.disconnected) }
   }
 
-  func urlSession(
-    _ session: URLSession,
-    task: URLSessionTask,
-    didCompleteWithError error: Error?
-  ) {
-    guard let webSocketTask = task as? URLSessionWebSocketTask, socket === webSocketTask else {
+  private func handleTaskDidComplete(_ session: URLSession, task: URLSessionTask, error: Error?) {
+    let matches = socketLock.withLock { session === urlSession && (task as? URLSessionWebSocketTask) === socket }
+    guard matches else {
+      session.invalidateAndCancel()
       return
     }
     if let error, !closedByClient { fail(error) }
+    else { teardownTransport(closeCode: nil, reason: nil) }
   }
 
-  func urlSession(
+  private func handleAuthChallenge(
     _ session: URLSession,
-    didReceive challenge: URLAuthenticationChallenge,
+    challenge: URLAuthenticationChallenge,
     completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
   ) {
     let fingerprint = settings.normalizedFingerprint

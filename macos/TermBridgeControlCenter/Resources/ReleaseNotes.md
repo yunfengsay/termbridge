@@ -1,3 +1,16 @@
+## TermBridge 0.3.62
+
+- **根治长时间运行后的内存泄漏与离线重连风暴**：
+  - 修复 `TermbridgeClient` 在每次 WebSocket 重连时因 `URLSession` 强持有 delegate 导致的循环引用泄漏（旧版对离线 Host 持续重连时会累积数万套未释放的 `URLSession` / 缓存与派发队列并膨胀至数 GB），统一在断连、失败与销毁时调用 `invalidateAndCancel()` 并禁用无用 `URLCache`。
+  - 为 `MacPeerService`、`MacHostMonitor` 与 `ControlCenterModel` 增加指数退避重连（`2s → 60s`），彻底消除离线目标每 2 秒高频重试与日志刷盘。
+- **全面接入 OSC 7501 + OSC 133 + OSC 7 终端协议**：
+  - Host 在 PTY 流式层原生应答 **OSC 7501** 能力探测（`ESC ] 7501 ; ? ST/BEL`），实时解析 Codex / AGY / Claude Code 上报的 `working` / `blocked`（`permission`、`question`、`auth`）/ `done` / `error` 状态、进度百分比（`0..100`）、Base64 行动标题与详情，并剥离原始序列不污染终端回滚。
+  - 同步接入 **OSC 133**（Prompt 返回自动清理过期瞬态状态与普通 Shell 命令周期兜底）和 **OSC 7**（实时 `cwd` 与工作区目录名），并同步至协议层与 iOS / Android / macOS 全端模型；tmux 后端自动启用 `allow-passthrough on`。
+- **菜单栏控制中心与会话导航 UI 升级**：
+  - **阻塞态标题接管**：当 Agent 等待审批、提问或鉴权时，列表主标题直接展示具体待办问题与语义标签（`审批` / `提问` / `鉴权`），无需切进终端即可一眼定位阻塞点。
+  - **极简活跃会话过滤**：在菜单栏 Host 标签栏与会话导航栏底部新增单图标过滤开关（`👁` + 状态微点），一键只看工作中或待处理的会话。
+  - **细线进度与统一视觉**：为带进度的会话展示 `2px` 细线进度条与等宽百分比，修复 `waiting_approval` 置顶优先级遗漏，并将导航栏状态色统一为蓝色（工作中）、红色（待处理/出错）与低饱和灰（已完成）。
+
 ## TermBridge 0.3.61
 
 - **按 Host ID 唯一去重，不再在远端列表重复显示本机**：

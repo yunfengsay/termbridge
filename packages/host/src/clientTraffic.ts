@@ -21,10 +21,20 @@ export class ClientTraffic {
   /** Baseline then state/identity changes only; never stream previews or terminal content. */
   notificationSnapshot(sessions: Sessions): Sessions | undefined {
     if (!this.background || !this.notifications) return undefined;
-    const compact = sessions.map(({ sessionId, name, command, source, agent, workspace, status, createdAt, completedAt }) => ({
-      sessionId, name, command, source, agent, workspace, status, createdAt, completedAt,
-      cols: 0, rows: 0, viewers: 0,
-    })).sort((a, b) => a.sessionId.localeCompare(b.sessionId));
+    const compact = sessions.map(({
+      sessionId, name, command, source, agent, workspace, status,
+      statusKind, statusTitle, statusApp, createdAt, completedAt,
+    }) => {
+      const attention = status === 'waiting_approval' || status === 'blocked' || status === 'error';
+      return {
+        sessionId, name, command, source, agent, workspace, status,
+        ...(attention && statusKind ? { statusKind } : {}),
+        ...(attention && statusTitle ? { statusTitle } : {}),
+        ...(statusApp ? { statusApp } : {}),
+        createdAt, completedAt,
+        cols: 0, rows: 0, viewers: 0,
+      };
+    }).sort((a, b) => a.sessionId.localeCompare(b.sessionId));
     const identity = JSON.stringify(compact);
     if (identity === this.lastIdentity) return undefined;
     this.lastIdentity = identity;

@@ -443,6 +443,23 @@ final class SessionNavigatorDetailController: NSViewController {
 struct SessionNavigatorSidebar: View {
     @ObservedObject var state: SessionNavigatorState
     @Environment(\.openWindow) private var openWindow
+    @State private var activeOnly = false
+
+    private var displayedGroups: [SessionDirectory.Group] {
+        guard activeOnly else { return state.groups }
+        return state.groups.compactMap { group in
+            let rows = group.rows.filter { $0.agent.needsAttention || $0.agent.isWorking }
+            return rows.isEmpty ? nil : SessionDirectory.Group(id: group.id, title: group.title, rows: rows)
+        }
+    }
+
+    private var activeCount: Int {
+        state.rows.filter { $0.agent.needsAttention || $0.agent.isWorking }.count
+    }
+
+    private var attentionCount: Int {
+        state.rows.filter { $0.agent.needsAttention }.count
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -454,7 +471,7 @@ struct SessionNavigatorSidebar: View {
             List(selection: Binding(get: { state.selectedRowID }, set: { id in
                 if let id, let row = state.row(id) { state.choose(row) }
             })) {
-                ForEach(state.groups) { group in
+                ForEach(displayedGroups) { group in
                     Section {
                         ForEach(group.rows) { row in
                             SessionNavigatorRow(row: row).tag(row.id)
@@ -478,6 +495,21 @@ struct SessionNavigatorSidebar: View {
                 .buttonStyle(.borderless)
                 .help("在当前 Host 新建 Agent 会话（⌘N）")
                 Spacer()
+                Button { activeOnly.toggle() } label: {
+                    ZStack(alignment: .topTrailing) {
+                        Image(systemName: activeOnly ? "eye.fill" : "eye")
+                            .foregroundStyle(activeOnly ? Color.accentColor : Color.primary)
+                        if !activeOnly && activeCount > 0 {
+                            Circle()
+                                .fill(attentionCount > 0 ? Color.red : Color.blue)
+                                .frame(width: 5, height: 5)
+                                .offset(x: 2, y: -2)
+                        }
+                    }
+                }
+                .buttonStyle(.borderless)
+                .help(activeOnly ? "显示全部会话" : "仅看工作中或待处理会话")
+                .accessibilityLabel(activeOnly ? "显示全部会话" : "仅看活跃会话")
                 Button(action: state.refresh) { Image(systemName: "arrow.clockwise") }
                     .buttonStyle(.borderless)
                     .help("刷新会话列表")
@@ -488,7 +520,15 @@ struct SessionNavigatorSidebar: View {
     }
 
     @ViewBuilder private var listOverlay: some View {
-        if state.groups.isEmpty {
+        if activeOnly && displayedGroups.isEmpty && !state.groups.isEmpty {
+            VStack(spacing: 8) {
+                Text("没有运行中或待处理的会话").font(.callout).foregroundStyle(.secondary)
+                Button("显示全部") { activeOnly = false }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+            }
+            .padding(16)
+        } else if state.groups.isEmpty {
             switch state.listState {
             case .loading:
                 ProgressView().controlSize(.small)
@@ -523,10 +563,10 @@ private struct SessionNavigatorGroupHeader: View {
                     .font(.system(size: 10, weight: .bold))
                     .foregroundStyle(.white)
                     .padding(.horizontal, 5).padding(.vertical, 1)
-                    .background(Capsule().fill(Color.orange))
+                    .background(Capsule().fill(Color.red))
                     .help("\(group.attention) 个会话需要处理")
             } else if group.working > 0 {
-                Circle().fill(Color.green).frame(width: 6, height: 6).help("\(group.working) 个会话工作中")
+                Circle().fill(Color.blue).frame(width: 6, height: 6).help("\(group.working) 个会话工作中")
             }
         }
         .help(group.title)
@@ -541,22 +581,32 @@ private struct SessionNavigatorRow: View {
         HStack(spacing: 8) {
             Circle().fill(statusColor).frame(width: 7, height: 7)
             VStack(alignment: .leading, spacing: 1) {
-                Text(row.title).font(.system(size: 13)).lineLimit(1)
+                HStack(spacing: 4) {
+                    Text(row.primaryTitle).font(.system(size: 13)).lineLimit(1)
+                    if let pct = row.agent.clampedProgress {
+                        Spacer(minLength: 4)
+                        Text("\(pct)%")
+                            .font(.system(size: 10, weight: .medium, design: .monospaced))
+                            .monospacedDigit()
+                            .foregroundStyle(.secondary)
+                            .fixedSize()
+                    }
+                }
                 // An inactive sidebar dims its default text but not an explicit
                 // style; dim the summary too, or it outweighs its own title.
-                Text(row.detail).font(.system(size: 11)).lineLimit(1)
+                Text(row.secondaryLine).font(.system(size: 11)).lineLimit(1)
                     .foregroundStyle(activeState == .inactive ? AnyShapeStyle(.tertiary) : AnyShapeStyle(.secondary))
             }
         }
         .padding(.vertical, 2)
-        .help(row.detail)
+        .help(row.secondaryLine)
         .accessibilityElement(children: .combine)
     }
 
     private var statusColor: Color {
-        if row.agent.needsAttention { return .orange }
-        if row.agent.isWorking { return .green }
-        return .secondary.opacity(0.55)
+        if row.agent.needsAttention { return .red }
+        if row.agent.isWorking { return .blue }
+        return .secondary.opacity(0.45)
     }
 }
 

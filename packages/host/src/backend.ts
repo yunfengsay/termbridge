@@ -104,6 +104,7 @@ class TmuxBackend implements SessionBackend {
     // transport, not something the user drives) — best-effort, ignore failures.
     this.tmux(['set-option', '-g', 'default-terminal', 'tmux-256color']);
     this.tmux(['set-option', '-ga', 'terminal-overrides', ',*:Tc']);
+    this.tmux(['set-option', '-g', 'allow-passthrough', 'on']);
     this.tmux(['set-option', '-g', 'status', 'off']);
   }
 

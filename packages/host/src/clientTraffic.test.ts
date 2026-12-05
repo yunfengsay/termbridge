@@ -32,3 +32,29 @@ test('baseline, no output churn, completion once, new subscription gets baseline
   policy.configure(true, true);
   assert.ok(policy.notificationSnapshot([done]));
 });
+
+test('background notifications ignore working progress/title churn but deliver blocked OSC 7501 kind and title', () => {
+  const policy = new ClientTraffic();
+  policy.configure(true, true);
+  const working1 = { ...session, status: 'working', progress: 10, statusTitle: 'Step 1', statusApp: 'codex' };
+  const working2 = { ...session, status: 'working', progress: 75, statusTitle: 'Step 2', statusApp: 'codex' };
+  const first = policy.notificationSnapshot([working1]);
+  assert.ok(first);
+  assert.equal('progress' in first[0], false);
+  assert.equal('statusTitle' in first[0], false);
+  assert.equal(policy.notificationSnapshot([working2]), undefined, 'working progress/title updates must not wake background clients');
+
+  const blocked = {
+    ...session,
+    status: 'waiting_approval',
+    statusKind: 'permission' as const,
+    statusTitle: 'Allow pnpm db:migrate?',
+    statusApp: 'codex',
+  };
+  const alert = policy.notificationSnapshot([blocked]);
+  assert.ok(alert);
+  assert.equal(alert[0].status, 'waiting_approval');
+  assert.equal(alert[0].statusKind, 'permission');
+  assert.equal(alert[0].statusTitle, 'Allow pnpm db:migrate?');
+  assert.equal(policy.notificationSnapshot([blocked]), undefined);
+});

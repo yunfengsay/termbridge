@@ -94,8 +94,8 @@ final class ViewLayoutTests: XCTestCase {
         try capture(RelayTopologyView(topology: linuxTopology, relayEndpoint: "wss://203.0.113.10:7400").padding(16).background(Color(nsColor: .windowBackgroundColor)), size: NSSize(width: 680, height: 470), appearance: .darkAqua, to: directory.appendingPathComponent("topology-hero-dark.png"))
 
         let sampleAgents = [
-            AgentRecord(sessionId: "herdr:w2N:pB", source: "herdr", name: "canvas-three-gpu", workspace: "主程", paneId: "w2N:pB", agent: "agy", status: "working", preview: "Build and test macOS Canvas.app", lastSeenAt: 1_700_000_000_000, statusChangedAt: 1_700_000_000_000, present: true),
-            AgentRecord(sessionId: "herdr:w2N:pC", source: "herdr", name: "修复粘贴图片空白", workspace: "主程", paneId: "w2N:pC", agent: "agy", status: "blocked", preview: "Waiting for confirmation on ICC profile test", lastSeenAt: 1_700_000_000_000, statusChangedAt: 1_700_000_000_000, present: true),
+            AgentRecord(sessionId: "herdr:w2N:pB", source: "herdr", name: "canvas-three-gpu", workspace: "主程", paneId: "w2N:pB", agent: "agy", status: "working", preview: "Build and test macOS Canvas.app", lastSeenAt: 1_700_000_000_000, statusChangedAt: 1_700_000_000_000, present: true, progress: 68),
+            AgentRecord(sessionId: "herdr:w2N:pC", source: "herdr", name: "修复粘贴图片空白", workspace: "主程", paneId: "w2N:pC", agent: "agy", status: "waiting_approval", preview: "Waiting for confirmation on ICC profile test", lastSeenAt: 1_700_000_000_000, statusChangedAt: 1_700_000_000_000, present: true, statusKind: "permission", statusTitle: "Allow pnpm db:migrate?"),
             AgentRecord(sessionId: "herdr:w2S:p1", source: "herdr", name: "termbridge", workspace: "termbridge", paneId: "w2S:p1", agent: "codex", status: "done", preview: "All 315 Android unit tests passed", lastSeenAt: 1_700_000_000_000, statusChangedAt: 1_700_000_000_000, present: true),
         ]
         let fleetModel = ControlCenterModel(contextURL: context, profiles: profiles, startServices: false, loadLocalAgents: { sampleAgents })
