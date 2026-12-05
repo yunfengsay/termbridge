@@ -100,10 +100,19 @@ final class MacPeerLink: @preconcurrency TermbridgeClientListener {
             }
         }
         guard client == nil, now >= retryAt else { return }
-        let next = TermbridgeClient(settings: profile, listener: self, acceptsPeerTools: true)
+        let next = TermbridgeClient(
+            settings: profile,
+            listener: self,
+            acceptsPeerTools: true,
+            quietDiagnostics: consecutiveFailures > 0
+        )
         client = next; deadline = now.addingTimeInterval(15)
         awaitingLivenessProbe = false; probeDeadline = Date.distantFuture
         onStatus?("正在连接"); next.connect()
+    }
+    func resetBackoff() {
+        consecutiveFailures = 0
+        retryAt = .distantPast
     }
     func cancelRequests() {
         running.values.forEach { $0.cancel() }
@@ -117,7 +126,7 @@ final class MacPeerLink: @preconcurrency TermbridgeClientListener {
     }
     private func failed(now: Date = Date()) {
         disconnect()
-        let backoff = min(60.0, 2.0 * pow(2.0, Double(min(consecutiveFailures, 5))))
+        let backoff = min(300.0, 4.0 * pow(2.0, Double(min(consecutiveFailures, 7))))
         consecutiveFailures += 1
         retryAt = now.addingTimeInterval(backoff)
         onStatus?("连接中断，\(Int(backoff))s 后重试")

@@ -1,6 +1,6 @@
 import Foundation
 
-struct AgentContextSnapshot: Decodable {
+struct AgentContextSnapshot: Decodable, Sendable {
     let generatedAt: TimeInterval
     let records: [AgentRecord]
 }

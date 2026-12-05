@@ -98,6 +98,7 @@ final class ControlCenterModel: ObservableObject, @preconcurrency TermbridgeClie
     private lazy var localHostIDCache: String? = try? TerminalLaunch.localHostId()
     private let contextURL: URL
     private let loadLocalAgents: (@Sendable () throws -> [AgentRecord])?
+    private let contextSnapshotCache = ContextSnapshotCache()
     private var localRefresh: Task<Void, Never>?
     private var liveLocalAgents: [AgentRecord] = []
     private var terminals: [String: TerminalWindowController] = [:]
@@ -352,8 +353,7 @@ final class ControlCenterModel: ObservableObject, @preconcurrency TermbridgeClie
             return
         }
         if loadLocalAgents == nil { do {
-            let data = try Data(contentsOf: contextURL)
-            let snapshot = try JSONDecoder().decode(AgentContextSnapshot.self, from: data)
+            let snapshot = try contextSnapshotCache.loadRequired(from: contextURL)
             let nextAgents = AgentRecord.prioritized(snapshot.records)
             agents = nextAgents
             generatedAt = Date(timeIntervalSince1970: snapshot.generatedAt / 1_000)
@@ -372,14 +372,17 @@ final class ControlCenterModel: ObservableObject, @preconcurrency TermbridgeClie
     private func refreshLocalAgents(using loader: @escaping @Sendable () throws -> [AgentRecord]) {
         guard localRefresh == nil else { return }
         let contextURL = contextURL
+        let cache = contextSnapshotCache
         localRefresh = Task { [weak self] in
             guard !Task.isCancelled else { return }
-            let result = await Task.detached(priority: .utility) { Result { try loader() } }.value
+            let (result, snapshot) = await Task.detached(priority: .utility) { () -> (Result<[AgentRecord], Error>, AgentContextSnapshot?) in
+                // Keep both Herdr snapshot & multi-MB context.json parsing off @MainActor.
+                (Result { try loader() }, cache.loadIfChanged(from: contextURL))
+            }.value
             guard !Task.isCancelled, let self else { return }
             self.localRefresh = nil
             // Only recent Host-owned PTYs may supplement the live Herdr list.
             // Cached Herdr rows can never make a missing pane selectable.
-            let snapshot = (try? Data(contentsOf: contextURL)).flatMap { try? JSONDecoder().decode(AgentContextSnapshot.self, from: $0) }
             let age = snapshot.map { Date().timeIntervalSince1970 - $0.generatedAt / 1000 } ?? .infinity
             let ptys = age >= -5 && age <= 30 ? snapshot?.records.filter { $0.source != "herdr" && $0.present } ?? [] : []
             switch result {
@@ -980,8 +983,7 @@ final class ControlCenterModel: ObservableObject, @preconcurrency TermbridgeClie
                 }
             }
         }
-        if loadLocalAgents == nil, let data = try? Data(contentsOf: contextURL),
-           let snapshot = try? JSONDecoder().decode(AgentContextSnapshot.self, from: data) {
+        if loadLocalAgents == nil, let snapshot = contextSnapshotCache.loadIfChanged(from: contextURL) {
             let localRecords = AgentRecord.prioritized(snapshot.records)
             fleetEvents.ingestSnapshot(
                 hostKey: "local",
@@ -1094,5 +1096,44 @@ private extension Sequence {
         try reduce(into: 0) { count, element in
             if try predicate(element) { count += 1 }
         }
+    }
+}
+
+/// Avoids re-reading and re-decoding multi-MB `context.json` every 3 seconds when untouched on disk.
+private final class ContextSnapshotCache: @unchecked Sendable {
+    private let lock = NSLock()
+    private var cachedURL: URL?
+    private var cachedModifiedAt: Date?
+    private var cachedSize: Int?
+    private var cachedInode: UInt64?
+    private var cachedSnapshot: AgentContextSnapshot?
+
+    func loadIfChanged(from url: URL) -> AgentContextSnapshot? {
+        try? loadRequired(from: url)
+    }
+
+    func loadRequired(from url: URL) throws -> AgentContextSnapshot {
+        // Use FileManager.attributesOfItem rather than URL.resourceValues so cached URL metadata
+        // never hides an updated context.json written atomically via rename().
+        let attrs = try FileManager.default.attributesOfItem(atPath: url.path)
+        let modifiedAt = attrs[.modificationDate] as? Date
+        let size = (attrs[.size] as? NSNumber)?.intValue
+        let inode = (attrs[.systemFileNumber] as? NSNumber)?.uint64Value
+        if let hit = lock.withLock({ () -> AgentContextSnapshot? in
+            guard cachedURL == url, cachedModifiedAt == modifiedAt, cachedSize == size, cachedInode == inode else { return nil }
+            return cachedSnapshot
+        }) {
+            return hit
+        }
+        let data = try Data(contentsOf: url)
+        let decoded = try JSONDecoder().decode(AgentContextSnapshot.self, from: data)
+        lock.withLock {
+            cachedURL = url
+            cachedModifiedAt = modifiedAt
+            cachedSize = size
+            cachedInode = inode
+            cachedSnapshot = decoded
+        }
+        return decoded
     }
 }

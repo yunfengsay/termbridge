@@ -3,7 +3,10 @@ import { mkdir, rename, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 
-const MAX_RECORDS = 500;
+const MAX_RECORDS = 200;
+const MAX_HISTORICAL_FULL_CONTEXT = 20;
+const MAX_ARCHIVED_CONTEXT_CHARS = 2_000;
+const MAX_ARCHIVED_HISTORY = 8;
 const MAX_HISTORY_PER_RECORD = 24;
 const MAX_USER_MESSAGES = 100;
 const MAX_CONTEXT_CHARS = 16_000;
@@ -186,11 +189,26 @@ export class AgentContextIndex {
     for (const [sessionId, record] of byId) {
       if (!seen.has(sessionId) && record.present) byId.set(sessionId, { ...record, present: false });
     }
+    const sortedRecords = [...byId.values()]
+      .sort((left, right) => right.lastSeenAt - left.lastSeenAt)
+      .slice(0, MAX_RECORDS);
+    let historicalSeen = 0;
+    const compactedRecords = sortedRecords.map((record) => {
+      if (record.present) return record;
+      historicalSeen += 1;
+      if (historicalSeen <= MAX_HISTORICAL_FULL_CONTEXT) return record;
+      const trimmedContext = record.context && record.context.length > MAX_ARCHIVED_CONTEXT_CHARS
+        ? record.context.slice(record.context.length - MAX_ARCHIVED_CONTEXT_CHARS)
+        : record.context;
+      const trimmedHistory = record.history.length > MAX_ARCHIVED_HISTORY
+        ? record.history.slice(-MAX_ARCHIVED_HISTORY)
+        : record.history;
+      if (trimmedContext === record.context && trimmedHistory === record.history) return record;
+      return { ...record, context: trimmedContext, history: trimmedHistory };
+    });
     this.snapshot = {
       generatedAt: now,
-      records: [...byId.values()]
-        .sort((left, right) => right.lastSeenAt - left.lastSeenAt)
-        .slice(0, MAX_RECORDS),
+      records: compactedRecords,
       userMessages: this.snapshot.userMessages,
     };
     this.scheduleWrite();
@@ -463,10 +481,15 @@ export class AgentContextIndex {
 }
 
 function snapshotSignature(snapshot: AgentContextSnapshot): string {
+  // Deliberately exclude volatile Herdr `revision`, live `working` preview/history
+  // churn, and ticking spinner frames so active terminal output does not rewrite
+  // the entire context.json to SSD every few seconds. In-memory snapshots stay live.
   const records = snapshot.records.map((r) => [
     r.sessionId, r.present ? 1 : 0, r.status, r.statusKind ?? '', r.progress ?? -1,
-    r.statusTitle ?? '', r.statusApp ?? '', r.cwd ?? '', r.revision ?? 0,
-    r.completedAt ?? 0, r.preview ?? '', r.history.length,
+    r.statusTitle ?? '', r.statusApp ?? '', r.cwd ?? '',
+    r.completedAt ?? 0,
+    r.status === 'working' ? '' : (r.preview ?? ''),
+    r.status === 'working' ? 0 : r.history.length,
   ]);
   const lastMsg = snapshot.userMessages.at(-1);
   return JSON.stringify([records, snapshot.userMessages.length, lastMsg?.sentAt ?? 0, lastMsg?.sessionId ?? '']);

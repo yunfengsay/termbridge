@@ -20,17 +20,25 @@ final class MacHostMonitor: @preconcurrency TermbridgeClientListener {
         if let client, ready {
             if !awaitingSnapshot { requestSnapshot(client, now: now) }
         } else if client == nil && now >= retryAt {
-            let connection = TermbridgeClient(settings: profile, listener: self)
+            let connection = TermbridgeClient(
+                settings: profile,
+                listener: self,
+                quietDiagnostics: consecutiveFailures > 0
+            )
             client = connection; awaitingSnapshot = true; responseDeadline = now.addingTimeInterval(15)
             connection.connect()
         }
+    }
+    func resetBackoff() {
+        consecutiveFailures = 0
+        retryAt = .distantPast
     }
     func disconnect() {
         client?.disconnect(); client = nil; ready = false; awaitingSnapshot = false
     }
     private func failed(now: Date = Date()) {
         disconnect()
-        let backoff = min(60.0, 6.0 * pow(2.0, Double(min(consecutiveFailures, 4))))
+        let backoff = min(300.0, 6.0 * pow(2.0, Double(min(consecutiveFailures, 6))))
         consecutiveFailures += 1
         retryAt = now.addingTimeInterval(backoff)
         onDisconnected?()

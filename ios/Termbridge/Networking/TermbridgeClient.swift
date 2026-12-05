@@ -48,6 +48,8 @@ final class TermbridgeClient: NSObject {
   private var failureReported = false
   private(set) var transportError: NSError?
   private let acceptsPeerTools: Bool
+  private let quietDiagnostics: Bool
+  private var loggedControlEvents: Set<String> = []
 
   /// Breaks the strong `URLSession -> delegate` cycle so sessions are always invalidated and released.
   private final class WeakSessionDelegate: NSObject, URLSessionWebSocketDelegate {
@@ -76,10 +78,12 @@ final class TermbridgeClient: NSObject {
   }
 
   init(settings: ConnectionSettings, listener: TermbridgeClientListener, acceptsPeerTools: Bool = false,
+       quietDiagnostics: Bool = false,
        diagnostics: DiagnosticHandler? = nil) {
     self.settings = settings
     self.listener = listener
     self.acceptsPeerTools = acceptsPeerTools
+    self.quietDiagnostics = quietDiagnostics
     self.diagnosticHandler = diagnostics ?? Self.diagnostics.get()
     super.init()
   }
@@ -101,6 +105,7 @@ final class TermbridgeClient: NSObject {
     closedByClient = false
     failureReported = false
     transportError = nil
+    socketLock.withLock { loggedControlEvents.removeAll() }
     diagnose("connect")
     emitState(.connecting)
 
@@ -259,7 +264,10 @@ final class TermbridgeClient: NSObject {
             "error": .string("This viewer does not expose Peer tools; use a registered Mac App or CLI executor")])
         }
       } else {
-        if ["host_list_result", "session_list_result"].contains(message.type) { diagnose(message.type) }
+        if ["host_list_result", "session_list_result"].contains(message.type) {
+          let shouldLog = socketLock.withLock { loggedControlEvents.insert(message.type).inserted }
+          if shouldLog { diagnose(message.type) }
+        }
         if message.type == "error" { diagnose("server_rejected", ["cause": Self.failureCategory(message.string("message") ?? "")]) }
         emit { $0.client(self, receivedControl: message) }
       }
@@ -404,6 +412,8 @@ final class TermbridgeClient: NSObject {
 
   private func diagnose(_ event: String, _ extra: [String: String] = [:]) {
     guard let diagnosticHandler else { return }
+    // Repeated offline retries suppress routine handshake chatter; log once a connection recovers.
+    if quietDiagnostics && !["session_list_result", "host_list_result"].contains(event) { return }
     let url = URLComponents(string: settings.relayURL)
     var fields = ["attempt": diagnosticID,
       "endpoint": "\(url?.scheme ?? "invalid")://\(url?.host ?? "invalid"):\(url?.port ?? (url?.scheme == "wss" ? 443 : 80))",

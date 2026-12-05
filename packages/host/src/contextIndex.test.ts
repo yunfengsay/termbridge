@@ -233,4 +233,30 @@ describe('AgentContextIndex', () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it('skips disk rewrites when only volatile Herdr revision or ticking spinner previews change', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'termbridge-context-disk-'));
+    try {
+      const path = join(dir, 'context.json');
+      const index = new AgentContextIndex(path);
+      index.observe([{
+        sessionId: 'herdr:w1:p1', source: 'herdr', workspace: 'termbridge', command: 'codex',
+        agent: 'codex', status: 'working', revision: 100, preview: 'Working (1s • esc to interrupt)',
+        context: 'initial output',
+      }], 1_000);
+      const before = statSync(path);
+      for (let rev = 101; rev <= 120; rev += 1) {
+        index.observe([{
+          sessionId: 'herdr:w1:p1', source: 'herdr', workspace: 'termbridge', command: 'codex',
+          agent: 'codex', status: 'working', revision: rev, preview: `Working (${rev}s • esc to interrupt)`,
+          context: `output ${rev}`,
+        }], 2_000 + rev);
+      }
+      const after = statSync(path);
+      assert.equal(after.ino, before.ino, 'volatile spinner ticks must not trigger atomic temp-file rewrite');
+      assert.equal(after.mtimeMs, before.mtimeMs);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

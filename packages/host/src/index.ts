@@ -700,7 +700,7 @@ const agentChat = createAgentChatRouter({
   send: (clientId, frame) => sendToClient(clientId, frame),
   log: console.log,
 });
-const agentContexts = new AgentContextIndex(undefined, { debounceMs: 500 });
+const agentContexts = new AgentContextIndex(undefined, { debounceMs: 3_000 });
 const existingAgentDispatches = new ExistingAgentDispatchTracker();
 const completionSupervisor = createHostCompletionSupervisor({
   hostStateDirectory,

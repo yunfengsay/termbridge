@@ -111,4 +111,26 @@ final class ProgramStatusAndLeakTests: XCTestCase {
         XCTAssertEqual(blockedRow.primaryTitle, "Allow pnpm db:migrate?")
         XCTAssertTrue(blockedRow.secondaryLine.contains("等待审批"))
     }
+
+    func testQuietDiagnosticsSuppressesRepeatedOfflineHandshakeChatter() {
+        let lock = NSLock()
+        var recorded: [String] = []
+        let failed = expectation(description: "quiet client fails without spamming diagnostics")
+        var fulfilled = false
+        let listener = DummyListener {
+            if !fulfilled {
+                fulfilled = true
+                failed.fulfill()
+            }
+        }
+        let settings = ConnectionSettings(relayURL: "ws://127.0.0.1:1", hostID: "offline-host", secret: "", tlsFingerprint: "")
+        let client = TermbridgeClient(settings: settings, listener: listener, quietDiagnostics: true, diagnostics: { event, _ in
+            lock.withLock { recorded.append(event) }
+        })
+        client.connect()
+        wait(for: [failed], timeout: 5.0)
+        client.disconnect()
+        let events = lock.withLock { recorded }
+        XCTAssertTrue(events.isEmpty, "quietDiagnostics retry must not emit disk log chatter: \(events)")
+    }
 }
