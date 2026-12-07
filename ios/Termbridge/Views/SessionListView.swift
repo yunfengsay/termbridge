@@ -7,6 +7,7 @@ struct SessionListView: View {
   @State private var showSettings = !SettingsStore.isConfigured
   @State private var showNewSession = false
   @State private var showDesktop = false
+  @State private var callPresentationID: UUID?
   @State private var editingProfile: ConnectionSettings?
   @State private var killCandidate: SessionInfo?
   @State private var routeError: String?
@@ -19,7 +20,7 @@ struct SessionListView: View {
       NavigationStack(path: $terminalPath) {
         Group {
           if sidebarItem == .global {
-            GlobalConversationView { sessionID, displayName, source in
+            GlobalConversationView(callPresentationID: callPresentationID) { sessionID, displayName, source in
               terminalPath.append(
                 TerminalRoute.attach(sessionID: sessionID, displayName: displayName, source: source))
             }
@@ -74,6 +75,9 @@ struct SessionListView: View {
       if let pending = NotificationCoordinator.shared.takePendingRoute() {
         handleNotification(pending)
       }
+      if GlobalCallIntentRoute.take() {
+        openGlobalCall(hostID: "")
+      }
     }
     .onDisappear { model.stop() }
     .onChange(of: sidebarItem) { _, item in
@@ -85,6 +89,10 @@ struct SessionListView: View {
       }
     }
     .onOpenURL(perform: handleURL)
+    .onReceive(NotificationCenter.default.publisher(for: GlobalCallIntentRoute.notification)) { _ in
+      _ = GlobalCallIntentRoute.take()
+      openGlobalCall(hostID: "")
+    }
     .onReceive(NotificationCenter.default.publisher(for: .termbridgeOpenSession)) { note in
       handleNotification(note.userInfo ?? [:])
     }
@@ -143,6 +151,10 @@ struct SessionListView: View {
       } catch { routeError = error.localizedDescription }
       return
     }
+    if let callLink = GlobalCallDeepLink(url: url) {
+      openGlobalCall(hostID: callLink.hostID)
+      return
+    }
     if let review = ReviewDeepLink(url: url) {
       openReview(review)
       return
@@ -158,6 +170,12 @@ struct SessionListView: View {
     _ = NotificationCoordinator.shared.takePendingRoute()
     guard let route = SessionDeepLink(userInfo: userInfo) else { return }
     openSession(route)
+  }
+
+  private func openGlobalCall(hostID: String) {
+    guard selectProfile(hostID: hostID) else { return }
+    sidebarItem = .global
+    callPresentationID = UUID()
   }
 
   private func openReview(_ deepLink: ReviewDeepLink) {

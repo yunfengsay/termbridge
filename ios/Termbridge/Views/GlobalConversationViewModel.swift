@@ -35,7 +35,11 @@ final class GlobalConversationViewModel: ObservableObject {
   @Published var modelTier: BrainModelTier = .advanced
   @Published var draft = ""
 
+  let call = GlobalCallController()
+  let dictation = ComposerDictationController()
+
   private var timeline = BrainTimelineState()
+  private var cancellables: Set<AnyCancellable> = []
   private var client: TermbridgeClient?
   private var reconnectWork: DispatchWorkItem?
   private var pollWork: DispatchWorkItem?
@@ -47,7 +51,28 @@ final class GlobalConversationViewModel: ObservableObject {
   private var pendingAccepted = false
   private var consecutiveReconnectFailures = 0
   private var fatal = false
-  private var started = false
+  var started = false
+
+  init() {
+    call.send = { [weak self] fields in
+      self?.client?.sendControl(fields) == true
+    }
+    dictation.send = { [weak self] fields in
+      self?.client?.sendControl(fields) == true
+    }
+    dictation.onDraftUpdated = { [weak self] text in
+      self?.draft = text
+    }
+    dictation.onAutoSubmit = { [weak self] in
+      self?.send()
+    }
+    call.objectWillChange
+      .sink { [weak self] _ in self?.objectWillChange.send() }
+      .store(in: &cancellables)
+    dictation.objectWillChange
+      .sink { [weak self] _ in self?.objectWillChange.send() }
+      .store(in: &cancellables)
+  }
 
   var isConnected: Bool { connectionState == .connected }
 
@@ -87,12 +112,29 @@ final class GlobalConversationViewModel: ObservableObject {
 
   func stop() {
     started = false
+    call.stop()
+    dictation.cancel()
     reconnectWork?.cancel()
     pollWork?.cancel()
     reconnectWork = nil
     pollWork = nil
     client?.disconnect()
     client = nil
+  }
+
+  func toggleDictation() {
+    guard isConnected, !call.isActive else { return }
+    if dictation.isActive {
+      dictation.finish(shouldSubmit: false)
+    } else {
+      dictation.start(initialDraft: draft)
+    }
+  }
+
+  func prepareForVoiceCall() {
+    if dictation.isActive {
+      dictation.cancel()
+    }
   }
 
   func refresh() {
@@ -106,6 +148,10 @@ final class GlobalConversationViewModel: ObservableObject {
   }
 
   func send() {
+    if dictation.isActive {
+      dictation.finish(shouldSubmit: true)
+      return
+    }
     let rawText = draft.trimmingCharacters(in: .whitespacesAndNewlines)
     guard canSend else { return }
     let text = rawText.isEmpty && !pendingImages.isEmpty ? "请帮我看看附上的图片。" : rawText
@@ -386,8 +432,12 @@ extension GlobalConversationViewModel: TermbridgeClientListener {
       connectionState = state
       switch state {
       case .disconnected:
+        call.stop(error: call.isActive ? "网络连接已断开。" : nil)
+        dictation.cancel(sendRemoteCancel: false)
         if !fatal { scheduleReconnect("已断开连接") }
       case .failed(let message):
+        call.stop(error: call.isActive ? message : nil)
+        dictation.cancel(sendRemoteCancel: false)
         scheduleReconnect(message)
       default:
         break
@@ -458,6 +508,13 @@ extension GlobalConversationViewModel: TermbridgeClientListener {
           timeline.applyToolResult(result)
           syncPublishedTimeline()
         }
+
+      case "brain_voice_ready", "brain_voice_transcript", "brain_voice_text",
+        "brain_voice_output_audio", "brain_voice_status", "brain_voice_error", "brain_voice_stopped":
+        call.receive(message)
+
+      case DictationProtocol.result:
+        _ = dictation.receive(message)
 
       case BrainSilentProtocol.textDelta:
         if let requestID = message.string("requestId"),

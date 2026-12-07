@@ -9,17 +9,22 @@ struct GlobalConversationView: View {
   @State private var showCancelConfirmation = false
   @State private var showPhotosPicker = false
   @State private var showFileImporter = false
+  @State private var showCallSheet = false
   @State private var selectedPhotos: [PhotosPickerItem] = []
   @State private var expandedToolCards: Set<String> = []
   @State private var expandedExecutions: Set<String> = []
   @State private var hasRenderedOnce = false
   @State private var lastTimelineID: String?
 
+  var callPresentationID: UUID? = nil
   let openSession: (String, String, String) -> Void
 
   var body: some View {
     VStack(spacing: 0) {
       connectionBar
+      if model.call.isActive && !showCallSheet {
+        activeCallBar
+      }
       ScrollViewReader { proxy in
         ScrollView {
           LazyVStack(spacing: 12) {
@@ -69,6 +74,15 @@ struct GlobalConversationView: View {
     .navigationBarTitleDisplayMode(.inline)
     .toolbar {
       ToolbarItemGroup(placement: .topBarTrailing) {
+        Button {
+          model.prepareForVoiceCall()
+          showCallSheet = true
+        } label: {
+          Image(systemName: model.call.isActive ? "waveform.circle.fill" : "phone.fill")
+            .foregroundStyle(model.call.isActive ? Color.blue : Color.primary)
+        }
+        .accessibilityLabel("Global 语音通话")
+        .accessibilityIdentifier("global-open-call")
         Button("新对话", systemImage: "plus", action: model.newConversation)
           .disabled(!model.isConnected || model.isGenerating)
         Menu("历史", systemImage: "clock.arrow.circlepath") {
@@ -159,7 +173,38 @@ struct GlobalConversationView: View {
     } message: {
       Text(model.attachmentError ?? "")
     }
-    .onAppear { model.start() }
+    .alert(
+      "语音听写",
+      isPresented: Binding(
+        get: { model.dictation.error != nil },
+        set: { if !$0 { model.dictation.clearError() } }
+      )
+    ) {
+      Button("好", role: .cancel) { model.dictation.clearError() }
+    } message: {
+      Text(model.dictation.error ?? "")
+    }
+    .sheet(isPresented: $showCallSheet) {
+      GlobalCallView(
+        call: model.call,
+        connected: model.isConnected,
+        tier: model.modelTier,
+        supportsSilentCall: model.supportsSilentCall
+      )
+    }
+    .onAppear {
+      model.start()
+      if callPresentationID != nil {
+        model.prepareForVoiceCall()
+        showCallSheet = true
+      }
+    }
+    .onChange(of: callPresentationID) { _, next in
+      if next != nil {
+        model.prepareForVoiceCall()
+        showCallSheet = true
+      }
+    }
     .onDisappear { model.stop() }
   }
 
@@ -208,6 +253,48 @@ struct GlobalConversationView: View {
         }
       )
     }
+  }
+
+  private var activeCallBar: some View {
+    HStack(spacing: 10) {
+      Button {
+        showCallSheet = true
+      } label: {
+        HStack(spacing: 8) {
+          Circle().fill(Color.blue).frame(width: 8, height: 8)
+          Text(model.call.status)
+            .font(.caption.weight(.semibold))
+            .foregroundStyle(.primary)
+            .lineLimit(1)
+          Spacer(minLength: 4)
+        }
+        .contentShape(Rectangle())
+      }
+      .buttonStyle(.plain)
+
+      Button {
+        model.call.toggleMute()
+      } label: {
+        Image(systemName: model.call.muted ? "mic.slash.fill" : "mic.fill")
+          .font(.caption.weight(.semibold))
+          .foregroundStyle(model.call.muted ? Color.red : Color.primary)
+          .frame(width: 30, height: 28)
+      }
+      .buttonStyle(.bordered)
+
+      Button(role: .destructive) {
+        model.call.stop()
+      } label: {
+        Image(systemName: "phone.down.fill")
+          .font(.caption.weight(.semibold))
+          .frame(width: 30, height: 28)
+      }
+      .buttonStyle(.borderedProminent)
+      .tint(.red)
+    }
+    .padding(.horizontal, 14)
+    .padding(.vertical, 8)
+    .background(Color.blue.opacity(0.08))
   }
 
   private var connectionBar: some View {
@@ -291,7 +378,27 @@ struct GlobalConversationView: View {
         .disabled(model.pendingImages.count >= IOSSelectedAssetStore.maxItems || model.isGenerating)
         .accessibilityLabel("添加图片")
 
-        TextField("向 Global 提问或派发任务…", text: $model.draft, axis: .vertical)
+        if model.supportsDictation {
+          Button(action: model.toggleDictation) {
+            Image(
+              systemName: model.dictation.isRecording
+                ? "waveform.circle.fill"
+                : (model.dictation.isFinishing ? "ellipsis.circle" : "mic.fill")
+            )
+            .font(.system(size: 19, weight: .medium))
+            .foregroundStyle(model.dictation.isRecording ? Color.red : Color.secondary)
+            .frame(width: 36, height: 36)
+          }
+          .disabled(!model.isConnected || model.call.isActive || model.dictation.isFinishing)
+          .accessibilityLabel(model.dictation.isRecording ? "结束听写" : "语音听写")
+          .accessibilityIdentifier("global-dictation")
+        }
+
+        TextField(
+          model.dictation.isRecording ? "正在听写，说完可点击停止或说“发送”…" : "向 Global 提问或派发任务…",
+          text: $model.draft,
+          axis: .vertical
+        )
           .lineLimit(1...6)
           .textFieldStyle(.plain)
           .padding(.horizontal, 12)

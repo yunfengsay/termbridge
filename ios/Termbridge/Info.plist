@@ -69,6 +69,14 @@
     <string>Termbridge scans the private Cloudflare pairing QR shown by your Mac.</string>
     <key>NSLocalNetworkUsageDescription</key>
     <string>Termbridge connects to relay and host services on your trusted local network.</string>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>Termbridge uses the microphone for Global voice calls and speech-to-text dictation only while you actively start them.</string>
+    <key>NSSpeechRecognitionUsageDescription</key>
+    <string>Termbridge uses speech input for Global voice calls and composer dictation when you explicitly invoke it.</string>
+    <key>UIBackgroundModes</key>
+    <array>
+        <string>audio</string>
+    </array>
     <key>UILaunchScreen</key>
     <dict/>
     <key>UISupportedInterfaceOrientations</key>

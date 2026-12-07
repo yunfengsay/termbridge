@@ -20,7 +20,8 @@ let package = Package(
                 "Networking",
                 "Resources",
                 "Terminal/TerminalWebView.swift",
-                "Views"
+                "Views",
+                "Voice"
             ],
             sources: [
                 "Models/SessionInfo.swift",
@@ -28,6 +29,8 @@ let package = Package(
                 "Models/BrainTimelineState.swift",
                 "Models/MarkdownBlocks.swift",
                 "Models/SelectedAssetStore.swift",
+                "Models/AudioRingBuffer.swift",
+                "Models/GlobalCallState.swift",
                 "AgentChat/AgentChatState.swift",
                 "Models/AppNavigation.swift",
                 "Models/AgentCompletionTracker.swift",
