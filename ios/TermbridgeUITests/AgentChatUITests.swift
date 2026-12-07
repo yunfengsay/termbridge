@@ -35,9 +35,13 @@ final class AgentChatUITests: XCTestCase {
     XCTAssertEqual(app.staticTexts["agent-chat-receipt"].label, "Agent 已收到")
     composer.tap()
     composer.typeText("keep this independent draft")
-    let picker = app.segmentedControls["session-ui-picker"]
-    picker.buttons["终端"].tap()
-    picker.buttons["对话"].tap()
+    let moreMenu = app.buttons["session-more-menu"]
+    XCTAssertTrue(moreMenu.waitForExistence(timeout: 5))
+    moreMenu.tap()
+    app.buttons["切换至终端视图"].tap()
+    XCTAssertTrue(moreMenu.waitForExistence(timeout: 5))
+    moreMenu.tap()
+    app.buttons["切换至对话视图"].tap()
     XCTAssertTrue(composer.waitForExistence(timeout: 10))
     XCTAssertEqual(composer.value as? String, "keep this independent draft")
     let attachment = XCTAttachment(screenshot: app.screenshot())

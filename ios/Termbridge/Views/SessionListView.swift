@@ -33,23 +33,22 @@ struct SessionListView: View {
             .id(model.activeProfile.profileID)
           } else {
             SessionsPane(
-              model: model, open: { terminalPath.append(TerminalRoute.attach($0)) },
-              showSettings: { showSettings = true }, showNew: { showNewSession = true },
+              model: model,
+              open: { terminalPath.append(TerminalRoute.attach($0)) },
+              showSettings: { showSettings = true },
+              showNew: { showNewSession = true },
+              showDesktop: { showDesktop = true },
+              showRemoteBrowser: {
+                remoteBrowserInitialURL = nil
+                showRemoteBrowser = true
+              },
               showPhoneActions: { showPhoneActions = true },
-              kill: { killCandidate = $0 })
+              kill: { killCandidate = $0 }
+            )
           }
         }
         .navigationDestination(for: TerminalRoute.self) { SessionScreen(route: $0) }
         .navigationDestination(for: ReviewRoute.self) { ReviewScreen(route: $0) }
-        .toolbar {
-          ToolbarItemGroup(placement: .topBarTrailing) {
-            Button("远程浏览器", systemImage: "safari") {
-              remoteBrowserInitialURL = nil
-              showRemoteBrowser = true
-            }
-            Button("查看桌面", systemImage: "display") { showDesktop = true }
-          }
-        }
       }
     }
     .navigationSplitViewStyle(.balanced)
@@ -275,57 +274,84 @@ private struct SessionsPane: View {
   let open: (SessionInfo) -> Void
   let showSettings: () -> Void
   let showNew: () -> Void
+  let showDesktop: () -> Void
+  let showRemoteBrowser: () -> Void
   let showPhoneActions: () -> Void
   let kill: (SessionInfo) -> Void
-
-  private let columns = [GridItem(.adaptive(minimum: 300, maximum: 520), spacing: 12)]
 
   private var displayedSessions: [SessionInfo] {
     model.visibleSessions(activeOnly: activeOnly)
   }
 
   var body: some View {
-    ScrollView {
-      LazyVGrid(columns: columns, alignment: .leading, spacing: 12) {
-        if model.isLoading && model.sessions.isEmpty {
-          ProgressView("正在加载会话…").frame(maxWidth: .infinity, minHeight: 260)
-            .gridCellColumns(columns.count)
-        } else if model.sessions.isEmpty {
+    Group {
+      if model.isLoading && model.sessions.isEmpty {
+        ProgressView("正在加载会话…")
+          .frame(maxWidth: .infinity, maxHeight: .infinity)
+          .background(Color(.systemBackground))
+      } else if model.sessions.isEmpty {
+        ScrollView {
           ContentUnavailableView(
             model.isConnected ? "暂无会话" : "未连接",
             systemImage: model.isConnected ? "terminal" : "wifi.slash",
-            description: model.isConnected ? nil : Text(model.connectionLabel))
-          .frame(maxWidth: .infinity, minHeight: 320).gridCellColumns(columns.count)
-        } else if displayedSessions.isEmpty {
+            description: model.isConnected ? nil : Text(model.connectionLabel)
+          )
+          .frame(maxWidth: .infinity, minHeight: 360)
+        }
+        .background(Color(.systemBackground))
+        .refreshable { model.refresh() }
+      } else if displayedSessions.isEmpty {
+        ScrollView {
           ContentUnavailableView(
             "当前无活跃会话",
             systemImage: "eye.slash",
-            description: nil)
+            description: nil
+          )
           .overlay(alignment: .bottom) {
             Button("显示全部会话") { activeOnly = false }
               .buttonStyle(.bordered)
               .padding(.bottom, 40)
           }
-          .frame(maxWidth: .infinity, minHeight: 320).gridCellColumns(columns.count)
-        } else {
+          .frame(maxWidth: .infinity, minHeight: 360)
+        }
+        .background(Color(.systemBackground))
+        .refreshable { model.refresh() }
+      } else {
+        List {
           ForEach(displayedSessions) { session in
-            SessionCardView(session: session, onEnter: { open(session) }, onKill: { kill(session) })
+            SessionRowView(
+              session: session,
+              onEnter: { open(session) },
+              onKill: { kill(session) }
+            )
+            .listRowInsets(EdgeInsets(top: 0, leading: 0, bottom: 0, trailing: 0))
+            .listRowBackground(session.needsAttention ? Color.red.opacity(0.05) : Color(.systemBackground))
+            .alignmentGuide(.listRowSeparatorLeading) { _ in 54 }
+            .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+              if !session.isHerdr {
+                Button("终止", systemImage: "trash", role: .destructive) {
+                  kill(session)
+                }
+              }
+            }
           }
         }
+        .listStyle(.plain)
+        .refreshable { model.refresh() }
       }
-      .padding(16).padding(.bottom, 70)
     }
-    .background(Color(.systemGroupedBackground))
-    .refreshable { model.refresh() }
     .navigationTitle("")
     .navigationBarTitleDisplayMode(.inline)
     .toolbar {
       ToolbarItem(placement: .principal) {
-        HStack(spacing: 8) {
+        HStack(spacing: 6) {
           Text("会话").font(.headline)
-          Circle().fill(model.isConnected ? Color.blue : Color.secondary).frame(width: 7, height: 7)
+          Circle().fill(model.isConnected ? Color.blue : Color.secondary).frame(width: 6, height: 6)
           Text(model.isConnected ? model.activeProfile.displayName : model.connectionLabel)
-            .font(.subheadline).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+            .font(.subheadline)
+            .foregroundStyle(.secondary)
+            .lineLimit(1)
+            .truncationMode(.middle)
         }
         .accessibilityElement(children: .combine)
         .accessibilityIdentifier("sessions-connection-header")
@@ -347,11 +373,27 @@ private struct SessionsPane: View {
         }
         .accessibilityLabel(activeOnly ? "显示全部会话" : "仅看活跃会话")
         .accessibilityIdentifier("sessions-active-filter")
-        Button {
-          showPhoneActions()
+
+        Button("新建会话", systemImage: "plus", action: showNew)
+          .disabled(!model.isConnected)
+
+        Menu {
+          Button("查看桌面", systemImage: "display", action: showDesktop)
+          Button("远程浏览器", systemImage: "safari", action: showRemoteBrowser)
+          Button(action: showPhoneActions) {
+            Label(
+              model.phoneActions.pendingCount > 0
+                ? "手机操作（\(model.phoneActions.pendingCount) 待审批）"
+                : "手机操作",
+              systemImage: "checkmark.shield"
+            )
+          }
+          Divider()
+          Button("刷新列表", systemImage: "arrow.clockwise", action: model.refresh)
+          Button("设置与外观", systemImage: "gearshape", action: showSettings)
         } label: {
           ZStack(alignment: .topTrailing) {
-            Image(systemName: "checkmark.shield")
+            Image(systemName: "ellipsis.circle")
             if model.phoneActions.pendingCount > 0 {
               Circle()
                 .fill(Color.red)
@@ -360,109 +402,104 @@ private struct SessionsPane: View {
             }
           }
         }
-        .accessibilityLabel("手机操作")
-        Button("Refresh", systemImage: "arrow.clockwise", action: model.refresh)
-        Button("Connection settings", systemImage: "gearshape", action: showSettings)
-        Button("New session", systemImage: "plus", action: showNew).disabled(!model.isConnected)
+        .accessibilityLabel("更多工具与设置")
       }
     }
   }
 }
 
-private struct SessionCardView: View {
+private struct SessionRowView: View {
   let session: SessionInfo
   let onEnter: () -> Void
   let onKill: () -> Void
 
   var body: some View {
-    VStack(alignment: .leading, spacing: 10) {
-      HStack(alignment: .center, spacing: 8) {
-        Circle()
-          .fill(statusDotColor)
-          .frame(width: 8, height: 8)
-        Text(session.primaryTitle)
-          .font(.subheadline.weight(.semibold))
-          .foregroundStyle(.primary)
-          .lineLimit(1)
-        Text(session.statusTag)
-          .font(.system(size: 10, weight: .bold, design: .monospaced))
-          .foregroundStyle(statusTextColor)
-          .fixedSize()
-        Spacer(minLength: 4)
-        if let pct = session.clampedProgress {
-          Text("\(pct)%")
-            .font(.system(size: 11, weight: .medium, design: .monospaced))
-            .monospacedDigit()
-            .foregroundStyle(.secondary)
-            .fixedSize()
-        }
-        if !session.isHerdr {
-          Menu {
-            Button("终止会话", systemImage: "trash", role: .destructive, action: onKill)
-          } label: {
-            Image(systemName: "ellipsis")
+    Button(action: onEnter) {
+      HStack(alignment: .top, spacing: 10) {
+        agentAvatar
+          .padding(.top, 2)
+
+        VStack(alignment: .leading, spacing: 2.5) {
+          // Line 1: Primary title + compact status & progress
+          HStack(alignment: .firstTextBaseline, spacing: 6) {
+            Text(session.primaryTitle)
+              .font(.system(size: 15, weight: .semibold))
+              .foregroundStyle(.primary)
+              .lineLimit(1)
+
+            Spacer(minLength: 4)
+
+            if let pct = session.clampedProgress {
+              Text("\(pct)%")
+                .font(.system(size: 11, weight: .medium, design: .monospaced))
+                .monospacedDigit()
+                .foregroundStyle(.secondary)
+                .fixedSize()
+            }
+
+            Text(session.statusTag)
+              .font(.system(size: 11, weight: .semibold))
+              .foregroundStyle(statusColor)
+              .fixedSize()
+          }
+
+          if let pct = session.clampedProgress {
+            GeometryReader { proxy in
+              ZStack(alignment: .leading) {
+                Capsule().fill(Color.primary.opacity(0.08))
+                Capsule()
+                  .fill(session.needsAttention ? Color.red : Color.blue)
+                  .frame(width: max(2, proxy.size.width * CGFloat(pct) / 100.0))
+              }
+            }
+            .frame(height: 2)
+            .padding(.vertical, 1)
+          }
+
+          // Line 2: Compact metadata + optional relative completion age
+          HStack(spacing: 6) {
+            Text(metadata)
+              .font(.system(size: 11.5))
               .foregroundStyle(.secondary)
-              .frame(width: 28, height: 24)
+              .lineLimit(1)
+              .truncationMode(.middle)
+            Spacer(minLength: 4)
+            if let completedAt = session.completedAt {
+              Text(completedAt, style: .relative)
+                .font(.system(size: 10.5))
+                .foregroundStyle(.tertiary)
+                .lineLimit(1)
+            } else if session.viewers > 0 {
+              Text("\(session.viewers) 在线")
+                .font(.system(size: 10.5))
+                .foregroundStyle(.tertiary)
+                .lineLimit(1)
+            }
+          }
+
+          // Line 3: Single-line live preview (only when distinct & non-empty)
+          if let preview = compactPreview {
+            Text(preview)
+              .font(.system(size: 12.5))
+              .foregroundStyle(.primary.opacity(0.76))
+              .lineLimit(1)
+              .padding(.top, 1)
           }
         }
       }
-
-      if let pct = session.clampedProgress {
-        GeometryReader { proxy in
-          ZStack(alignment: .leading) {
-            Capsule().fill(Color.primary.opacity(0.08))
-            Capsule()
-              .fill(session.needsAttention ? Color.red : Color.blue)
-              .frame(width: max(2, proxy.size.width * CGFloat(pct) / 100.0))
-          }
+      .padding(.horizontal, 14)
+      .padding(.vertical, 9)
+      .frame(maxWidth: .infinity, alignment: .leading)
+      .overlay(alignment: .leading) {
+        if session.needsAttention {
+          Rectangle()
+            .fill(Color.red)
+            .frame(width: 3)
         }
-        .frame(height: 2)
       }
-
-      if let summary = session.secondarySummary {
-        Text(summary)
-          .font(.system(.caption, design: .monospaced))
-          .foregroundStyle(.secondary)
-          .lineLimit(2)
-          .frame(maxWidth: .infinity, alignment: .leading)
-      }
-
-      HStack(spacing: 8) {
-        Label(metadata, systemImage: session.isHerdr ? "square.split.2x1" : "terminal")
-          .font(.caption2)
-          .foregroundStyle(.secondary)
-          .lineLimit(1)
-          .truncationMode(.middle)
-        Spacer(minLength: 4)
-        if let completedAt = session.completedAt {
-          Text(completedAt, style: .relative)
-            .font(.caption2)
-            .foregroundStyle(.secondary)
-        } else if session.viewers > 0 {
-          Text("\(session.viewers) 查看中")
-            .font(.caption2)
-            .foregroundStyle(.secondary)
-        }
-        Image(systemName: "chevron.right")
-          .font(.caption2)
-          .foregroundStyle(.tertiary)
-      }
+      .contentShape(Rectangle())
     }
-    .padding(14)
-    .frame(minHeight: 112, alignment: .top)
-    .background(
-      Color(.secondarySystemGroupedBackground),
-      in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-    .overlay(
-      RoundedRectangle(cornerRadius: 14, style: .continuous)
-        .stroke(
-          session.needsAttention ? Color.red.opacity(0.35) : Color.primary.opacity(0.08),
-          lineWidth: session.needsAttention ? 1 : 0.5))
-    .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-    .onTapGesture(perform: onEnter)
-    .accessibilityElement(children: .combine)
-    .accessibilityAddTraits(.isButton)
-    .accessibilityAction { onEnter() }
+    .buttonStyle(.plain)
     .contextMenu {
       if !session.isHerdr {
         Button("终止会话", systemImage: "trash", role: .destructive, action: onKill)
@@ -470,22 +507,71 @@ private struct SessionCardView: View {
     }
   }
 
+  private var agentAvatar: some View {
+    let badge = agentAppearance
+    return ZStack(alignment: .bottomTrailing) {
+      RoundedRectangle(cornerRadius: 7, style: .continuous)
+        .fill(badge.tint.opacity(0.14))
+        .frame(width: 28, height: 28)
+        .overlay(
+          Image(systemName: badge.symbol)
+            .font(.system(size: 13, weight: .semibold))
+            .foregroundStyle(badge.tint)
+        )
+      Circle()
+        .fill(statusDotColor)
+        .frame(width: 8, height: 8)
+        .overlay(Circle().stroke(Color(.systemBackground), lineWidth: 1.5))
+        .offset(x: 2, y: 2)
+    }
+    .frame(width: 30, height: 30)
+  }
+
+  private var agentAppearance: (symbol: String, tint: Color) {
+    let key = (session.agent ?? session.statusApp ?? session.command).lowercased()
+    if key.contains("claude") { return ("sparkles", .orange) }
+    if key.contains("codex") { return ("chevron.left.forwardslash.chevron.right", .blue) }
+    if key.contains("agy") || key.contains("antigravity") { return ("bolt.fill", .teal) }
+    return (session.isHerdr ? "square.split.2x1" : "terminal", .secondary)
+  }
+
   private var metadata: String {
     if session.isHerdr {
-      let parts = [session.workspace, session.compactPath ?? session.paneID].compactMap { $0 }
+      var parts: [String] = []
+      if let workspace = session.workspace, !workspace.isEmpty, workspace != session.primaryTitle {
+        parts.append(workspace)
+      }
+      if let paneID = session.paneID, !paneID.isEmpty {
+        parts.append(paneID)
+      }
+      if let path = session.compactPath, parts.count < 2 {
+        parts.append(path)
+      }
       return parts.isEmpty ? session.sessionID : parts.joined(separator: " · ")
     }
     if let path = session.compactPath { return path }
     return "\(session.cols) × \(session.rows)"
   }
 
+  private var compactPreview: String? {
+    guard let raw = session.secondarySummary else { return nil }
+    let singleLine = raw
+      .replacingOccurrences(of: "\r\n", with: " ")
+      .replacingOccurrences(of: "\n", with: " ")
+      .trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !singleLine.isEmpty, singleLine != metadata, singleLine != session.primaryTitle else {
+      return nil
+    }
+    return singleLine
+  }
+
   private var statusDotColor: Color {
     if session.needsAttention { return .red }
     if session.isWorking || session.isActive { return .blue }
-    return .secondary.opacity(0.5)
+    return .secondary.opacity(0.45)
   }
 
-  private var statusTextColor: Color {
+  private var statusColor: Color {
     if session.needsAttention { return .red }
     if session.isWorking || session.isActive { return .blue }
     return .secondary

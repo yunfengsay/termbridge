@@ -21,29 +21,37 @@ struct SessionScreen: View {
 
   var body: some View {
     VStack(spacing: 0) {
-      if route.sessionID != nil {
-        HStack(spacing: 8) {
-          Picker("会话视图", selection: $chatMode) {
-            Label("对话", systemImage: "bubble.left.and.bubble.right").tag(true)
-            Label("终端", systemImage: "terminal").tag(false)
-          }
-          .pickerStyle(.segmented)
-          .accessibilityIdentifier("session-ui-picker")
-          .frame(maxWidth: 240)
+      if route.sessionID != nil, let fallbackReason, !chatMode {
+        HStack(alignment: .center, spacing: 6) {
+          Text(fallbackReason)
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .lineLimit(2)
           Spacer(minLength: 0)
+          Button("关闭提示", systemImage: "xmark") { self.fallbackReason = nil }
+            .labelStyle(.iconOnly)
+            .font(.caption)
+            .foregroundStyle(.secondary)
         }
-        .padding(.horizontal, 10).padding(.vertical, 5)
-        if let fallbackReason, !chatMode {
-          HStack(alignment: .top, spacing: 6) {
-            Text(fallbackReason).font(.caption).foregroundStyle(.secondary)
-            Spacer(minLength: 0)
-            Button("关闭提示", systemImage: "xmark") { self.fallbackReason = nil }.labelStyle(.iconOnly)
-          }.padding(.horizontal, 12).padding(.bottom, 5)
-        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 5)
+        .background(Color(.secondarySystemBackground))
       }
       if chatMode {
-        AgentChatScreen(model: chat, title: route.displayName) { chatMode = false; autoFallback = false }
-      } else { TerminalScreen(model: terminal) }
+        AgentChatScreen(model: chat, title: route.displayName) {
+          chatMode = false
+          autoFallback = false
+        }
+      } else {
+        TerminalScreen(
+          model: terminal,
+          switchToChat: route.sessionID != nil ? {
+            chatMode = true
+            autoFallback = false
+            fallbackReason = nil
+          } : nil
+        )
+      }
     }
     .onAppear {
       chat.onUnavailable = { reason in
@@ -121,12 +129,17 @@ struct AgentChatScreen: View {
     .toolbar {
       ToolbarItem(placement: .topBarTrailing) {
         Menu {
+          Button("切换至终端视图", systemImage: "terminal", action: openTerminal)
+          Divider()
           Button("显示键盘", systemImage: "keyboard") { composerFocused = true }
           Button("重新连接", systemImage: "arrow.clockwise", action: model.reconnect)
-          Button("打开终端", systemImage: "terminal", action: openTerminal)
           Divider()
           Label("附件、停止与审批请在终端操作", systemImage: "info.circle")
-        } label: { Image(systemName: "ellipsis.circle") }
+        } label: {
+          Image(systemName: "ellipsis.circle")
+        }
+        .accessibilityLabel("更多操作")
+        .accessibilityIdentifier("session-more-menu")
       }
     }
     .onAppear { model.start() }

@@ -4,6 +4,7 @@ import UniformTypeIdentifiers
 
 struct TerminalScreen: View {
   @ObservedObject var model: TerminalViewModel
+  var switchToChat: (() -> Void)? = nil
   @FocusState private var composerFocused: Bool
   @State private var showsFiles = false
   @State private var showsPhotos = false
@@ -64,13 +65,19 @@ struct TerminalScreen: View {
           }
         }
         Menu {
-          Button("Copy selection", systemImage: "doc.on.doc", action: model.copySelection)
-          Button("Paste", systemImage: "doc.on.clipboard", action: model.pasteClipboard)
+          if let switchToChat {
+            Button("切换至对话视图", systemImage: "bubble.left.and.bubble.right", action: switchToChat)
+            Divider()
+          }
+          Button("复制选中", systemImage: "doc.on.doc", action: model.copySelection)
+          Button("粘贴", systemImage: "doc.on.clipboard", action: model.pasteClipboard)
           Divider()
-          Button("Reconnect", systemImage: "arrow.clockwise", action: model.reconnect)
+          Button("重新连接", systemImage: "arrow.clockwise", action: model.reconnect)
         } label: {
           Image(systemName: "ellipsis.circle")
         }
+        .accessibilityLabel("更多操作")
+        .accessibilityIdentifier("session-more-menu")
       }
     }
     .preferredColorScheme(.dark)
