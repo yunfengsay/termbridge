@@ -1,6 +1,7 @@
 import SwiftUI
 
 struct SessionListView: View {
+  @Environment(\.scenePhase) private var scenePhase
   @StateObject private var model = SessionListViewModel()
   @State private var sidebarItem: SidebarItem?
   @State private var terminalPath = NavigationPath()
@@ -13,6 +14,7 @@ struct SessionListView: View {
   @State private var callPresentationID: UUID?
   @State private var editingProfile: ConnectionSettings?
   @State private var killCandidate: SessionInfo?
+  @State private var incomingShare: SharedIncomingPayload?
   @State private var routeError: String?
 
   var body: some View {
@@ -61,6 +63,18 @@ struct SessionListView: View {
     .sheet(isPresented: $showPhoneActions) {
       PhoneActionsView(center: model.phoneActions)
     }
+    .sheet(item: $incomingShare) { payload in
+      ShareDestinationSheet(
+        payload: payload,
+        sessions: model.sessions,
+        isConnected: model.isConnected,
+        isLoading: model.isLoading,
+        connectionLabel: model.connectionLabel,
+        onSelectGlobal: { routeShareToGlobal(payload) },
+        onSelectSession: { routeShare(payload, to: $0) },
+        onCancel: { incomingShare = nil }
+      )
+    }
     .confirmationDialog("New session", isPresented: $showNewSession, titleVisibility: .visible) {
       Button("Shell") { terminalPath.append(TerminalRoute.create(agent: "shell")) }
       ForEach(model.agents.filter { $0 != "shell" }, id: \.self) { agent in
@@ -95,6 +109,12 @@ struct SessionListView: View {
       }
       if GlobalCallIntentRoute.take() {
         openGlobalCall(hostID: "")
+      }
+      checkPendingSharedInbox()
+    }
+    .onChange(of: scenePhase) { _, phase in
+      if phase == .active {
+        checkPendingSharedInbox()
       }
     }
     .onDisappear { model.stop() }
@@ -207,6 +227,10 @@ struct SessionListView: View {
       openGlobalCall(hostID: callLink.hostID)
       return
     }
+    if let shareLink = ShareDeepLink(url: url) {
+      handleShareDeepLink(shareLink)
+      return
+    }
     if let review = ReviewDeepLink(url: url) {
       openReview(review)
       return
@@ -222,6 +246,54 @@ struct SessionListView: View {
     _ = NotificationCoordinator.shared.takePendingRoute()
     guard let route = SessionDeepLink(userInfo: userInfo) else { return }
     openSession(route)
+  }
+
+  private func handleShareDeepLink(_ link: ShareDeepLink) {
+    if let id = link.payloadID, let payload = SharedInboxStore.takePayload(id: id), !payload.isEmpty {
+      presentIncomingShare(payload)
+      return
+    }
+    if let inline = link.inlinePayload, !inline.isEmpty {
+      presentIncomingShare(inline)
+      return
+    }
+    checkPendingSharedInbox()
+  }
+
+  private func checkPendingSharedInbox() {
+    guard incomingShare == nil,
+      let payload = SharedInboxStore.takeLatestPending(),
+      !payload.isEmpty
+    else { return }
+    presentIncomingShare(payload)
+  }
+
+  private func presentIncomingShare(_ payload: SharedIncomingPayload) {
+    showDesktop = false
+    showRemoteBrowser = false
+    showPhoneActions = false
+    incomingShare = payload
+    if !model.isConnected {
+      model.refresh()
+    }
+  }
+
+  private func routeShareToGlobal(_ payload: SharedIncomingPayload) {
+    incomingShare = nil
+    ShareHandoffStore.shared.stageForGlobal(payload)
+    if sidebarItem != .global {
+      sidebarItem = .global
+    }
+  }
+
+  private func routeShare(_ payload: SharedIncomingPayload, to session: SessionInfo) {
+    incomingShare = nil
+    ShareHandoffStore.shared.stage(payload, forSession: session.sessionID)
+    let macItem = SidebarItem.mac(model.activeProfile.profileID)
+    if sidebarItem == macItem && ShareHandoffStore.shared.activeSessionID == session.sessionID {
+      return
+    }
+    push(TerminalRoute.attach(session))
   }
 
   private func openGlobalCall(hostID: String) {

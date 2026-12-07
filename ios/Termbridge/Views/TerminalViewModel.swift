@@ -13,6 +13,7 @@ final class TerminalViewModel: ObservableObject {
   @Published var altLatched = false
   @Published var shiftLatched = false
   @Published var draft = ""
+  @Published private(set) var sharedLinks: [SharedLinkCard] = []
   @Published private(set) var attachmentQueue = ComposerAttachmentQueue()
   @Published var attachmentError: String?
   @Published var previewRequest: ArtifactPreviewRequest?
@@ -79,7 +80,9 @@ final class TerminalViewModel: ObservableObject {
 
   var canSubmitComposer: Bool {
     isAttached && attachmentQueue.allReady
-      && !ComposerPayload.build(draft: draft, references: attachmentQueue.references).isEmpty
+      && !ComposerPayload.build(
+        draft: draft, links: sharedLinks, references: attachmentQueue.references
+      ).isEmpty
   }
 
   var reviewRoute: ReviewRoute? {
@@ -222,7 +225,8 @@ final class TerminalViewModel: ObservableObject {
   /// addressed instead of trying to reconstruct it from keystrokes.
   func submitComposer() {
     guard canSubmitComposer, let sid else { return }
-    let message = ComposerPayload.build(draft: draft, references: attachmentQueue.references)
+    let message = ComposerPayload.build(
+      draft: draft, links: sharedLinks, references: attachmentQueue.references)
     let payload = ComposerPayload.submitBytes(
       modified(message),
       bracketedPaste: terminal.bracketedPasteMode && !activeModifiers.anyActive)
@@ -240,7 +244,38 @@ final class TerminalViewModel: ObservableObject {
       ])
     }
     draft = ""
+    sharedLinks = []
     attachmentQueue.clear()
+  }
+
+  func removeSharedLink(_ id: UUID) {
+    sharedLinks.removeAll { $0.id == id }
+  }
+
+  @MainActor
+  func consumeStagedShares() {
+    guard let sessionID else { return }
+    let payloads = ShareHandoffStore.shared.takeForSession(sessionID)
+    for payload in payloads {
+      applySharedPayload(payload)
+    }
+  }
+
+  func applySharedPayload(_ payload: SharedIncomingPayload) {
+    for card in payload.links {
+      if !sharedLinks.contains(where: { $0.url == card.url }) {
+        sharedLinks.append(card)
+      }
+    }
+    let cleanText = payload.text.trimmingCharacters(in: .whitespacesAndNewlines)
+    if !cleanText.isEmpty {
+      let existing = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+      draft = existing.isEmpty ? cleanText : "\(existing) \(cleanText)"
+    }
+    let fileURLs = payload.resolvedFileURLs
+    if !fileURLs.isEmpty {
+      addFiles(fileURLs)
+    }
   }
 
   deinit {

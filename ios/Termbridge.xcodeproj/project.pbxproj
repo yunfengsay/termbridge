@@ -12,12 +12,14 @@
 		0516E16A07907B7C28270AD2 /* MessagePack.swift in Sources */ = {isa = PBXBuildFile; fileRef = F7473928550CE8B289C141D1 /* MessagePack.swift */; };
 		067DD8E30B0F4431C1BDE8A2 /* MarkdownBlocks.swift in Sources */ = {isa = PBXBuildFile; fileRef = A7EDEB5CEEABCB38AB7E5DB4 /* MarkdownBlocks.swift */; };
 		07F6FC0F21FAD7F9B3119923 /* AppIcon20@3x.png in Resources */ = {isa = PBXBuildFile; fileRef = DA4ACE7CE4E2567E2B6D414F /* AppIcon20@3x.png */; };
+		086CCE997341757A6877A20D /* TermbridgeShare.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = 64D9E7CB1FC81EB668FF3676 /* TermbridgeShare.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 		09A0F8FF34E96CE6468287A1 /* ReviewViewModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1DEDE28D65F5AAF84ECA0A0E /* ReviewViewModel.swift */; };
 		0A095E4AA3CDF66A710196A3 /* SessionInfo.swift in Sources */ = {isa = PBXBuildFile; fileRef = 624FDA52B7EA8AF973E0E4F4 /* SessionInfo.swift */; };
 		0A96333D4D262948AF814D03 /* AppIcon40.png in Resources */ = {isa = PBXBuildFile; fileRef = 0AEE247566BCD6BF5D68FD4D /* AppIcon40.png */; };
 		0C98AEE11A98614703B7B623 /* ReviewRepositoryInfoTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6ED22D1F125369896CF48C2E /* ReviewRepositoryInfoTests.swift */; };
 		0CFE449676CC470AEF02C7F7 /* ConnectionProfileStateTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = FEE46C958F7D0C07A8742248 /* ConnectionProfileStateTests.swift */; };
 		0D466F922D46FD421255CE2E /* AppIcon29.png in Resources */ = {isa = PBXBuildFile; fileRef = 7C76D2143F5C7B48DFF25791 /* AppIcon29.png */; };
+		1238AA6132F99498FC9AF1D0 /* SharedIncomingPayloadTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0081F56D54B3D1AB6ABC5F11 /* SharedIncomingPayloadTests.swift */; };
 		12CD68E0C276340B9E9ADBD3 /* ComposerAttachmentTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = CCD505AC19F659C4628F3D73 /* ComposerAttachmentTests.swift */; };
 		13753E8DAC9E2073A5E93FC0 /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = 562596A6FBC6136BC91D2A42 /* PrivacyInfo.xcprivacy */; };
 		18C2C638FC6AD40C502478F5 /* AppIcon40@2x.png in Resources */ = {isa = PBXBuildFile; fileRef = 5F41224E0904039BD29535F4 /* AppIcon40@2x.png */; };
@@ -30,6 +32,7 @@
 		27BBE6CD762D1A50E50407CF /* TermbridgeApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = A3EEC553B9CD1220ECA60C06 /* TermbridgeApp.swift */; };
 		2B599FD3E5CC3E890787AA9C /* terminal.js in Resources */ = {isa = PBXBuildFile; fileRef = DCEA9650AD5570A9347AE462 /* terminal.js */; };
 		2B840C0CBA96219D8EDC8FCE /* AudioRingBuffer.swift in Sources */ = {isa = PBXBuildFile; fileRef = C07F8BF9F6565AFA87E60369 /* AudioRingBuffer.swift */; };
+		3014E6D06F0D99DDAB28BDD1 /* SharedIncomingPayload.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9772AD069B992F021ACB3DBA /* SharedIncomingPayload.swift */; };
 		33C3CE6301D5B12C740B4ED4 /* TerminalKeyModifiersTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1B2EEAAF59C3DABB20573DF3 /* TerminalKeyModifiersTests.swift */; };
 		35DA8D8B73891B3A94D67164 /* ComposerAttachment.swift in Sources */ = {isa = PBXBuildFile; fileRef = 68A80444499A91AB5A38C69E /* ComposerAttachment.swift */; };
 		3639CDBC92B707A67CF6347B /* AgentChatStateTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A9128447B66C3DF87DE5ABE5 /* AgentChatStateTests.swift */; };
@@ -50,6 +53,7 @@
 		54D7D419E696C50868103F70 /* ArtifactPreviewView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8B54123AFD30DBD573C99B20 /* ArtifactPreviewView.swift */; };
 		58963EA70E9D0D3F53D3BCA8 /* AgentChatViewModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2C1EFE8A8CAAD5394A43A54E /* AgentChatViewModel.swift */; };
 		5CE43D1868305C7A0E5EDEA7 /* AppIcon20.png in Resources */ = {isa = PBXBuildFile; fileRef = 612C0445C88BF0A290595AD2 /* AppIcon20.png */; };
+		5E939187FF9C1C7529E3FAF5 /* ShareViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = 35B4EA66EA82440D4461B5A0 /* ShareViewController.swift */; };
 		60E3CE56D333C99699230182 /* PhoneActionsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = DDB3B89EAC6718D842C43BB2 /* PhoneActionsView.swift */; };
 		60F9769C14763A0834CC6025 /* ReviewPresentation.swift in Sources */ = {isa = PBXBuildFile; fileRef = B997B5AF7A14DB3920AE8AD1 /* ReviewPresentation.swift */; };
 		616D0B52787908908B81A56F /* PairingCodeTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = E4BB8CFD6067D852D5114BEF /* PairingCodeTests.swift */; };
@@ -76,6 +80,7 @@
 		8ED66328382A2F5A8190DC2B /* AppNavigation.swift in Sources */ = {isa = PBXBuildFile; fileRef = F798676FECED62462D47637B /* AppNavigation.swift */; };
 		9081A8461365275EFC61527A /* ReviewPresentationTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6DD62623930B13DDEF4913CB /* ReviewPresentationTests.swift */; };
 		91782757864B5397FF48690C /* ReviewSyntaxHighlighter.swift in Sources */ = {isa = PBXBuildFile; fileRef = 26417C8B47BFE23B41D58770 /* ReviewSyntaxHighlighter.swift */; };
+		91B3AF08922262D8ADA52F85 /* ShareDestinationSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = 01E37B637EB23894A07F8C5C /* ShareDestinationSheet.swift */; };
 		9442C413BC0F888EC5F2E361 /* SessionFileReader.swift in Sources */ = {isa = PBXBuildFile; fileRef = E1F22F20EE2673524F6A02A6 /* SessionFileReader.swift */; };
 		9493D240112C89E0056AB077 /* ComposerDictationController.swift in Sources */ = {isa = PBXBuildFile; fileRef = EC15114BFA8CD8AE81356F04 /* ComposerDictationController.swift */; };
 		97A692EAB1E5600E315451EA /* RemoteBrowserViewModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7B418A5C82ABBF081549CFA3 /* RemoteBrowserViewModel.swift */; };
@@ -113,11 +118,19 @@
 		FA61C5B77DA872F7F8AF1E91 /* AgentCompletionTracker.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7F1E599176E5721BCC9A78EF /* AgentCompletionTracker.swift */; };
 		FB19AD9F426F33D1403FF4C8 /* GlobalCallController.swift in Sources */ = {isa = PBXBuildFile; fileRef = B64AF428B027234B52C23F23 /* GlobalCallController.swift */; };
 		FBE561756312F436B1B4A05C /* SelectedAssetStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = F34E1328D9AB7BAD83A28AB7 /* SelectedAssetStore.swift */; };
+		FDE7592EF339906BE772B4BB /* SharedIncomingPayload.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9772AD069B992F021ACB3DBA /* SharedIncomingPayload.swift */; };
 		FE616E64941A4CB91D6B9AD1 /* ComposerPayload.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5F612D956857293076DDEB3A /* ComposerPayload.swift */; };
 		FEFC07AE77266F0B166A0AEA /* ArtifactPreviewModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3367D3955C440F5771A7F7DB /* ArtifactPreviewModel.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
+		1050DFDB6063FC3821695097 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = E83B44E6F0C4DD4657CD9395 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = 8DCC4FAAB5AA6130F456B87B;
+			remoteInfo = TermbridgeShare;
+		};
 		30961C92475679D036DA8947 /* PBXContainerItemProxy */ = {
 			isa = PBXContainerItemProxy;
 			containerPortal = E83B44E6F0C4DD4657CD9395 /* Project object */;
@@ -134,9 +147,25 @@
 		};
 /* End PBXContainerItemProxy section */
 
+/* Begin PBXCopyFilesBuildPhase section */
+		A855669E47987F9BF609ACA8 /* Embed Foundation Extensions */ = {
+			isa = PBXCopyFilesBuildPhase;
+			buildActionMask = 2147483647;
+			dstPath = "";
+			dstSubfolderSpec = 13;
+			files = (
+				086CCE997341757A6877A20D /* TermbridgeShare.appex in Embed Foundation Extensions */,
+			);
+			name = "Embed Foundation Extensions";
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXCopyFilesBuildPhase section */
+
 /* Begin PBXFileReference section */
 		0042BAE582F8F50AEC4D5B91 /* TermbridgeTests.xctest */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.cfbundle; path = TermbridgeTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
+		0081F56D54B3D1AB6ABC5F11 /* SharedIncomingPayloadTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SharedIncomingPayloadTests.swift; sourceTree = "<group>"; };
 		01D1246472B8231DD53B530C /* AppIcon1024.png */ = {isa = PBXFileReference; lastKnownFileType = image.png; path = AppIcon1024.png; sourceTree = "<group>"; };
+		01E37B637EB23894A07F8C5C /* ShareDestinationSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ShareDestinationSheet.swift; sourceTree = "<group>"; };
 		03971BE3DB8283D05A3430F5 /* DirectWebSocket.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DirectWebSocket.swift; sourceTree = "<group>"; };
 		098EF28679CB153BA8EDA447 /* ConnectionSettingsTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ConnectionSettingsTests.swift; sourceTree = "<group>"; };
 		0AEE247566BCD6BF5D68FD4D /* AppIcon40.png */ = {isa = PBXFileReference; lastKnownFileType = image.png; path = AppIcon40.png; sourceTree = "<group>"; };
@@ -160,6 +189,7 @@
 		32AF99EE602296FCBD668BEB /* AgentBrand.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AgentBrand.swift; sourceTree = "<group>"; };
 		3367D3955C440F5771A7F7DB /* ArtifactPreviewModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ArtifactPreviewModel.swift; sourceTree = "<group>"; };
 		34FE5179E9EABA6FDA809B1A /* GlobalConversationViewModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GlobalConversationViewModel.swift; sourceTree = "<group>"; };
+		35B4EA66EA82440D4461B5A0 /* ShareViewController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ShareViewController.swift; sourceTree = "<group>"; };
 		36DA71A708A085B5EE03C4B7 /* GlobalConversationView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GlobalConversationView.swift; sourceTree = "<group>"; };
 		3714DC177BC3167A5A4B4A68 /* AppIcon40@3x.png */ = {isa = PBXFileReference; lastKnownFileType = image.png; path = "AppIcon40@3x.png"; sourceTree = "<group>"; };
 		378DB892BBDB9B590A08828C /* AppIcon76.png */ = {isa = PBXFileReference; lastKnownFileType = image.png; path = AppIcon76.png; sourceTree = "<group>"; };
@@ -184,6 +214,7 @@
 		61494BDF4E040305A053A0E1 /* terminal.html */ = {isa = PBXFileReference; lastKnownFileType = text.html; path = terminal.html; sourceTree = "<group>"; };
 		61EA5F883556F8916C555AC6 /* ReviewScreen.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReviewScreen.swift; sourceTree = "<group>"; };
 		624FDA52B7EA8AF973E0E4F4 /* SessionInfo.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SessionInfo.swift; sourceTree = "<group>"; };
+		64D9E7CB1FC81EB668FF3676 /* TermbridgeShare.appex */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = "wrapper.app-extension"; path = TermbridgeShare.appex; sourceTree = BUILT_PRODUCTS_DIR; };
 		68206583952BAE40017C2626 /* RemoteDesktopUITests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RemoteDesktopUITests.swift; sourceTree = "<group>"; };
 		689852B2A3E82E4C3D893CA5 /* RemoteDesktopScreen.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RemoteDesktopScreen.swift; sourceTree = "<group>"; };
 		68A80444499A91AB5A38C69E /* ComposerAttachment.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ComposerAttachment.swift; sourceTree = "<group>"; };
@@ -202,6 +233,7 @@
 		8B54123AFD30DBD573C99B20 /* ArtifactPreviewView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ArtifactPreviewView.swift; sourceTree = "<group>"; };
 		8BB292EE04198EA4B7C96944 /* IOSPhoneActions.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = IOSPhoneActions.swift; sourceTree = "<group>"; };
 		9661773F4F25C5A9212D6A83 /* TerminalKeyModifiers.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TerminalKeyModifiers.swift; sourceTree = "<group>"; };
+		9772AD069B992F021ACB3DBA /* SharedIncomingPayload.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SharedIncomingPayload.swift; sourceTree = "<group>"; };
 		9E1E826A037E4314D6E11659 /* AgentChatState.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AgentChatState.swift; sourceTree = "<group>"; };
 		A0433DDF68050FBF57CCEF47 /* AgentChat */ = {isa = PBXFileReference; lastKnownFileType = folder; name = AgentChat; path = Termbridge/Resources/AgentChat; sourceTree = SOURCE_ROOT; };
 		A3EEC553B9CD1220ECA60C06 /* TermbridgeApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TermbridgeApp.swift; sourceTree = "<group>"; };
@@ -249,6 +281,14 @@
 /* End PBXFileReference section */
 
 /* Begin PBXGroup section */
+		0815CB6DF859901B9CF8E828 /* TermbridgeShare */ = {
+			isa = PBXGroup;
+			children = (
+				35B4EA66EA82440D4461B5A0 /* ShareViewController.swift */,
+			);
+			path = TermbridgeShare;
+			sourceTree = "<group>";
+		};
 		2D8559544CC8BBF598BF04F7 /* Termbridge */ = {
 			isa = PBXGroup;
 			children = (
@@ -310,6 +350,7 @@
 				6DD62623930B13DDEF4913CB /* ReviewPresentationTests.swift */,
 				6ED22D1F125369896CF48C2E /* ReviewRepositoryInfoTests.swift */,
 				756A89679C178DD9CBA12437 /* ReviewSyntaxHighlighterTests.swift */,
+				0081F56D54B3D1AB6ABC5F11 /* SharedIncomingPayloadTests.swift */,
 				1B2EEAAF59C3DABB20573DF3 /* TerminalKeyModifiersTests.swift */,
 			);
 			path = TermbridgeTests;
@@ -388,6 +429,7 @@
 				1DEDE28D65F5AAF84ECA0A0E /* ReviewViewModel.swift */,
 				F13583C7452F610EFA42340F /* SessionListView.swift */,
 				1703F5A065F21DA830767841 /* SessionListViewModel.swift */,
+				01E37B637EB23894A07F8C5C /* ShareDestinationSheet.swift */,
 				4EA4CA3AF0ED0CA05B5A9A96 /* TerminalAttachmentImport.swift */,
 				B64C7489180804DE6A7E353F /* TerminalScreen.swift */,
 				0E7FCDAD53E47DFBED48C3DC /* TerminalViewModel.swift */,
@@ -410,6 +452,7 @@
 			isa = PBXGroup;
 			children = (
 				B8949B60C476A85C3D2B0517 /* Termbridge.app */,
+				64D9E7CB1FC81EB668FF3676 /* TermbridgeShare.appex */,
 				0042BAE582F8F50AEC4D5B91 /* TermbridgeTests.xctest */,
 				F578EA7ACDF0329D4741826F /* TermbridgeUITests.xctest */,
 			);
@@ -432,6 +475,7 @@
 				C435CE8B596FAA7E1889F623 /* RemoteDesktopTier.swift */,
 				F34E1328D9AB7BAD83A28AB7 /* SelectedAssetStore.swift */,
 				624FDA52B7EA8AF973E0E4F4 /* SessionInfo.swift */,
+				9772AD069B992F021ACB3DBA /* SharedIncomingPayload.swift */,
 				F6AF026DB0AD646DA4725554 /* ThemePreference.swift */,
 			);
 			path = Models;
@@ -494,6 +538,7 @@
 				C4AA63A49A466394B521F4F0 /* Desktop */,
 				60D87B93A3DDB110B1EE8925 /* Resources */,
 				2D8559544CC8BBF598BF04F7 /* Termbridge */,
+				0815CB6DF859901B9CF8E828 /* TermbridgeShare */,
 				4B53468B3713F9BF4742F3F5 /* TermbridgeTests */,
 				DDE3AFF105B1592AE5DEC7B2 /* TermbridgeUITests */,
 				7F54BFB0A367FD2EF2BB743E /* Products */,
@@ -520,10 +565,12 @@
 			buildPhases = (
 				E2CDCAB2BEBAA758AE9D9668 /* Sources */,
 				89EE19231FA3544C5D386215 /* Resources */,
+				A855669E47987F9BF609ACA8 /* Embed Foundation Extensions */,
 			);
 			buildRules = (
 			);
 			dependencies = (
+				33360F9F2F411183FB2C5F6F /* PBXTargetDependency */,
 			);
 			name = Termbridge;
 			packageProductDependencies = (
@@ -549,6 +596,23 @@
 			productName = TermbridgeUITests;
 			productReference = F578EA7ACDF0329D4741826F /* TermbridgeUITests.xctest */;
 			productType = "com.apple.product-type.bundle.ui-testing";
+		};
+		8DCC4FAAB5AA6130F456B87B /* TermbridgeShare */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 6990122F34AC0312B08BBF59 /* Build configuration list for PBXNativeTarget "TermbridgeShare" */;
+			buildPhases = (
+				E769DF355D0F0F03D918D426 /* Sources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = TermbridgeShare;
+			packageProductDependencies = (
+			);
+			productName = TermbridgeShare;
+			productReference = 64D9E7CB1FC81EB668FF3676 /* TermbridgeShare.appex */;
+			productType = "com.apple.product-type.app-extension";
 		};
 		DE3AA8BB0709C451250834B5 /* TermbridgeTests */ = {
 			isa = PBXNativeTarget;
@@ -584,6 +648,9 @@
 						ProvisioningStyle = Automatic;
 						TestTargetID = 0E8249462FD5C21C1E2B72FB;
 					};
+					8DCC4FAAB5AA6130F456B87B = {
+						ProvisioningStyle = Automatic;
+					};
 					DE3AA8BB0709C451250834B5 = {
 						ProvisioningStyle = Automatic;
 					};
@@ -604,6 +671,7 @@
 			projectRoot = "";
 			targets = (
 				0E8249462FD5C21C1E2B72FB /* Termbridge */,
+				8DCC4FAAB5AA6130F456B87B /* TermbridgeShare */,
 				DE3AA8BB0709C451250834B5 /* TermbridgeTests */,
 				0EA86EDE2695BA4C751C4C93 /* TermbridgeUITests */,
 			);
@@ -667,6 +735,7 @@
 				9081A8461365275EFC61527A /* ReviewPresentationTests.swift in Sources */,
 				0C98AEE11A98614703B7B623 /* ReviewRepositoryInfoTests.swift in Sources */,
 				0047D80F869D4138E4E1C4F2 /* ReviewSyntaxHighlighterTests.swift in Sources */,
+				1238AA6132F99498FC9AF1D0 /* SharedIncomingPayloadTests.swift in Sources */,
 				33C3CE6301D5B12C740B4ED4 /* TerminalKeyModifiersTests.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
@@ -738,6 +807,8 @@
 				0A095E4AA3CDF66A710196A3 /* SessionInfo.swift in Sources */,
 				C7530D55C47C125EAC1DE971 /* SessionListView.swift in Sources */,
 				D610417CF99A5115861A95B2 /* SessionListViewModel.swift in Sources */,
+				91B3AF08922262D8ADA52F85 /* ShareDestinationSheet.swift in Sources */,
+				FDE7592EF339906BE772B4BB /* SharedIncomingPayload.swift in Sources */,
 				7D92DCCC0CA840FF449206D6 /* SocketWebSocket.swift in Sources */,
 				27BBE6CD762D1A50E50407CF /* TermbridgeApp.swift in Sources */,
 				7ADA19FCA0E407E094582F07 /* TermbridgeClient.swift in Sources */,
@@ -750,9 +821,23 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
+		E769DF355D0F0F03D918D426 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				5E939187FF9C1C7529E3FAF5 /* ShareViewController.swift in Sources */,
+				3014E6D06F0D99DDAB28BDD1 /* SharedIncomingPayload.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 /* End PBXSourcesBuildPhase section */
 
 /* Begin PBXTargetDependency section */
+		33360F9F2F411183FB2C5F6F /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = 8DCC4FAAB5AA6130F456B87B /* TermbridgeShare */;
+			targetProxy = 1050DFDB6063FC3821695097 /* PBXContainerItemProxy */;
+		};
 		3C05920B4D848A3424D819C3 /* PBXTargetDependency */ = {
 			isa = PBXTargetDependency;
 			target = 0E8249462FD5C21C1E2B72FB /* Termbridge */;
@@ -766,6 +851,25 @@
 /* End PBXTargetDependency section */
 
 /* Begin XCBuildConfiguration section */
+		1CC2308F4E64223614BF6E5B /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				CODE_SIGN_ENTITLEMENTS = TermbridgeShare/TermbridgeShare.entitlements;
+				INFOPLIST_FILE = TermbridgeShare/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@executable_path/../../Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = com.termbridge.ios.share;
+				PRODUCT_NAME = TermbridgeShare;
+				SDKROOT = iphoneos;
+				SKIP_INSTALL = YES;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Debug;
+		};
 		21668B4DCAA4D9C48DF06B02 /* Release */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
@@ -786,6 +890,7 @@
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_ENTITLEMENTS = Termbridge/Termbridge.entitlements;
 				CODE_SIGN_IDENTITY = "iPhone Developer";
 				INFOPLIST_FILE = Termbridge/Info.plist;
 				LD_RUNPATH_SEARCH_PATHS = (
@@ -798,6 +903,25 @@
 				TARGETED_DEVICE_FAMILY = "1,2";
 			};
 			name = Debug;
+		};
+		756750719B1C5909234455F2 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				CODE_SIGN_ENTITLEMENTS = TermbridgeShare/TermbridgeShare.entitlements;
+				INFOPLIST_FILE = TermbridgeShare/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@executable_path/../../Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = com.termbridge.ios.share;
+				PRODUCT_NAME = TermbridgeShare;
+				SDKROOT = iphoneos;
+				SKIP_INSTALL = YES;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Release;
 		};
 		759EEC175995CB5B4EF9069B /* Release */ = {
 			isa = XCBuildConfiguration;
@@ -851,6 +975,7 @@
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_ENTITLEMENTS = Termbridge/Termbridge.entitlements;
 				CODE_SIGN_IDENTITY = "iPhone Developer";
 				INFOPLIST_FILE = Termbridge/Info.plist;
 				LD_RUNPATH_SEARCH_PATHS = (
@@ -1012,6 +1137,15 @@
 			buildConfigurations = (
 				853C4B578D3357F4120E7A7E /* Debug */,
 				21668B4DCAA4D9C48DF06B02 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		6990122F34AC0312B08BBF59 /* Build configuration list for PBXNativeTarget "TermbridgeShare" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				1CC2308F4E64223614BF6E5B /* Debug */,
+				756750719B1C5909234455F2 /* Release */,
 			);
 			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = Debug;

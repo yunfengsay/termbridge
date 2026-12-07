@@ -9,6 +9,7 @@ final class AgentChatViewModel: ObservableObject {
   @Published var composer: AgentChatComposerState {
     didSet { Self.composers[cacheKey] = composer }
   }
+  @Published private(set) var sharedLinks: [SharedLinkCard] = []
   let web = AgentChatWebController()
   let conversationID: String
   var onUnavailable: ((String) -> Void)?
@@ -45,11 +46,19 @@ final class AgentChatViewModel: ObservableObject {
     web.onReset = { [weak self] in self?.surfaceWasReset() }
   }
 
+  var outgoingText: String {
+    SharedIncomingPayload.composeGlobalMessage(
+      draft: composer.draft,
+      links: sharedLinks,
+      hasImages: false
+    )
+  }
+
   var canSend: Bool {
     connected && subscription.active && surfaceReady && snapshot != nil
       && unavailable == nil && capabilities.send && !composer.pending
-      && !composer.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-      && composer.draft.utf16.count <= 16_000
+      && !outgoingText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+      && outgoingText.utf16.count <= 16_000
   }
   var receiptLabel: String? {
     switch composer.state {
@@ -152,8 +161,33 @@ final class AgentChatViewModel: ObservableObject {
     armConnectionTimeout()
   }
 
+  func removeSharedLink(_ id: UUID) {
+    sharedLinks.removeAll { $0.id == id }
+  }
+
+  @MainActor
+  func consumeStagedShares() {
+    let pending = ShareHandoffStore.shared.peekForSession(conversationID)
+    guard !pending.isEmpty, !pending.contains(where: { !$0.files.isEmpty }) else { return }
+    let payloads = ShareHandoffStore.shared.takeForSession(conversationID)
+    for payload in payloads {
+      for card in payload.links where !sharedLinks.contains(where: { $0.url == card.url }) {
+        sharedLinks.append(card)
+      }
+      let cleanText = payload.text.trimmingCharacters(in: .whitespacesAndNewlines)
+      if !cleanText.isEmpty {
+        let existing = composer.draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        composer.draft = existing.isEmpty ? cleanText : "\(existing)\n\(cleanText)"
+      }
+    }
+  }
+
   func send() {
     guard canSend, let client else { return }
+    if !sharedLinks.isEmpty {
+      composer.draft = outgoingText
+      sharedLinks = []
+    }
     let requestID = UUID().uuidString
     composer.begin(requestID: requestID, generation: subscription.generation)
     let sent = client.sendControl(["t": .string(AgentChatProtocol.send),

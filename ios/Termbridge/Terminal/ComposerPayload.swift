@@ -15,10 +15,15 @@ enum ComposerPayload {
     let isImage: Bool
   }
 
-  static func build(draft: String, references: [Attachment]) -> String {
+  static func build(
+    draft: String,
+    links: [SharedLinkCard] = [],
+    references: [Attachment] = []
+  ) -> String {
     let text = build(draft: draft)
+    let linkParts = links.map(\.formattedInline).filter { !$0.isEmpty }
     let markers = references.map { "[\($0.isImage ? "Image" : "File"): \($0.path)]" }
-    return ([text] + markers).filter { !$0.isEmpty }.joined(separator: " ")
+    return ([text] + linkParts + markers).filter { !$0.isEmpty }.joined(separator: " ")
   }
 
   /// One line of intent, not keystrokes: the draft is trimmed and its whitespace

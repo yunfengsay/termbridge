@@ -21,6 +21,7 @@ targets:
       - path: Termbridge
         excludes:
           - Info.plist
+          - Termbridge.entitlements
           - Resources/**
       - path: Termbridge/Resources
         excludes:
@@ -33,14 +34,35 @@ targets:
       - path: Termbridge/Resources/Desktop
         type: folder
         buildPhase: resources
+    dependencies:
+      - target: TermbridgeShare
+        embed: true
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.termbridge.ios
         PRODUCT_NAME: Termbridge
         INFOPLIST_FILE: Termbridge/Info.plist
+        CODE_SIGN_ENTITLEMENTS: Termbridge/Termbridge.entitlements
     scheme:
       testTargets:
         - TermbridgeTests
+  TermbridgeShare:
+    type: app-extension
+    platform: iOS
+    sources:
+      - path: TermbridgeShare
+        excludes:
+          - Info.plist
+          - TermbridgeShare.entitlements
+      - path: Termbridge/Models/SharedIncomingPayload.swift
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.termbridge.ios.share
+        PRODUCT_NAME: TermbridgeShare
+        INFOPLIST_FILE: TermbridgeShare/Info.plist
+        CODE_SIGN_ENTITLEMENTS: TermbridgeShare/TermbridgeShare.entitlements
+        APPLICATION_EXTENSION_API_ONLY: YES
+        SKIP_INSTALL: YES
   TermbridgeTests:
     type: bundle.unit-test
     platform: iOS

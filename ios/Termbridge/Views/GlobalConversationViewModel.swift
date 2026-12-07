@@ -30,6 +30,7 @@ final class GlobalConversationViewModel: ObservableObject {
   @Published private(set) var supportsSilentCall = false
   @Published private(set) var isCancelling = false
   @Published private(set) var pendingImages: [GlobalPendingImage] = []
+  @Published private(set) var sharedLinks: [SharedLinkCard] = []
   @Published private(set) var isPreparingAttachments = false
   @Published var attachmentError: String?
   @Published var modelTier: BrainModelTier = .advanced
@@ -91,7 +92,9 @@ final class GlobalConversationViewModel: ObservableObject {
     isConnected
       && !isPreparingAttachments
       && pendingRequestID == nil
-      && (!draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !pendingImages.isEmpty)
+      && (!draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        || !pendingImages.isEmpty
+        || !sharedLinks.isEmpty)
   }
 
   var connectionLabel: String {
@@ -152,9 +155,12 @@ final class GlobalConversationViewModel: ObservableObject {
       dictation.finish(shouldSubmit: true)
       return
     }
-    let rawText = draft.trimmingCharacters(in: .whitespacesAndNewlines)
     guard canSend else { return }
-    let text = rawText.isEmpty && !pendingImages.isEmpty ? "请帮我看看附上的图片。" : rawText
+    let text = SharedIncomingPayload.composeGlobalMessage(
+      draft: draft,
+      links: sharedLinks,
+      hasImages: !pendingImages.isEmpty
+    )
 
     var importedAttachment: BrainImageAttachmentInfo?
     if !pendingImages.isEmpty {
@@ -189,6 +195,7 @@ final class GlobalConversationViewModel: ObservableObject {
       attachment: importedAttachment
     ) {
       draft = ""
+      sharedLinks = []
       pendingImages = []
       schedulePoll()
     } else {
@@ -293,6 +300,37 @@ final class GlobalConversationViewModel: ObservableObject {
 
   func removePendingImage(_ id: UUID) {
     pendingImages.removeAll { $0.id == id }
+  }
+
+  func removeSharedLink(_ id: UUID) {
+    sharedLinks.removeAll { $0.id == id }
+  }
+
+  func consumeStagedShares() {
+    let payloads = ShareHandoffStore.shared.takeForGlobal()
+    for payload in payloads {
+      applySharedPayload(payload)
+    }
+  }
+
+  func applySharedPayload(_ payload: SharedIncomingPayload) {
+    for card in payload.links {
+      if !sharedLinks.contains(where: { $0.url == card.url }) {
+        sharedLinks.append(card)
+      }
+    }
+    let cleanText = payload.text.trimmingCharacters(in: .whitespacesAndNewlines)
+    if !cleanText.isEmpty {
+      let existing = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+      draft = existing.isEmpty ? cleanText : "\(existing)\n\(cleanText)"
+    }
+    let imageURLs = payload.resolvedImageFileURLs
+    if !imageURLs.isEmpty {
+      addImageFiles(imageURLs)
+    }
+    if payload.hasNonImageFiles {
+      attachmentError = "Global 对话暂仅支持图片附件；非图片文件可发送到具体会话。"
+    }
   }
 
   func newConversation() {

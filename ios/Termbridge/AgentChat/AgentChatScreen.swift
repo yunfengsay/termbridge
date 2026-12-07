@@ -11,8 +11,13 @@ struct SessionScreen: View {
   init(route: TerminalRoute) {
     self.route = route
     let preference = SessionUIPreference.load()
-    _chatMode = State(initialValue: preference.startsInChat(sessionID: route.sessionID, source: route.source))
-    _autoFallback = State(initialValue: preference == .auto)
+    let pendingHasFiles = route.sessionID.map {
+      ShareHandoffStore.shared.peekForSession($0).contains(where: { !$0.files.isEmpty })
+    } ?? false
+    let initialChat = !pendingHasFiles
+      && preference.startsInChat(sessionID: route.sessionID, source: route.source)
+    _chatMode = State(initialValue: initialChat)
+    _autoFallback = State(initialValue: !pendingHasFiles && preference == .auto)
     let settings = SettingsStore.load()
     _chat = StateObject(wrappedValue: AgentChatViewModel(sessionID: route.sessionID ?? "", settings: settings))
     _terminal = StateObject(wrappedValue: TerminalViewModel(route: route, settings: settings))
@@ -36,17 +41,40 @@ struct SessionScreen: View {
       }
     }
     .onAppear {
+      if let id = route.sessionID {
+        ShareHandoffStore.shared.activeSessionID = id
+        switchToTerminalIfShareHasFiles(sessionID: id)
+      }
       chat.onUnavailable = { _ in
         guard autoFallback, chatMode else { return }
         autoFallback = false
         chatMode = false
       }
     }
+    .onReceive(ShareHandoffStore.shared.$revision) { _ in
+      if let id = route.sessionID {
+        switchToTerminalIfShareHasFiles(sessionID: id)
+      }
+    }
     .onChange(of: chatMode) { _, active in
       if !active { chat.stop() }
       else { autoFallback = false }
     }
-    .onDisappear { chat.stop() }
+    .onDisappear {
+      if let id = route.sessionID, ShareHandoffStore.shared.activeSessionID == id {
+        ShareHandoffStore.shared.activeSessionID = nil
+      }
+      chat.stop()
+    }
+  }
+
+  private func switchToTerminalIfShareHasFiles(sessionID: String) {
+    guard chatMode else { return }
+    let pending = ShareHandoffStore.shared.peekForSession(sessionID)
+    if pending.contains(where: { !$0.files.isEmpty }) {
+      chatMode = false
+      autoFallback = false
+    }
   }
 }
 
@@ -79,8 +107,19 @@ struct AgentChatScreen: View {
         if let detail = model.composer.detail, model.composer.state == .failed || model.composer.state == .uncertain {
           Text(detail).font(.caption2).foregroundStyle(.secondary).lineLimit(3)
         }
-        if model.composer.draft.utf16.count > 16_000 {
+        if model.outgoingText.utf16.count > 16_000 {
           Text("消息不能超过 16,000 个字符").font(.caption).foregroundStyle(.orange)
+        }
+        if !model.sharedLinks.isEmpty {
+          ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+              ForEach(model.sharedLinks) { card in
+                SharedLinkCardChip(card: card, style: .adaptive) {
+                  model.removeSharedLink(card.id)
+                }
+              }
+            }
+          }
         }
         HStack(alignment: .bottom, spacing: 8) {
           TextField("给这个 Agent 发消息", text: $model.composer.draft, axis: .vertical)
@@ -124,7 +163,13 @@ struct AgentChatScreen: View {
         .accessibilityIdentifier("session-more-menu")
       }
     }
-    .onAppear { model.start() }
+    .onAppear {
+      model.start()
+      model.consumeStagedShares()
+    }
+    .onReceive(ShareHandoffStore.shared.$revision) { _ in
+      model.consumeStagedShares()
+    }
     .onDisappear { model.stop() }
     .onChange(of: scenePhase) { _, phase in
       if phase == .active { model.start() }

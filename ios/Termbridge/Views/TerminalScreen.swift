@@ -123,7 +123,13 @@ struct TerminalScreen: View {
         RemoteBrowserScreen(settings: model.settings, initialURL: url)
       }
     }
-    .onAppear { model.start() }
+    .onAppear {
+      model.start()
+      model.consumeStagedShares()
+    }
+    .onReceive(ShareHandoffStore.shared.$revision) { _ in
+      model.consumeStagedShares()
+    }
     .onDisappear { model.stop() }
   }
 
@@ -186,9 +192,14 @@ struct TerminalScreen: View {
 
   @ViewBuilder
   private var attachmentStrip: some View {
-    if !model.attachmentQueue.items.isEmpty {
+    if !model.sharedLinks.isEmpty || !model.attachmentQueue.items.isEmpty {
       ScrollView(.horizontal, showsIndicators: false) {
         HStack(spacing: 8) {
+          ForEach(model.sharedLinks) { card in
+            SharedLinkCardChip(card: card, style: .darkTerminal) {
+              model.removeSharedLink(card.id)
+            }
+          }
           ForEach(model.attachmentQueue.items) { item in
             HStack(spacing: 8) {
               if item.state.busy { ProgressView().controlSize(.small) }

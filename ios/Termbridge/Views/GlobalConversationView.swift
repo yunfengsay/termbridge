@@ -204,10 +204,14 @@ struct GlobalConversationView: View {
     }
     .onAppear {
       model.start()
+      model.consumeStagedShares()
       if callPresentationID != nil {
         model.prepareForVoiceCall()
         showCallSheet = true
       }
+    }
+    .onReceive(ShareHandoffStore.shared.$revision) { _ in
+      model.consumeStagedShares()
     }
     .onChange(of: callPresentationID) { _, next in
       if next != nil {
@@ -335,9 +339,14 @@ struct GlobalConversationView: View {
 
   @ViewBuilder
   private var attachmentStrip: some View {
-    if !model.pendingImages.isEmpty {
+    if !model.sharedLinks.isEmpty || !model.pendingImages.isEmpty {
       ScrollView(.horizontal, showsIndicators: false) {
         HStack(spacing: 10) {
+          ForEach(model.sharedLinks) { card in
+            SharedLinkCardChip(card: card, style: .adaptive) {
+              model.removeSharedLink(card.id)
+            }
+          }
           ForEach(model.pendingImages) { item in
             ZStack(alignment: .topTrailing) {
               if let uiImage = item.thumbnail {
