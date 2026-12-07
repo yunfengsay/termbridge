@@ -11,6 +11,8 @@ final class TerminalController: NSObject, WKScriptMessageHandler, WKNavigationDe
   var onResize: ((Int, Int) -> Void)?
   var onTitle: ((String) -> Void)?
   var onTranscriptResync: ((Int?) -> Void)?
+  var onOpenFile: ((String) -> Void)?
+  var onOpenRemoteURL: ((URL) -> Void)?
   private(set) var bracketedPasteMode = false
 
   private weak var webView: WKWebView?
@@ -124,7 +126,15 @@ final class TerminalController: NSObject, WKScriptMessageHandler, WKNavigationDe
       onTranscriptResync?(revision.flatMap { $0 >= 0 ? $0 : nil })
     case "openLink":
       if let value = body["url"] as? String, let url = safeExternalURL(value) {
-        UIApplication.shared.open(url)
+        if RemoteBrowserPolicy.shouldIntercept(url), let onOpenRemoteURL {
+          onOpenRemoteURL(url)
+        } else {
+          UIApplication.shared.open(url)
+        }
+      }
+    case "openFile":
+      if let path = body["path"] as? String, !path.isEmpty {
+        onOpenFile?(path)
       }
     default:
       break
@@ -137,7 +147,11 @@ final class TerminalController: NSObject, WKScriptMessageHandler, WKNavigationDe
     guard let url = navigationAction.request.url else { return .cancel }
     if url.isFileURL || url.absoluteString == "about:blank" { return .allow }
     if let externalURL = safeExternalURL(url.absoluteString) {
-      await UIApplication.shared.open(externalURL)
+      if RemoteBrowserPolicy.shouldIntercept(externalURL), let onOpenRemoteURL {
+        await MainActor.run { onOpenRemoteURL(externalURL) }
+      } else {
+        await UIApplication.shared.open(externalURL)
+      }
     }
     return .cancel
   }
@@ -253,7 +267,8 @@ struct TerminalWebView: UIViewRepresentable {
       onCopy: (text) => window.webkit.messageHandlers.termbridge.postMessage({type: 'copy', text}),
       onBell: () => window.webkit.messageHandlers.termbridge.postMessage({type: 'bell'}),
       onTranscriptResync: (revision) => window.webkit.messageHandlers.termbridge.postMessage({type: 'transcriptResync', revision}),
-      onOpenLink: (url) => window.webkit.messageHandlers.termbridge.postMessage({type: 'openLink', url})
+      onOpenLink: (url) => window.webkit.messageHandlers.termbridge.postMessage({type: 'openLink', url}),
+      onOpenFile: (path) => window.webkit.messageHandlers.termbridge.postMessage({type: 'openFile', path})
     };
     """#
 }

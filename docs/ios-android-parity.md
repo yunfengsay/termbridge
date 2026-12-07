@@ -1,22 +1,24 @@
 # iOS/iPadOS and Android capability alignment
 
-Source boundaries: `ios/Termbridge/`, `android/app/src/main/java/com/termbridge/android/`, shared `packages/desktop-ui/`, and `packages/protocol/`.
+**Tier-1 Primary Platform Policy**: iOS / iPadOS is a **Tier-1 primary mobile platform** on par with macOS and Android. Any change to wire protocols, session list UI, Global conversation/voice, remote desktop, remote browser, file preview, or reverse phone tools MUST synchronously cover `ios/` (keeping `ios/project.yml` and `ios/Termbridge.xcodeproj` in sync via `xcodegen generate`), and MUST pass `cd ios && swift test` plus `xcodebuild -project ios/Termbridge.xcodeproj -scheme Termbridge -destination 'generic/platform=iOS Simulator' CODE_SIGNING_ALLOWED=NO build`.
 
-| Capability | iOS/iPadOS implementation | Remaining gap |
+Source boundaries: `ios/Termbridge/`, `android/app/src/main/java/com/termbridge/android/`, `macos/TermBridgeControlCenter/`, shared `packages/desktop-ui/`, `packages/mobile-terminal/`, and `packages/protocol/`.
+
+| Capability | iOS/iPadOS implementation | Platform boundary / real-device verification |
 | --- | --- | --- |
-| Multiple Host profiles, LAN TLS fingerprint trust, adding/editing connections | Native connection settings; server context menu opens the exact profile and reconnects | Device validation for multiple live endpoints |
-| Session discovery, terminal input, native composer, copy/paste, reconnect | Implemented | Native photos/files/pasted-image attachment queue, bounded preparation and upload, explicit retry/remove; terminal and review reconnects pin their opening profile. Physical picker/upload acceptance pending |
-| Agent chat, receipts, earlier history, terminal fallback | Shared renderer and native composer | Do not offer unsupported attachments/approvals as successful actions |
-| Files, Git changes, branch comparison/switching | Implemented; Unicode highlighter progress fixed | Recheck the user's exact file on iPad |
-| Remote desktop, source-coordinate gestures, viewport streaming, display selection, shortcuts | Shared viewer and native SwiftUI controls | Actual throughput depends on endpoint and Host |
-| 10/20/30 FPS targets, default 10, remembered preference | Implemented in both clients | Native Host versions before capture-ceiling update remain capped at 12 FPS |
-| Remember/forget remote desktop login | Keychain scoped to endpoint, Host, pairing secret and certificate; saved only after authenticated callback | Physical saved-login/rejection verification |
-| Global text, history, delegated tasks | Implemented | Not equivalent to Android live voice/silent-call path |
-| Global voice, voice enrollment, audio route and lifecycle | Android implementation only | Requires native iOS audio implementation and device acceptance |
-| Reverse phone tools (calendar, reminders, photos, alarms, native app actions) | iOS currently explicitly rejects peer requests | Implement only supported platform APIs with accurate capability advertisement and consent |
-| Android assistant role, APK installation, Android watch bridge | Android-specific implementations | Do not copy Android system contracts into iOS; determine native equivalents where available |
+| Multiple Host profiles, LAN TLS fingerprint trust, adding/editing connections | Native connection settings; server context menu opens exact profile and reconnects | Real-device validation for multiple live endpoints |
+| Session list UI (OSC 7501/133/7) & appearance mode | Blocked-state title takeover + semantic tags (`审批`/`提问`/`鉴权`/`出错`), `2px` progress bar + tabular `%`, single-icon active filter toggle, blue/red/gray status colors, attention-first sorting, System/Light/Dark `ThemePreference` | Real-device Light/Dark & iPhone/iPad split-view layout verification |
+| Session discovery, terminal input, native composer, copy/paste, attachments, reconnect | Implemented with bounded photo/file/clipboard attachment queue and explicit retry/remove | Real-device picker/upload acceptance |
+| Terminal file links & rich file preview | `ios/web/src/terminal.ts` `onOpenFile` + `SessionFileReader` (`session_file_read`) + `ArtifactPreviewView` (Markdown, sandboxed HTML/SVG, PDFKit, zoomable image, AVKit video/audio, syntax-highlighted code with line highlight & 256 KB truncation notice, system Share sheet) | Real-device large-file, PDF, media, and Share sheet verification |
+| Built-in Remote Browser | `IOSLocalProxyServer` (loopback SOCKS5/CONNECT over Host `proxy_tunnel`) + `RemoteBrowserPolicy` (`.loopback.localhost` rewrite for iOS 17+ `WKWebsiteDataStore.proxyConfigurations`) + `RemoteBrowserScreen` | Real-device localhost/LAN web app browsing & WebSocket upgrade verification |
+| Agent chat, receipts, earlier history, terminal fallback | Shared renderer and native composer | Never offer unsupported attachments/approvals as successful actions |
+| Files, Git changes, branch comparison/switching | Implemented with `ReviewSyntaxHighlighter` | Real-device diff review acceptance |
+| Remote desktop, 15/30/60 FPS bitrate tiers, live KB/s / FPS stats, 60fps hardware decode | Shared `desktop.js` + native SwiftUI `RemoteDesktopQualityTier` switcher (`15 / 30 / 60 FPS`) and monospaced live `codec · FPS · KB/s` readout | Real-device 60fps WebCodecs smoothness & bitrate switching acceptance |
+| Remember/forget remote desktop login | Keychain scoped to endpoint, Host, pairing secret, and certificate; saved only after authenticated callback | Real-device saved-login/rejection verification |
+| Global unified timeline, Markdown, attachments, stop/cancel, streaming deltas | `BrainTimelineState` chronological interleaving (`messages`, `tasks`, `toolResults`, `deliverables`, `executionEvents`), coalesced & collapsible tool cards, Markdown + copyable code blocks, `brain_cancel` stop button, `brain_text_delta` streaming, E2EE `IOSSelectedAssetStore` image attachments | Real-device streaming, cancellation, and image inspection end-to-end test |
+| Global realtime voice call & composer dictation | `CallAudioEngine` (non-blocking `AVAudioSourceNode` + `NonBlockingPCMRingBuffer`, 48k→16k VPIO capture, local barge-in, VAD), `GlobalCallController` (`brain_voice_*` + silent call `brain_voice_commit`), `ComposerDictationController` (`brain_transcribe_*`), `GlobalCallView` with speaker/earpiece/`AVRoutePickerView` Bluetooth HFP routing, `UIBackgroundModes: audio` keep-alive, `OpenGlobalCallIntent` + `termbridge://global/call` | Real-device audio routing (earpiece/speaker/AirPods HFP), barge-in, background lock-screen audio, and interruption recovery |
+| Reverse phone tools (Calendar, Reminders, Photos count, selected assets) | `IOSPhoneActionCenter` + `IOSPhoneActions` + `PhoneActionsView`: strictly advertises only `phone.actions.calendar`, `phone.actions.todo`, `phone.actions.status`, `phone.photos.count`, `phone.asset.read.e2ee`; explicit foreground approval & durable profile-scoped `PhoneActionLedger` | Real-device EventKit/PhotoKit authorization, limited-photos honesty, approval/denial, and multi-endpoint isolation. Never advertise `alarm.create`, `screen.capture`, `photo.fetch`/`photo.edit`, or camera-only provenance |
+| Android-only system contracts (`VoiceInteractionService`, APK install, `screen.capture`, Android Watch bridge) | Intentionally not faked on iOS; use native AppIntents (`OpenGlobalCallIntent`) and `termbridge://global/call` where appropriate | Do not copy Android system contracts into iOS or claim background implicit screen capture |
 
-A compiled binary or successful sideload does not establish user interaction parity.
-Real-device acceptance must separately cover navigation, file responsiveness, endpoint
-selection, credential lifecycle, and media behavior. Never weaken authentication or
-advertise unimplemented peer capabilities to make the platforms appear equivalent.
+A compiled binary or successful Simulator build does not establish user interaction parity.
+Real-device acceptance on physical iPhone / iPad must separately cover navigation, audio routing & interruptions, file preview responsiveness, proxy tunnel browsing, endpoint selection, credential lifecycle, and EventKit/PhotoKit consent. Never weaken authentication or advertise unimplemented peer capabilities to make the platforms appear equivalent.

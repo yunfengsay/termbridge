@@ -10,6 +10,7 @@ struct GlobalConversationView: View {
   @State private var showPhotosPicker = false
   @State private var showFileImporter = false
   @State private var showCallSheet = false
+  @State private var previewRequest: ArtifactPreviewRequest?
   @State private var selectedPhotos: [PhotosPickerItem] = []
   @State private var expandedToolCards: Set<String> = []
   @State private var expandedExecutions: Set<String> = []
@@ -17,6 +18,7 @@ struct GlobalConversationView: View {
   @State private var lastTimelineID: String?
 
   var callPresentationID: UUID? = nil
+  var phoneActions: IOSPhoneActionCenter? = nil
   let openSession: (String, String, String) -> Void
 
   var body: some View {
@@ -189,7 +191,15 @@ struct GlobalConversationView: View {
         call: model.call,
         connected: model.isConnected,
         tier: model.modelTier,
-        supportsSilentCall: model.supportsSilentCall
+        supportsSilentCall: model.supportsSilentCall,
+        phoneActions: phoneActions
+      )
+    }
+    .sheet(item: $previewRequest) { request in
+      ArtifactPreviewView(
+        settings: SettingsStore.load(),
+        sessionID: request.sessionID,
+        target: request.target
       )
     }
     .onAppear {
@@ -238,7 +248,14 @@ struct GlobalConversationView: View {
         }
       )
     case .deliverable(let deliverable):
-      BrainDeliverableCard(deliverable: deliverable)
+      BrainDeliverableCard(deliverable: deliverable) {
+        if let path = deliverable.path, let target = ArtifactTarget.parse(path) {
+          previewRequest = ArtifactPreviewRequest(
+            sessionID: deliverable.sessionID ?? SessionFileChunk.globalSessionID,
+            target: target
+          )
+        }
+      }
     case .execution(let trace):
       let isExpanded = trace.isActive || expandedExecutions.contains(trace.forkID)
       ExecutionForkCard(
@@ -820,11 +837,14 @@ private struct BrainTaskCard: View {
 
 private struct BrainDeliverableCard: View {
   let deliverable: BrainDeliverableInfo
+  let openPath: () -> Void
 
   var body: some View {
     Group {
       if let url = deliverable.url {
         Link(destination: url) { content }
+      } else if deliverable.path != nil {
+        Button(action: openPath) { content }
       } else {
         content
       }

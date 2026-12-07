@@ -13,15 +13,31 @@ final class SessionListViewModel: ObservableObject {
   /// Cloudflare discovery can expand one room into a profile per Mac, so the
   /// sidebar reads this instead of re-reading storage during a view update.
   @Published private(set) var profiles = SettingsStore.profiles()
+  @Published private(set) var phoneActions: IOSPhoneActionCenter
 
   private var client: TermbridgeClient?
   private var reconnectWork: DispatchWorkItem?
   private var pollWork: DispatchWorkItem?
+  private var phoneActionsCancellable: AnyCancellable?
   private var started = false
   private var loaded = false
   private var fatal = false
   private var consecutiveReconnectFailures = 0
   private var completionTracker = AgentCompletionTracker()
+
+  init() {
+    let initial = SettingsStore.load()
+    activeProfile = initial
+    profiles = SettingsStore.profiles()
+    phoneActions = IOSPhoneActionCenter.scoped(to: initial)
+    bindPhoneActions(phoneActions)
+  }
+
+  private func bindPhoneActions(_ center: IOSPhoneActionCenter) {
+    phoneActionsCancellable = center.objectWillChange.sink { [weak self] _ in
+      self?.objectWillChange.send()
+    }
+  }
 
   var connectionLabel: String {
     switch connectionState {
@@ -53,6 +69,7 @@ final class SessionListViewModel: ObservableObject {
     pollWork?.cancel()
     reconnectWork = nil
     pollWork = nil
+    phoneActions.disconnect()
     client?.disconnect()
     client = nil
   }
@@ -76,6 +93,9 @@ final class SessionListViewModel: ObservableObject {
     hosts = []
     activeProfile = SettingsStore.load()
     profiles = SettingsStore.profiles()
+    phoneActions.disconnect()
+    phoneActions = IOSPhoneActionCenter.scoped(to: activeProfile)
+    bindPhoneActions(phoneActions)
     completionTracker.reset()
     connectNow()
   }
@@ -151,52 +171,7 @@ final class SessionListViewModel: ObservableObject {
   }
 
   private func handleToolRequest(_ message: ControlMessage) {
-    guard let id = message.string("id"), !id.isEmpty else { return }
-    let op = message.string("op") ?? ""
-    let args = message.fields["args"]?.mapValue ?? [:]
-    switch op {
-    case "phone.asset.read":
-      do {
-        let data = try IOSSelectedAssetStore.shared.readChunk(args: args)
-        client?.sendControl([
-          "t": .string("tool_response"),
-          "id": .string(id),
-          "ok": .bool(true),
-          "data": .map(data),
-        ])
-      } catch {
-        client?.sendControl([
-          "t": .string("tool_response"),
-          "id": .string(id),
-          "ok": .bool(false),
-          "error": .string(error.localizedDescription),
-        ])
-      }
-    case "phone.asset.delete":
-      do {
-        let data = try IOSSelectedAssetStore.shared.delete(args: args)
-        client?.sendControl([
-          "t": .string("tool_response"),
-          "id": .string(id),
-          "ok": .bool(true),
-          "data": .map(data),
-        ])
-      } catch {
-        client?.sendControl([
-          "t": .string("tool_response"),
-          "id": .string(id),
-          "ok": .bool(false),
-          "error": .string(error.localizedDescription),
-        ])
-      }
-    default:
-      client?.sendControl([
-        "t": .string("tool_response"),
-        "id": .string(id),
-        "ok": .bool(false),
-        "error": .string("The iOS peer only supports explicitly selected assets (\(op) is not enabled)"),
-      ])
-    }
+    phoneActions.receive(message)
   }
 }
 
@@ -217,14 +192,9 @@ extension SessionListViewModel: TermbridgeClientListener {
     Task { @MainActor in
       guard self.client === client else { return }
       client.sendControl(["t": .string("session_list")])
-      client.sendControl([
-        "t": .string("peer_register"),
-        "deviceId": .string(IOSDeviceIdentity.deviceID()),
-        "platform": .string("ios"),
-        "name": .string(UIDevice.current.name),
-        "role": .string("manager"),
-        "capabilities": .array([.string("phone.asset.read.e2ee")]),
-      ])
+      phoneActions.connect { [weak client] fields in
+        client?.sendControl(fields) == true
+      }
       client.sendControl(["t": .string(RemoteDesktopProtocol.subscribe), "deviceId": .string(UIDevice.current.identifierForVendor?.uuidString ?? activeProfile.profileID.uuidString), "foreground": .bool(true)])
       client.sendControl(["t": .string("agents")])
     }
@@ -244,6 +214,15 @@ extension SessionListViewModel: TermbridgeClientListener {
         profiles = SettingsStore.profiles()
         if let selected, let resolved = profiles.first(where: { $0.hostID == selected }) {
           activeProfile = resolved
+          let nextCenter = IOSPhoneActionCenter.scoped(to: resolved)
+          if nextCenter !== phoneActions {
+            phoneActions.disconnect()
+            phoneActions = nextCenter
+            bindPhoneActions(nextCenter)
+          }
+          phoneActions.connect { [weak client] fields in
+            client?.sendControl(fields) == true
+          }
         }
       case "session_list_result":
         loaded = true
@@ -261,7 +240,7 @@ extension SessionListViewModel: TermbridgeClientListener {
         client.disconnect()
         self.client = nil
         scheduleReconnect(for: detail)
-      case "tool_request": handleToolRequest(message)
+      case "tool_request", "phone_action_event_ack": handleToolRequest(message)
       default: break
       }
     }

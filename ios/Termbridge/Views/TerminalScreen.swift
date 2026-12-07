@@ -91,6 +91,23 @@ struct TerminalScreen: View {
     .alert("附件", isPresented: Binding(get: { model.attachmentError != nil }, set: { if !$0 { model.attachmentError = nil } })) {
       Button("好", role: .cancel) { model.attachmentError = nil }
     } message: { Text(model.attachmentError ?? "") }
+    .sheet(item: $model.previewRequest) { request in
+      ArtifactPreviewView(
+        settings: model.settings,
+        sessionID: request.sessionID,
+        target: request.target
+      )
+    }
+    .fullScreenCover(
+      isPresented: Binding(
+        get: { model.remoteBrowserURL != nil },
+        set: { if !$0 { model.remoteBrowserURL = nil } }
+      )
+    ) {
+      if let url = model.remoteBrowserURL {
+        RemoteBrowserScreen(settings: model.settings, initialURL: url)
+      }
+    }
     .onAppear { model.start() }
     .onDisappear { model.stop() }
   }

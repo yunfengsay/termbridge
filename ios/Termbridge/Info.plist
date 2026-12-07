@@ -73,6 +73,12 @@
     <string>Termbridge uses the microphone for Global voice calls and speech-to-text dictation only while you actively start them.</string>
     <key>NSSpeechRecognitionUsageDescription</key>
     <string>Termbridge uses speech input for Global voice calls and composer dictation when you explicitly invoke it.</string>
+    <key>NSCalendarsFullAccessUsageDescription</key>
+    <string>Termbridge accesses your Calendar only when you explicitly approve a calendar phone action from your paired Mac.</string>
+    <key>NSRemindersFullAccessUsageDescription</key>
+    <string>Termbridge accesses your Reminders only when you explicitly approve a reminder phone action from your paired Mac.</string>
+    <key>NSPhotoLibraryUsageDescription</key>
+    <string>Termbridge reads photo metadata counts only when you explicitly approve a photo count request from your paired Mac.</string>
     <key>UIBackgroundModes</key>
     <array>
         <string>audio</string>

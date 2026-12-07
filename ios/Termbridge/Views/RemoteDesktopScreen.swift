@@ -12,10 +12,14 @@ private final class DesktopControls: ObservableObject {
   @Published var drag = false
   @Published var scroll = true
   @Published var backend = "auto"
+  @Published var video = false
+  @Published var codec: String?
+  @Published var telemetry = RemoteDesktopTelemetry.parse(status: "正在连接桌面…", codec: nil, isVideo: false)
   @Published var needsLogin = false
   @Published var needsUsername = true
   @Published var loginNotice: String?
   @Published var status = "正在连接桌面…"
+  var qualityTier: RemoteDesktopQualityTier { RemoteDesktopQualityTier.resolve(fps) }
   var send: ((String, Any?) -> Void)?
   func update(_ value: [String: Any]) {
     displays = (value["displays"] as? [[String: Any]] ?? []).compactMap { d in
@@ -28,11 +32,14 @@ private final class DesktopControls: ObservableObject {
     retry = value["retry"] as? Bool ?? false
     if retry { needsLogin = false }
     let rawFps = value["fps"] as? Int ?? 60
-    fps = [15, 30, 60].contains(rawFps) ? rawFps : 60
+    fps = RemoteDesktopQualityTier.resolve(rawFps).fps
     zoom = value["zoom"] as? Int ?? 100
     drag = value["drag"] as? Bool ?? false
     scroll = value["scroll"] as? Bool ?? true
+    video = value["video"] as? Bool ?? false
+    codec = value["codec"] as? String
     status = value["status"] as? String ?? ""
+    telemetry = RemoteDesktopTelemetry.parse(status: status, codec: codec, isVideo: video)
   }
 }
 
@@ -79,12 +86,33 @@ struct RemoteDesktopScreen: View {
                 .disabled(text.isEmpty || !controls.connected)
             }
           }
-          HStack(spacing: 24) {
+          HStack(spacing: 16) {
             Button { controls.send?("drag", nil) } label: {
               Label("拖动", systemImage: controls.drag ? "hand.draw.fill" : "hand.draw")
             }.disabled(!controls.connected).accessibilityValue(controls.drag ? "开启" : "关闭")
             Button("\(controls.zoom)%") { controls.send?("fit", nil) }.disabled(!controls.connected)
               .accessibilityLabel("适合屏幕，当前 \(controls.zoom)%")
+            Menu {
+              Picker(
+                "码率与帧率档位",
+                selection: Binding(
+                  get: { controls.qualityTier },
+                  set: { controls.send?("fps", $0.fps) }
+                )
+              ) {
+                ForEach(RemoteDesktopQualityTier.allCases) { tier in
+                  Text(tier.menuTitle).tag(tier)
+                }
+              }
+            } label: {
+              HStack(spacing: 4) {
+                Image(systemName: "speedometer")
+                Text(controls.qualityTier.shortLabel)
+                  .font(.caption.monospacedDigit().weight(.medium))
+              }
+            }
+            .disabled(!controls.connected)
+            .accessibilityLabel("切换码率与帧率档位")
             Spacer(minLength: 0)
             if controls.retry {
               Button("重新连接", systemImage: "arrow.clockwise") { controls.send?("reconnect", nil) }.labelStyle(.iconOnly)
@@ -93,10 +121,10 @@ struct RemoteDesktopScreen: View {
               showKeyboard.toggle(); typing = showKeyboard
             }.labelStyle(.iconOnly).disabled(!controls.connected)
             Menu {
-              Picker("刷新率", selection: Binding(get: { [15, 30, 60].contains(controls.fps) ? controls.fps : 60 }, set: { controls.send?("fps", $0) })) {
-                Text("15 FPS · 省流").tag(15)
-                Text("30 FPS · 均衡").tag(30)
-                Text("60 FPS · 极速（默认）").tag(60)
+              Picker("码率与刷新率", selection: Binding(get: { controls.qualityTier }, set: { controls.send?("fps", $0.fps) })) {
+                ForEach(RemoteDesktopQualityTier.allCases) { tier in
+                  Text(tier.menuTitle).tag(tier)
+                }
               }
               Divider()
               Picker("连接方式", selection: Binding(get: { controls.backend }, set: { controls.send?("backend", $0) })) {
@@ -114,7 +142,17 @@ struct RemoteDesktopScreen: View {
               Button("Enter") { controls.send?("key", 36) }
             } label: { Label("更多操作", systemImage: "ellipsis") }.labelStyle(.iconOnly)
           }.frame(minHeight: 32)
-          if controls.connected { Text(controls.status).font(.caption).foregroundStyle(.secondary).lineLimit(2) }
+          if controls.connected {
+            HStack(spacing: 8) {
+              Circle().fill(Color.blue).frame(width: 6, height: 6)
+              Text(controls.telemetry.compactReadout)
+                .font(.caption.monospacedDigit())
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .truncationMode(.tail)
+              Spacer(minLength: 0)
+            }
+          }
         }.padding(.horizontal, 20).padding(.vertical, 12).background(.bar)
       }
       .sheet(isPresented: $controls.needsLogin) {

@@ -14,6 +14,8 @@ final class TerminalViewModel: ObservableObject {
   @Published var draft = ""
   @Published private(set) var attachmentQueue = ComposerAttachmentQueue()
   @Published var attachmentError: String?
+  @Published var previewRequest: ArtifactPreviewRequest?
+  @Published var remoteBrowserURL: URL?
   private var attachmentTasks: [UUID: Task<Void, Never>] = [:]
   private var uploadTimeout: DispatchWorkItem?
   /// The composer's gate must be published state; `sid` alone would leave the
@@ -24,6 +26,7 @@ final class TerminalViewModel: ObservableObject {
   @Published private(set) var reviewAvailable = false
 
   let terminal = TerminalController()
+  var settings: ConnectionSettings { pinnedSettings }
 
   private let pinnedSettings: ConnectionSettings
   private var client: TermbridgeClient?
@@ -60,6 +63,15 @@ final class TerminalViewModel: ObservableObject {
       self?.title = String(title.prefix(80))
     }
     terminal.onTranscriptResync = { [weak self] revision in self?.requestTranscriptResync(revision) }
+    terminal.onOpenFile = { [weak self] rawPath in
+      guard let self, let sessionID = self.sessionID, let target = ArtifactTarget.parse(rawPath) else {
+        return
+      }
+      self.previewRequest = ArtifactPreviewRequest(sessionID: sessionID, target: target)
+    }
+    terminal.onOpenRemoteURL = { [weak self] url in
+      self?.remoteBrowserURL = url
+    }
   }
 
   var subtitle: String { sessionID ?? "Connecting" }

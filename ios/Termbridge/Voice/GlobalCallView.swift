@@ -6,7 +6,9 @@ struct GlobalCallView: View {
   let connected: Bool
   let tier: BrainModelTier
   let supportsSilentCall: Bool
+  var phoneActions: IOSPhoneActionCenter? = nil
   @State private var useSilentWorkflow = false
+  @State private var showPhoneActions = false
   @Environment(\.dismiss) private var dismiss
 
   var body: some View {
@@ -140,6 +142,26 @@ struct GlobalCallView: View {
       .toolbar {
         ToolbarItem(placement: .cancellationAction) {
           Button(call.isActive ? "收起" : "完成") { dismiss() }
+        }
+        if let phoneActions {
+          ToolbarItem(placement: .primaryAction) {
+            Button {
+              showPhoneActions = true
+            } label: {
+              ZStack(alignment: .topTrailing) {
+                Image(systemName: "checkmark.shield")
+                if phoneActions.pendingCount > 0 {
+                  Circle().fill(Color.red).frame(width: 6, height: 6).offset(x: 3, y: -2)
+                }
+              }
+            }
+            .accessibilityLabel("手机操作")
+          }
+        }
+      }
+      .sheet(isPresented: $showPhoneActions) {
+        if let phoneActions {
+          PhoneActionsView(center: phoneActions)
         }
       }
     }

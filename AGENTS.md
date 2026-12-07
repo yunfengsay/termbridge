@@ -6,7 +6,8 @@
 
 - 这是共享工作区。先检查 `git status`，只修改当前任务涉及的文件，不覆盖或回退其他人的改动。
 - 涉及真机安装或系统角色变更时，先备份现有 APK 与 `run-as` 可读的应用数据，并说明 Android Keystore 等不可导出部分。
-- 协议变更必须同步 `packages/protocol/src/messages.ts`、Android `protocol/Models.kt`、iOS 对应模型和 `docs/protocol.md`。
+- 协议变更必须同步 `packages/protocol/src/messages.ts`、Android `protocol/Models.kt`、iOS `ios/Termbridge/Models/SessionInfo.swift` 及相关模型、macOS 对应模型和 `docs/protocol.md`。
+- **iOS 为一等主力移动端（与 macOS、Android 同级）**：后续任何协议、会话 UI、Global 对话/语音、远程桌面、远程浏览器、文件预览或反向手机工具改动，都必须同步覆盖 iOS 客户端，保持 `ios/project.yml` 与 `ios/Termbridge.xcodeproj`（`xcodegen generate`）同步，并通过 `cd ios && swift test` 与 `xcodebuild` iOS Simulator 编译验证。
 - 密钥只留在 Host/系统凭据存储。手机客户端、日志、Relay 和工具结果都不能出现百炼 AK 或主机私密文件内容。
 - Herdr pane 由 Herdr 管理；Termbridge 只 attach/read/write，不替外部 Pane 决定生命周期。
 
@@ -19,7 +20,10 @@
 - 移动端惯性滚动算法：`packages/mobile-terminal/src/touch-scroll.ts`。修改手势后同时验证慢拖、快甩、反向、边界回弹和终端输出更新时的滚动位置。
 - macOS 文件与改动窗口：`TerminalFilePreview.swift`（单例窗口，改动/文件两种模式）；源码着色 `CodeHighlighter.swift`、代码视图 `CodeTextView.swift`、显示方式与编码判断 `FilePreviewContent.swift`、差异文档 `DiffDocument.swift`、图片对比 `ImageComparisonView.swift`。对话涉及的仓库来自 Host `conversationFiles.ts`（只读 Agent 自己的结构化记录）和 `packages/review` 的 `repositories()`；私密文件规则 `isPrivatePath` 在 `packages/review`，文件预览与 Git 差异共用。
 - macOS 会话窗口：`TerminalSessionController` 是单个会话的终端/对话与连接；`TerminalWindowController`（独立窗口）和 `SessionNavigatorController`（按目录导航，按 Herdr 工作区分组，最多保持 4 个会话连接）只是容器，切换模式时会话在容器间移动而不重连。见 `docs/decisions/0023-macos-session-navigator.md`。
-- 反向手机工具是显式白名单通道，不是 ADB 或任意 shell：`packages/cli/src/peer.ts`、`peerExecutor.ts`、`android/app/.../peer/`、`docs/android-peer.md`。
+- iOS Terminal / 文件预览 / 远程浏览器：`ios/Termbridge/Terminal/TerminalWebView.swift`、`ios/web/src/terminal.ts`、`ios/Termbridge/Preview/`（`SessionFileReader.swift`、`ArtifactPreviewView.swift`）和 `ios/Termbridge/Browser/`（`IOSLocalProxyServer.swift`、`RemoteBrowserScreen.swift`）。终端文件路径点击走 Host `session_file_read`，局域网/回环 URL 经 `RemoteBrowserPolicy` 走 Host `proxy_tunnel` 隧道并在 Apple `WKWebsiteDataStore.proxyConfigurations` 上使用 `.loopback.localhost` 重写。
+- iOS Global 对话与实时语音：`ios/Termbridge/Models/BrainTimelineState.swift`、`ios/Termbridge/Views/GlobalConversationView*.swift`、`ios/Termbridge/Voice/`（`CallAudioEngine.swift` 无阻塞 `AVAudioSourceNode` + `NonBlockingPCMRingBuffer`、`GlobalCallController.swift`、`ComposerDictationController.swift`、`GlobalCallView.swift`）和 `ios/Termbridge/App/GlobalCallShortcut.swift`。支持实时语音通话、听写、打断、静默模式（含 `brain_voice_commit`）、扬声器/听筒/蓝牙 HFP 路由切换及前后台 `AVAudioSession` 保活。
+- iOS 反向手机工具：`ios/Termbridge/Peer/`（`IOSPhoneActionCenter.swift`、`IOSPhoneActions.swift`、`PhoneActionsView.swift`）与 `ios/Termbridge/Models/PhoneActionRequest.swift`、`SelectedAssetStore.swift`。只广播真实实现的原生能力（日历、提醒事项、照片元数据计数与显式选中图片 E2EE 拉取），严格遵守 `docs/ios-android-parity.md`。
+- 反向手机工具是显式白名单通道，不是 ADB 或任意 shell：`packages/cli/src/peer.ts`、`peerExecutor.ts`、`android/app/.../peer/`、`ios/Termbridge/Peer/`、`docs/android-peer.md`。
 
 ## 图形 Agent 对话
 
@@ -61,12 +65,12 @@
 
 ## 参考项目与复用路径
 
-- 本仓库 `ios/`：SwiftUI 客户端、协议、配对、通知和 Terminal WebView 的跨平台对照实现。
+- 本仓库 `ios/`：主力一等 iOS / iPadOS SwiftUI 客户端（会话 UI、Terminal、Agent Chat、文件预览、Git Review、远程桌面、远程浏览器、Global 对话/实时语音/听写与原生反向手机工具）。
 
 ## 验证门槛
 
 - Node：`pnpm test`，再执行 `pnpm build`。
 - Android：`cd android && ./gradlew testDebugUnitTest lintDebug assembleDebug`。
-- iOS：`cd ios && swift test`；通用模拟器构建不能代替真机验证。
+- iOS（每次改动必跑）：`cd ios && xcodegen generate && swift test`，以及 `xcodebuild -project ios/Termbridge.xcodeproj -scheme Termbridge -destination 'generic/platform=iOS Simulator' CODE_SIGNING_ALLOWED=NO build`；通用模拟器构建不能代替真机验证。
 - Relay/协议改动还要运行 Cloudflare Worker 测试和端到端 PTY/Herdr 测试，入口见 `docs/testing.md`。
-- 真机结论至少核对已安装 APK、`topResumedActivity`、系统角色/服务状态和真实交互；截图或单独构建成功不算端到端完成。
+- 真机结论至少核对已安装 App / APK、系统权限与真实交互；截图或单独构建成功不算端到端完成。

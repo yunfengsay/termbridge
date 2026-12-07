@@ -20,6 +20,7 @@ declare global {
       onBell(): void;
       onTranscriptResync(revision: number): void;
       onOpenLink(url: string): void;
+      onOpenFile(path: string): void;
       onInputMode(bracketedPaste: boolean): void;
     };
     Termbridge?: {
@@ -40,6 +41,7 @@ declare global {
 }
 
 const openExternalLink = (href: string): void => window.TermbridgeNative?.onOpenLink(href);
+const openFileLink = (path: string): void => window.TermbridgeNative?.onOpenFile(path);
 
 const terminal = new Terminal({
   allowProposedApi: false,
@@ -54,7 +56,7 @@ const terminal = new Terminal({
   letterSpacing: 0,
   lineHeight: 1.08,
   linkHandler: {
-    activate: (_event, href) => openSafeExternalLink(href, openExternalLink),
+    activate: (_event, href) => openSafeExternalLink(href, openExternalLink, openFileLink),
   },
   minimumContrastRatio: 2.5,
   rightClickSelectsWord: true,
@@ -90,7 +92,7 @@ const terminal = new Terminal({
 const fitAddon = new FitAddon();
 terminal.onWriteParsed(() => window.TermbridgeNative?.onInputMode(terminal.modes.bracketedPasteMode));
 terminal.loadAddon(fitAddon);
-installBareHttpLinkProvider(terminal, openExternalLink);
+installBareHttpLinkProvider(terminal, openExternalLink, openFileLink);
 
 const host = document.getElementById('terminal');
 if (!host) throw new Error('terminal mount is missing');
@@ -102,7 +104,7 @@ if (!wheelTarget) throw new Error('terminal wheel target is missing');
 let scrollCoordinates = { clientX: 0, clientY: 0 };
 const structuredTranscript = createMobileTranscriptController(host, transcript, (revision) => {
   window.TermbridgeNative?.onTranscriptResync(revision ?? -1);
-}, openExternalLink);
+}, openExternalLink, openFileLink);
 const kineticScroller = createKineticScroller((deltaY) => {
   if (structuredTranscript.active) transcript.scrollTop += deltaY;
   else dispatchWheelDelta(wheelTarget, { ...scrollCoordinates, deltaY });

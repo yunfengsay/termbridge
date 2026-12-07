@@ -7,6 +7,9 @@ struct SessionListView: View {
   @State private var showSettings = !SettingsStore.isConfigured
   @State private var showNewSession = false
   @State private var showDesktop = false
+  @State private var showRemoteBrowser = false
+  @State private var remoteBrowserInitialURL: URL?
+  @State private var showPhoneActions = false
   @State private var callPresentationID: UUID?
   @State private var editingProfile: ConnectionSettings?
   @State private var killCandidate: SessionInfo?
@@ -20,7 +23,10 @@ struct SessionListView: View {
       NavigationStack(path: $terminalPath) {
         Group {
           if sidebarItem == .global {
-            GlobalConversationView(callPresentationID: callPresentationID) { sessionID, displayName, source in
+            GlobalConversationView(
+              callPresentationID: callPresentationID,
+              phoneActions: model.phoneActions
+            ) { sessionID, displayName, source in
               terminalPath.append(
                 TerminalRoute.attach(sessionID: sessionID, displayName: displayName, source: source))
             }
@@ -29,19 +35,32 @@ struct SessionListView: View {
             SessionsPane(
               model: model, open: { terminalPath.append(TerminalRoute.attach($0)) },
               showSettings: { showSettings = true }, showNew: { showNewSession = true },
+              showPhoneActions: { showPhoneActions = true },
               kill: { killCandidate = $0 })
           }
         }
         .navigationDestination(for: TerminalRoute.self) { SessionScreen(route: $0) }
         .navigationDestination(for: ReviewRoute.self) { ReviewScreen(route: $0) }
-        .toolbar { ToolbarItem(placement: .topBarTrailing) {
-          Button("查看桌面", systemImage: "display") { showDesktop = true }
-        } }
+        .toolbar {
+          ToolbarItemGroup(placement: .topBarTrailing) {
+            Button("远程浏览器", systemImage: "safari") {
+              remoteBrowserInitialURL = nil
+              showRemoteBrowser = true
+            }
+            Button("查看桌面", systemImage: "display") { showDesktop = true }
+          }
+        }
       }
     }
     .navigationSplitViewStyle(.balanced)
     .fullScreenCover(isPresented: $showDesktop) {
       NavigationStack { RemoteDesktopScreen(settings: model.activeProfile) }
+    }
+    .fullScreenCover(isPresented: $showRemoteBrowser) {
+      RemoteBrowserScreen(settings: model.activeProfile, initialURL: remoteBrowserInitialURL)
+    }
+    .sheet(isPresented: $showPhoneActions) {
+      PhoneActionsView(center: model.phoneActions)
     }
     .confirmationDialog("New session", isPresented: $showNewSession, titleVisibility: .visible) {
       Button("Shell") { terminalPath.append(TerminalRoute.create(agent: "shell")) }
@@ -103,6 +122,26 @@ struct SessionListView: View {
     List(selection: $sidebarItem) {
       Section {
         Button("查看桌面", systemImage: "display") { showDesktop = true }
+        Button("远程浏览器", systemImage: "safari") {
+          remoteBrowserInitialURL = nil
+          showRemoteBrowser = true
+        }
+        Button {
+          showPhoneActions = true
+        } label: {
+          HStack {
+            Label("手机操作", systemImage: "checkmark.shield")
+            Spacer()
+            if model.phoneActions.pendingCount > 0 {
+              Text("\(model.phoneActions.pendingCount)")
+                .font(.caption2.weight(.bold).monospacedDigit())
+                .foregroundStyle(.white)
+                .padding(.horizontal, 6)
+                .padding(.vertical, 2)
+                .background(Color.red, in: Capsule())
+            }
+          }
+        }
         Label("Global", systemImage: "bubble.left.and.bubble.right.fill")
           .tag(SidebarItem.global)
       }
@@ -129,6 +168,12 @@ struct SessionListView: View {
             Button("远程桌面", systemImage: "display") {
               model.selectProfile(profile.profileID); sidebarItem = .mac(profile.profileID); showDesktop = true
             }
+            Button("远程浏览器", systemImage: "safari") {
+              model.selectProfile(profile.profileID)
+              sidebarItem = .mac(profile.profileID)
+              remoteBrowserInitialURL = nil
+              showRemoteBrowser = true
+            }
           }
         }
         Button("Manage connections", systemImage: "plus.circle") { showSettings = true }
@@ -140,6 +185,14 @@ struct SessionListView: View {
 
   private func handleURL(_ url: URL) {
     if url.scheme == "termbridge", url.host == "desktop" { showDesktop = true; return }
+    if url.scheme == "termbridge", url.host == "browser" {
+      let queryURL = URLComponents(url: url, resolvingAgainstBaseURL: false)?
+        .queryItems?.first(where: { $0.name == "url" })?.value
+        .flatMap(RemoteBrowserPolicy.normalizeEntryURL)
+      remoteBrowserInitialURL = queryURL
+      showRemoteBrowser = true
+      return
+    }
     if PairingCode.isPairingURL(url) {
       do {
         SettingsStore.save(try PairingCode.parse(url.absoluteString))
@@ -222,6 +275,7 @@ private struct SessionsPane: View {
   let open: (SessionInfo) -> Void
   let showSettings: () -> Void
   let showNew: () -> Void
+  let showPhoneActions: () -> Void
   let kill: (SessionInfo) -> Void
 
   private let columns = [GridItem(.adaptive(minimum: 300, maximum: 520), spacing: 12)]
@@ -293,6 +347,20 @@ private struct SessionsPane: View {
         }
         .accessibilityLabel(activeOnly ? "显示全部会话" : "仅看活跃会话")
         .accessibilityIdentifier("sessions-active-filter")
+        Button {
+          showPhoneActions()
+        } label: {
+          ZStack(alignment: .topTrailing) {
+            Image(systemName: "checkmark.shield")
+            if model.phoneActions.pendingCount > 0 {
+              Circle()
+                .fill(Color.red)
+                .frame(width: 6, height: 6)
+                .offset(x: 3, y: -2)
+            }
+          }
+        }
+        .accessibilityLabel("手机操作")
         Button("Refresh", systemImage: "arrow.clockwise", action: model.refresh)
         Button("Connection settings", systemImage: "gearshape", action: showSettings)
         Button("New session", systemImage: "plus", action: showNew).disabled(!model.isConnected)
