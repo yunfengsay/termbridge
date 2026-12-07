@@ -11,6 +11,7 @@ final class TerminalViewModel: ObservableObject {
   @Published private(set) var title: String
   @Published var controlLatched = false
   @Published var altLatched = false
+  @Published var shiftLatched = false
   @Published var draft = ""
   @Published private(set) var attachmentQueue = ComposerAttachmentQueue()
   @Published var attachmentError: String?
@@ -124,23 +125,47 @@ final class TerminalViewModel: ObservableObject {
     clearModifiers()
   }
 
+  private var activeModifiers: TerminalKeyModifiers {
+    TerminalKeyModifiers(control: controlLatched, alt: altLatched, shift: shiftLatched)
+  }
+
   func toggleControl() {
     controlLatched.toggle()
+    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+    terminal.focus()
+  }
+  func toggleShift() {
+    shiftLatched.toggle()
+    UIImpactFeedbackGenerator(style: .light).impactOccurred()
     terminal.focus()
   }
   func toggleAlt() {
     altLatched.toggle()
+    UIImpactFeedbackGenerator(style: .light).impactOccurred()
     terminal.focus()
   }
 
-  func sendEscape() { sendSequence(Data([0x1b])) }
-  func sendTab() { sendSequence(Data([0x09])) }
-  func sendHome() { sendSequence(Data("\u{1b}[H".utf8)) }
-  func sendEnd() { sendSequence(Data("\u{1b}[F".utf8)) }
-  func sendUp() { sendSequence(Data("\u{1b}[A".utf8)) }
-  func sendDown() { sendSequence(Data("\u{1b}[B".utf8)) }
-  func sendLeft() { sendSequence(Data("\u{1b}[D".utf8)) }
-  func sendRight() { sendSequence(Data("\u{1b}[C".utf8)) }
+  func sendEscape() { sendRawKey(Data([0x1b])) }
+  func sendTab() { sendRawKey(activeModifiers.encodeTab()) }
+  func sendHome() { sendRawKey(activeModifiers.encodeCSI(finalByte: "H")) }
+  func sendEnd() { sendRawKey(activeModifiers.encodeCSI(finalByte: "F")) }
+  func sendUp() { sendRawKey(activeModifiers.encodeCSI(finalByte: "A")) }
+  func sendDown() { sendRawKey(activeModifiers.encodeCSI(finalByte: "B")) }
+  func sendLeft() { sendRawKey(activeModifiers.encodeCSI(finalByte: "D")) }
+  func sendRight() { sendRawKey(activeModifiers.encodeCSI(finalByte: "C")) }
+
+  /// When any terminal modifier (CTRL / SHIFT / ALT) is latched on an empty
+  /// composer, a single ASCII keypress fires directly to the PTY as a key chord
+  /// (for example Ctrl+C, Alt+B, Shift+G) without waiting for Return.
+  func consumeModifierKeystrokeIfNeeded(oldDraft: String, newDraft: String) {
+    let modifiers = activeModifiers
+    guard modifiers.anyActive, isAttached, oldDraft.isEmpty, attachmentQueue.items.isEmpty,
+      newDraft.unicodeScalars.count == 1, let scalar = newDraft.unicodeScalars.first, scalar.isASCII
+    else { return }
+    sendInput(modifiers.encodeText(newDraft))
+    clearModifiers()
+    draft = ""
+  }
 
   private func terminalDidBecomeReady(cols: Int, rows: Int) {
     terminalReady = true
@@ -187,23 +212,9 @@ final class TerminalViewModel: ObservableObject {
     clearModifiers()
   }
 
-  /// Control only folds a single character; a composed line keeps its bytes.
+  /// Single ASCII character folds through SHIFT / CTRL / ALT; composed lines keep their bytes.
   private func modified(_ text: String) -> Data {
-    var data = Data(text.utf8)
-    if controlLatched, text.unicodeScalars.count == 1, let scalar = text.unicodeScalars.first {
-      let value = scalar.value
-      if value >= 0x40 && value <= 0x5f {
-        data = Data([UInt8(value - 0x40)])
-      } else if value >= 0x60 && value <= 0x7f {
-        data = Data([UInt8(value - 0x60)])
-      } else if value == 0x20 {
-        data = Data([0])
-      } else if value == 0x3f {
-        data = Data([0x7f])
-      }
-    }
-    if altLatched { data.insert(0x1b, at: 0) }
-    return data
+    activeModifiers.encodeText(text)
   }
 
   /// The composer sends the line as PTY bytes plus Return, then records the same
@@ -212,8 +223,9 @@ final class TerminalViewModel: ObservableObject {
   func submitComposer() {
     guard canSubmitComposer, let sid else { return }
     let message = ComposerPayload.build(draft: draft, references: attachmentQueue.references)
-    let payload = ComposerPayload.submitBytes(modified(message),
-      bracketedPaste: terminal.bracketedPasteMode && !controlLatched && !altLatched)
+    let payload = ComposerPayload.submitBytes(
+      modified(message),
+      bracketedPaste: terminal.bracketedPasteMode && !activeModifiers.anyActive)
     guard client?.sendPTYInput(sid: sid, data: payload) == true else {
       showStatus("Terminal is not ready", persistent: false)
       return
@@ -326,9 +338,7 @@ final class TerminalViewModel: ObservableObject {
     flushAttachments()
   }
 
-  private func sendSequence(_ sequence: Data) {
-    var data = sequence
-    if altLatched, data.first != 0x1b { data.insert(0x1b, at: 0) }
+  private func sendRawKey(_ data: Data) {
     sendInput(data)
     clearModifiers()
     terminal.focus()
@@ -372,6 +382,7 @@ final class TerminalViewModel: ObservableObject {
   private func clearModifiers() {
     controlLatched = false
     altLatched = false
+    shiftLatched = false
   }
 
   private func onTransientDisconnect(_ message: String) {

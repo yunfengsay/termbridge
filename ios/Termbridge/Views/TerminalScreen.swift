@@ -31,22 +31,23 @@ struct TerminalScreen: View {
       composer
 
       ScrollView(.horizontal, showsIndicators: false) {
-        HStack(spacing: 7) {
-          key("ESC", action: model.sendEscape)
-          toggleKey("CTRL", isOn: model.controlLatched, action: model.toggleControl)
-          toggleKey("ALT", isOn: model.altLatched, action: model.toggleAlt)
-          key("TAB", action: model.sendTab)
-          key("HOME", action: model.sendHome)
-          key("↑", action: model.sendUp, narrow: true)
-          key("↓", action: model.sendDown, narrow: true)
-          key("←", action: model.sendLeft, narrow: true)
-          key("→", action: model.sendRight, narrow: true)
-          key("END", action: model.sendEnd)
-          key("COPY", action: model.copySelection)
-          key("PASTE", action: model.pasteClipboard)
+        HStack(spacing: 5) {
+          key("ESC", width: 38, action: model.sendEscape)
+          toggleKey("CTRL", width: 42, isOn: model.controlLatched, action: model.toggleControl)
+          toggleKey("SHIFT", width: 46, isOn: model.shiftLatched, action: model.toggleShift)
+          toggleKey("ALT", width: 36, isOn: model.altLatched, action: model.toggleAlt)
+          key("TAB", width: 38, action: model.sendTab)
+          key("↑", width: 30, isSymbol: true, action: model.sendUp)
+          key("↓", width: 30, isSymbol: true, action: model.sendDown)
+          key("←", width: 30, isSymbol: true, action: model.sendLeft)
+          key("→", width: 30, isSymbol: true, action: model.sendRight)
+          key("HOME", width: 44, action: model.sendHome)
+          key("END", width: 38, action: model.sendEnd)
+          key("COPY", width: 44, action: model.copySelection)
+          key("PASTE", width: 48, action: model.pasteClipboard)
         }
         .padding(.horizontal, 8)
-        .padding(.vertical, 7)
+        .padding(.vertical, 5)
       }
       .background(Color(red: 0.075, green: 0.091, blue: 0.080))
     }
@@ -152,6 +153,9 @@ struct TerminalScreen: View {
           model.submitComposer()
           composerFocused = true
         }
+        .onChange(of: model.draft) { oldValue, newValue in
+          model.consumeModifierKeystrokeIfNeeded(oldDraft: oldValue, newDraft: newValue)
+        }
         .font(.system(.body, design: .monospaced))
         .padding(.horizontal, 12)
         .padding(.vertical, 9)
@@ -210,23 +214,47 @@ struct TerminalScreen: View {
     }
   }
 
-  private func key(_ title: String, action: @escaping () -> Void, narrow: Bool = false) -> some View
-  {
+  private func key(
+    _ title: String,
+    width: CGFloat,
+    isSymbol: Bool = false,
+    action: @escaping () -> Void
+  ) -> some View {
     Button(title, action: action)
-      .font(.caption.weight(.bold))
-      .foregroundStyle(Color.white.opacity(0.78))
-      .frame(width: narrow ? 46 : 64, height: 38)
+      .font(.system(size: isSymbol ? 13 : 11, weight: .semibold))
+      .foregroundStyle(Color.white.opacity(0.82))
+      .frame(width: width, height: 29)
       .background(
-        Color.white.opacity(0.075), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        Color.white.opacity(0.085), in: RoundedRectangle(cornerRadius: 7, style: .continuous)
+      )
+      .overlay(
+        RoundedRectangle(cornerRadius: 7, style: .continuous)
+          .stroke(Color.white.opacity(0.08), lineWidth: 0.5)
+      )
   }
 
-  private func toggleKey(_ title: String, isOn: Bool, action: @escaping () -> Void) -> some View {
-    Button(title, action: action)
-      .font(.caption.weight(.bold))
-      .foregroundStyle(isOn ? Color(red: 0.65, green: 0.88, blue: 0.69) : Color.white.opacity(0.68))
-      .frame(width: 64, height: 38)
-      .background(
-        isOn ? Color.green.opacity(0.22) : Color.white.opacity(0.075),
-        in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+  private func toggleKey(
+    _ title: String,
+    width: CGFloat,
+    isOn: Bool,
+    action: @escaping () -> Void
+  ) -> some View {
+    let shape = RoundedRectangle(cornerRadius: 7, style: .continuous)
+    let foreground: Color = isOn
+      ? Color(red: 0.72, green: 0.90, blue: 1.0)
+      : Color.white.opacity(0.76)
+    let background: Color = isOn ? Color.blue.opacity(0.32) : Color.white.opacity(0.085)
+    let border: Color = isOn ? Color.blue.opacity(0.72) : Color.white.opacity(0.08)
+    let lineWidth: CGFloat = isOn ? 1 : 0.5
+    let traits: AccessibilityTraits = isOn ? .isSelected : []
+
+    return Button(title, action: action)
+      .font(.system(size: 11, weight: .semibold))
+      .foregroundStyle(foreground)
+      .frame(width: width, height: 29)
+      .background(background, in: shape)
+      .overlay(shape.stroke(border, lineWidth: lineWidth))
+      .accessibilityAddTraits(traits)
+      .accessibilityValue(isOn ? "已按下" : "未按下")
   }
 }

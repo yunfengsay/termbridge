@@ -44,6 +44,7 @@ let package = Package(
                 "Models/AgentCompletionTracker.swift",
                 "Terminal/ComposerPayload.swift",
                 "Terminal/ComposerAttachment.swift",
+                "Terminal/TerminalKeyModifiers.swift",
                 "Review/ReviewPresentation.swift",
                 "Review/ReviewNavigatorPresentation.swift",
                 "Review/ReviewFileIcon.swift",
