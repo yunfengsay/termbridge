@@ -416,6 +416,7 @@ struct GlobalConversationView: View {
           text: $model.draft,
           axis: .vertical
         )
+          .foregroundStyle(.primary)
           .lineLimit(1...6)
           .textFieldStyle(.plain)
           .padding(.horizontal, 12)

@@ -4,7 +4,6 @@ import SwiftUI
 struct SessionScreen: View {
   let route: TerminalRoute
   @State private var chatMode: Bool
-  @State private var fallbackReason: String?
   @State private var autoFallback: Bool
   @StateObject private var chat: AgentChatViewModel
   @StateObject private var terminal: TerminalViewModel
@@ -21,22 +20,6 @@ struct SessionScreen: View {
 
   var body: some View {
     VStack(spacing: 0) {
-      if route.sessionID != nil, let fallbackReason, !chatMode {
-        HStack(alignment: .center, spacing: 6) {
-          Text(fallbackReason)
-            .font(.caption)
-            .foregroundStyle(.secondary)
-            .lineLimit(2)
-          Spacer(minLength: 0)
-          Button("关闭提示", systemImage: "xmark") { self.fallbackReason = nil }
-            .labelStyle(.iconOnly)
-            .font(.caption)
-            .foregroundStyle(.secondary)
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 5)
-        .background(Color(.secondarySystemBackground))
-      }
       if chatMode {
         AgentChatScreen(model: chat, title: route.displayName) {
           chatMode = false
@@ -48,22 +31,20 @@ struct SessionScreen: View {
           switchToChat: route.sessionID != nil ? {
             chatMode = true
             autoFallback = false
-            fallbackReason = nil
           } : nil
         )
       }
     }
     .onAppear {
-      chat.onUnavailable = { reason in
+      chat.onUnavailable = { _ in
         guard autoFallback, chatMode else { return }
-        fallbackReason = reason
         autoFallback = false
         chatMode = false
       }
     }
     .onChange(of: chatMode) { _, active in
       if !active { chat.stop() }
-      else { autoFallback = false; fallbackReason = nil }
+      else { autoFallback = false }
     }
     .onDisappear { chat.stop() }
   }
@@ -105,6 +86,7 @@ struct AgentChatScreen: View {
           TextField("给这个 Agent 发消息", text: $model.composer.draft, axis: .vertical)
             .lineLimit(1...6)
             .focused($composerFocused)
+            .foregroundStyle(.primary)
             .textInputAutocapitalization(.never)
             .autocorrectionDisabled()
             .padding(.horizontal, 12).padding(.vertical, 9)

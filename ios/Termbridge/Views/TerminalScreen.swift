@@ -80,7 +80,7 @@ struct TerminalScreen: View {
         .accessibilityIdentifier("session-more-menu")
       }
     }
-    .preferredColorScheme(.dark)
+    .environment(\.colorScheme, .dark)
     .fileImporter(isPresented: $showsFiles, allowedContentTypes: [.item], allowsMultipleSelection: true) { result in
       switch result {
       case .success(let urls): model.addFiles(urls)
@@ -129,13 +129,22 @@ struct TerminalScreen: View {
         Button("文件", systemImage: "doc") { showsFiles = true }
         Button("粘贴", systemImage: "doc.on.clipboard", action: model.pasteClipboard)
       } label: {
-        Image(systemName: "paperclip").font(.title3).frame(width: 44, height: 44)
+        Image(systemName: "paperclip")
+          .font(.title3)
+          .foregroundStyle(Color.white.opacity(0.82))
+          .frame(width: 44, height: 44)
       }
       .accessibilityLabel("添加附件")
       .accessibilityIdentifier("terminal-add-attachment")
       .disabled(model.attachmentQueue.items.count >= ComposerAttachmentQueue.limit)
-      TextField("Message this agent", text: $model.draft)
+      TextField(
+        "",
+        text: $model.draft,
+        prompt: Text("给这个 Agent 发消息").foregroundStyle(Color.white.opacity(0.45))
+      )
         .focused($composerFocused)
+        .foregroundStyle(Color(white: 0.94))
+        .tint(Color(red: 0.45, green: 0.78, blue: 1.0))
         .textInputAutocapitalization(.never)
         .autocorrectionDisabled()
         .submitLabel(.send)
@@ -147,7 +156,7 @@ struct TerminalScreen: View {
         .padding(.horizontal, 12)
         .padding(.vertical, 9)
         .background(
-          Color.white.opacity(0.07), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+          Color.white.opacity(0.10), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
 
       Button {
         model.submitComposer()
