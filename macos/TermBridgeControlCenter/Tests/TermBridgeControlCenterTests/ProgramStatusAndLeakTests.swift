@@ -133,4 +133,225 @@ final class ProgramStatusAndLeakTests: XCTestCase {
         let events = lock.withLock { recorded }
         XCTAssertTrue(events.isEmpty, "quietDiagnostics retry must not emit disk log chatter: \(events)")
     }
+
+    private final class MockRelayWebSocket: RelayWebSocket, @unchecked Sendable {
+        private let lock = NSLock()
+        private var _state: URLSessionTask.State = .suspended
+        private var receiveHandlers: [@Sendable (Result<URLSessionWebSocketTask.Message, Error>) -> Void] = []
+        private var sendHandlers: [@Sendable (Error?) -> Void] = []
+        private var cancelCount = 0
+
+        var state: URLSessionTask.State { lock.withLock { _state } }
+        var totalCancels: Int { lock.withLock { cancelCount } }
+
+        func resume() {
+            lock.withLock { _state = .running }
+        }
+
+        func cancel(with closeCode: URLSessionWebSocketTask.CloseCode, reason: Data?) {
+            lock.withLock {
+                _state = .canceling
+                cancelCount += 1
+            }
+        }
+
+        func receive(completionHandler: @escaping @Sendable (Result<URLSessionWebSocketTask.Message, Error>) -> Void) {
+            lock.withLock { receiveHandlers.append(completionHandler) }
+        }
+
+        func send(_ message: URLSessionWebSocketTask.Message, completionHandler: @escaping @Sendable (Error?) -> Void) {
+            lock.withLock { sendHandlers.append(completionHandler) }
+        }
+
+        func sendPing(pongReceiveHandler: @escaping @Sendable (Error?) -> Void) {
+            pongReceiveHandler(nil)
+        }
+
+        func deliverReceive(_ result: Result<URLSessionWebSocketTask.Message, Error>) {
+            let handler: (@Sendable (Result<URLSessionWebSocketTask.Message, Error>) -> Void)? = lock.withLock {
+                guard !receiveHandlers.isEmpty else { return nil }
+                return receiveHandlers.removeFirst()
+            }
+            handler?(result)
+        }
+
+        func deliverPendingSends(_ error: Error?) {
+            let handlers: [@Sendable (Error?) -> Void] = lock.withLock {
+                let pending = sendHandlers
+                sendHandlers.removeAll()
+                return pending
+            }
+            for handler in handlers { handler(error) }
+        }
+    }
+
+    func testConcurrentDisconnectAndReceiveFailureNeverResurrectsPingTimerOrDoubleFails() {
+        let urlSessionQueue = DispatchQueue(label: "com.termbridge.test.urlsession", attributes: .concurrent)
+        let clientQueue = DispatchQueue(label: "com.termbridge.test.main", attributes: .concurrent)
+        let posix57 = NSError(domain: NSPOSIXErrorDomain, code: Int(ENOTCONN))
+
+        for iteration in 0..<500 {
+            weak var weakClient: TermbridgeClient?
+            let stateLock = NSLock()
+            var failedCount = 0
+            var disconnectedRequested = false
+
+            final class CountingListener: TermbridgeClientListener, @unchecked Sendable {
+                let onFail: () -> Void
+                init(onFail: @escaping () -> Void) { self.onFail = onFail }
+                func client(_ client: TermbridgeClient, changedState state: ConnectionState) {
+                    if case .failed = state { onFail() }
+                }
+                func clientIsReady(_ client: TermbridgeClient) {}
+                func client(_ client: TermbridgeClient, receivedControl message: ControlMessage) {}
+                func client(_ client: TermbridgeClient, receivedPTYOutput data: Data, sid: Int) {}
+            }
+
+            let listener = CountingListener {
+                stateLock.withLock { failedCount += 1 }
+            }
+
+            autoreleasepool {
+                let settings = ConnectionSettings(relayURL: "wss://example.test:8001", hostID: "race-\(iteration)", secret: "s", tlsFingerprint: "")
+                let client = TermbridgeClient(settings: settings, listener: listener, diagnostics: { event, _ in
+                    if event == "connection.disconnect_requested" {
+                        stateLock.withLock { disconnectedRequested = true }
+                    }
+                })
+                weakClient = client
+                let mock = MockRelayWebSocket()
+                client.connectForTesting(task: mock)
+                _ = client.sendControl(["t": .string("session_list")])
+
+                // Synchronize 3 concurrent racing threads at the exact crash window:
+                // disconnect() vs receiveNext(.failure(ENOTCONN)) vs send(.failure(ENOTCONN)).
+                let ready = DispatchGroup()
+                let go = DispatchSemaphore(value: 0)
+                let done = DispatchGroup()
+
+                for _ in 0..<3 { ready.enter(); done.enter() }
+
+                urlSessionQueue.async {
+                    ready.leave()
+                    go.wait()
+                    mock.deliverReceive(.failure(posix57))
+                    done.leave()
+                }
+                urlSessionQueue.async {
+                    ready.leave()
+                    go.wait()
+                    mock.deliverPendingSends(posix57)
+                    _ = client.transportError
+                    done.leave()
+                }
+                clientQueue.async {
+                    ready.leave()
+                    go.wait()
+                    client.disconnect()
+                    done.leave()
+                }
+
+                ready.wait()
+                for _ in 0..<3 { go.signal() }
+                done.wait()
+            }
+
+            // Drain main queue callbacks emitted during this iteration.
+            RunLoop.current.run(until: Date().addingTimeInterval(0.002))
+
+            let (fails, didDisconnect) = stateLock.withLock { (failedCount, disconnectedRequested) }
+            XCTAssertLessThanOrEqual(fails, 1, "iteration \(iteration): fail() must never emit .failed more than once")
+            if didDisconnect {
+                XCTAssertEqual(fails, 0, "iteration \(iteration): disconnect() winning lock must suppress .failed")
+            }
+            XCTAssertNil(weakClient, "iteration \(iteration): client must deallocate cleanly without leaking pingTimer")
+        }
+    }
+
+    func testServerRejectedErrorRacingBackgroundReceiveEOFNeverCrashes() throws {
+        // Reproduces the exact production sequence: server sends `error` ("Host not connected")
+        // while closing the socket; main thread handles `error` -> disconnect() right as the
+        // background receive callback sees POSIX 57 ENOTCONN -> fail(_:).
+        let errorFrame = try FrameCodec.control([
+            "t": .string("error"),
+            "message": .string("Host target-host is not connected"),
+        ])
+        let bgQueue = DispatchQueue(label: "com.termbridge.test.server-reject", attributes: .concurrent)
+        let posix57 = NSError(domain: NSPOSIXErrorDomain, code: Int(ENOTCONN))
+
+        for iteration in 0..<300 {
+            weak var weakClient: TermbridgeClient?
+            let finished = expectation(description: "server_rejected race \(iteration)")
+            let doneGroup = DispatchGroup()
+
+            final class RejectListener: TermbridgeClientListener, @unchecked Sendable {
+                let onControl: (TermbridgeClient, ControlMessage) -> Void
+                init(onControl: @escaping (TermbridgeClient, ControlMessage) -> Void) { self.onControl = onControl }
+                func client(_ client: TermbridgeClient, changedState state: ConnectionState) {}
+                func clientIsReady(_ client: TermbridgeClient) {}
+                func client(_ client: TermbridgeClient, receivedControl message: ControlMessage) {
+                    onControl(client, message)
+                }
+                func client(_ client: TermbridgeClient, receivedPTYOutput data: Data, sid: Int) {}
+            }
+
+            let listener = RejectListener { client, message in
+                if message.type == "error" {
+                    client.disconnect()
+                    finished.fulfill()
+                }
+            }
+
+            autoreleasepool {
+                let settings = ConnectionSettings(relayURL: "wss://example.test:8001", hostID: "reject-\(iteration)", secret: "s", tlsFingerprint: "")
+                let client = TermbridgeClient(settings: settings, listener: listener, quietDiagnostics: true)
+                weakClient = client
+                let mock = MockRelayWebSocket()
+                client.connectForTesting(task: mock)
+
+                doneGroup.enter()
+                bgQueue.async {
+                    // Frame 1: server_rejected error -> dispatches receivedControl to main & re-arms receiveNext
+                    mock.deliverReceive(.success(.data(errorFrame)))
+                    // Frame 2: immediate TCP close / ENOTCONN racing main thread's disconnect()
+                    mock.deliverReceive(.failure(posix57))
+                    doneGroup.leave()
+                }
+                wait(for: [finished], timeout: 2.0)
+                doneGroup.wait()
+            }
+
+            let deadline = Date().addingTimeInterval(1.0)
+            while weakClient != nil && Date() < deadline {
+                RunLoop.current.run(until: Date().addingTimeInterval(0.005))
+            }
+            XCTAssertNil(weakClient, "iteration \(iteration): client must deallocate cleanly after server_rejected race")
+        }
+    }
+
+    func testConcurrentConnectAndDisconnectStressNeverCrashesOrLeaks() {
+        let queueA = DispatchQueue(label: "com.termbridge.test.connA", attributes: .concurrent)
+        let queueB = DispatchQueue(label: "com.termbridge.test.connB", attributes: .concurrent)
+
+        for iteration in 0..<50 {
+            weak var weakClient: TermbridgeClient?
+            let listener = DummyListener()
+            autoreleasepool {
+                let settings = ConnectionSettings(relayURL: "ws://127.0.0.1:1", hostID: "stress-\(iteration)", secret: "", tlsFingerprint: "")
+                let client = TermbridgeClient(settings: settings, listener: listener, quietDiagnostics: true)
+                weakClient = client
+                let group = DispatchGroup()
+                group.enter(); group.enter()
+                queueA.async { client.connect(); group.leave() }
+                queueB.async { client.disconnect(); group.leave() }
+                group.wait()
+                client.disconnect()
+            }
+            let deadline = Date().addingTimeInterval(2.0)
+            while weakClient != nil && Date() < deadline {
+                RunLoop.current.run(until: Date().addingTimeInterval(0.01))
+            }
+            XCTAssertNil(weakClient, "iteration \(iteration): client must release URLSession & pingTimer cleanly")
+        }
+    }
 }

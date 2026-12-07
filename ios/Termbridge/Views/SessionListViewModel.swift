@@ -20,6 +20,7 @@ final class SessionListViewModel: ObservableObject {
   private var started = false
   private var loaded = false
   private var fatal = false
+  private var consecutiveReconnectFailures = 0
   private var completionTracker = AgentCompletionTracker()
 
   var connectionLabel: String {
@@ -52,7 +53,11 @@ final class SessionListViewModel: ObservableObject {
   }
 
   func refresh() {
-    guard let client, isConnected else { connectNow(); return }
+    guard let client, isConnected else {
+      consecutiveReconnectFailures = 0
+      connectNow()
+      return
+    }
     if !loaded { isLoading = true }
     client.sendControl(["t": .string("session_list")])
     client.sendControl(["t": .string("agents")])
@@ -60,6 +65,7 @@ final class SessionListViewModel: ObservableObject {
 
   func settingsDidChange() {
     loaded = false
+    consecutiveReconnectFailures = 0
     sessions = []
     agents = []
     hosts = []
@@ -103,7 +109,11 @@ final class SessionListViewModel: ObservableObject {
       isLoading = false
       return
     }
-    let next = TermbridgeClient(settings: activeProfile, listener: self)
+    let next = TermbridgeClient(
+      settings: activeProfile,
+      listener: self,
+      quietDiagnostics: consecutiveReconnectFailures > 0
+    )
     client = next
     next.connect()
   }
@@ -121,10 +131,12 @@ final class SessionListViewModel: ObservableObject {
     isLoading = false
     fatal = !shouldRetry(message)
     guard started, !fatal else { return }
+    let delay = min(60.0, 3.0 * pow(2.0, Double(min(consecutiveReconnectFailures, 5))))
+    consecutiveReconnectFailures += 1
     let work = DispatchWorkItem { [weak self] in self?.connectNow() }
     reconnectWork?.cancel()
     reconnectWork = work
-    DispatchQueue.main.asyncAfter(deadline: .now() + 3, execute: work)
+    DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
   }
 
   private func shouldRetry(_ message: String) -> Bool {
@@ -181,6 +193,7 @@ extension SessionListViewModel: TermbridgeClientListener {
       case "session_list_result":
         loaded = true
         isLoading = false
+        consecutiveReconnectFailures = 0
         let next = message.sessions()
         for completed in completionTracker.update(next) {
           NotificationCoordinator.shared.notifyCompletion(completed, profile: activeProfile)
@@ -201,8 +214,9 @@ extension SessionListViewModel: TermbridgeClientListener {
       case "agents_result": agents = Array(Set(message.strings("names"))).sorted()
       case "error":
         let detail = message.string("message") ?? "Host rejected the request"
+        client.disconnect()
+        self.client = nil
         scheduleReconnect(for: detail)
-        if fatal { client.disconnect() }
       case "tool_request": rejectToolRequest(message)
       default: break
       }

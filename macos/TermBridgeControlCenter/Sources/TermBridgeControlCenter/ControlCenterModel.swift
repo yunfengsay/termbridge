@@ -811,7 +811,11 @@ final class ControlCenterModel: ObservableObject, @preconcurrency TermbridgeClie
         localOnlyRelayNotice = false
         state = .loading; remoteReady = false; phoneHubStatus = "正在连接"
         guard servicesEnabled else { return }
-        let client = TermbridgeClient(settings: settings, listener: self)
+        let client = TermbridgeClient(
+            settings: settings,
+            listener: self,
+            quietDiagnostics: remoteConsecutiveFailures > 0
+        )
         remote = client; client.connect()
     }
 
@@ -929,7 +933,8 @@ final class ControlCenterModel: ObservableObject, @preconcurrency TermbridgeClie
                     hostID: profile.hostID
                 )
             }
-            let backoff = min(60.0, 10.0 * pow(2.0, Double(min(remoteConsecutiveFailures, 3))))
+            let cap: TimeInterval = canClearHostIDAndRediscover ? 120.0 : 60.0
+            let backoff = min(cap, 10.0 * pow(2.0, Double(min(remoteConsecutiveFailures, 4))))
             remoteConsecutiveFailures += 1
             remoteReady = false; client.disconnect(); remote = nil; retryAt = Date().addingTimeInterval(backoff)
         default: break

@@ -1,3 +1,13 @@
+## TermBridge 0.3.64
+
+- **彻底修复 `TermbridgeClient` 并发断连触发的 `libdispatch` 对象复活崩溃（`EXC_BREAKPOINT / SIGTRAP`）**：
+  - 将 `socket`、`urlSession`、`pingTimer`、`closedByClient`、`failureReported`、`transportError` 等全部共享状态统一收进同一把 `socketLock`；`disconnect()`、`fail(_:)`、`didClose` 与 `handleTaskDidComplete` 在单一临界区内原子更新状态并摘除局部引用，锁外执行 `cancel()` / `invalidateAndCancel()`，彻底消除主线程 `disconnect()` 与后台 `com.termbridge.ios.urlsession` 线程 `fail(_:)` 并发竞争 `OS_dispatch_source` 的崩溃窗口。
+  - 修复 `startPingTimer(for:)` 与并发断连的竞态（先 `resume()` 再持锁挂载，未挂载时安全 `cancel()`，杜绝悬挂 timer 释放异常），并把全部回调中的 `socket === task` 检查纳入 `socketLock` 保护。
+  - 完善 macOS 与 iOS 端遇到 `server_rejected (cause: host)` 时的指数退避重连与静默日志策略（macOS 活跃标签退避上限至 `120s`、后台监控 `300s`，iOS 消除 3 秒紧循环并立即释放旧连接）。
+  - 补充 850 轮高竞争并发回归单测并通过 Apple Thread Sanitizer（`--sanitize=thread`）零数据竞争验证。
+- **包含 `0.3.63` 全部磁盘写入与卡顿修复**：
+  - 消除诊断日志 65 倍 APFS 写放大、停止每 3 秒健康轮询刷日志、移除主线程同步解码 `context.json`、并降低本机 Host 持久化写盘频率。
+
 ## TermBridge 0.3.63
 
 - **彻底根治后台高频写盘与主线程卡顿（未响应）**：

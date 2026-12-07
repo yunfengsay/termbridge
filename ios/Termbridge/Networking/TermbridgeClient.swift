@@ -46,10 +46,17 @@ final class TermbridgeClient: NSObject {
   private let transportQueue = DispatchQueue(label: "com.termbridge.ios.websocket")
   private var closedByClient = false
   private var failureReported = false
-  private(set) var transportError: NSError?
+  private var _transportError: NSError?
+  var transportError: NSError? { socketLock.withLock { _transportError } }
   private let acceptsPeerTools: Bool
   private let quietDiagnostics: Bool
   private var loggedControlEvents: Set<String> = []
+
+  private struct TornDownTransport {
+    let task: RelayWebSocket?
+    let session: URLSession?
+    let timer: DispatchSourceTimer?
+  }
 
   /// Breaks the strong `URLSession -> delegate` cycle so sessions are always invalidated and released.
   private final class WeakSessionDelegate: NSObject, URLSessionWebSocketDelegate {
@@ -89,7 +96,11 @@ final class TermbridgeClient: NSObject {
   }
 
   deinit {
-    teardownTransport(closeCode: .normalClosure, reason: nil)
+    let tornDown = socketLock.withLock { () -> TornDownTransport in
+      closedByClient = true
+      return extractTransportLocked()
+    }
+    cancelTransport(tornDown, closeCode: .normalClosure, reason: nil)
   }
 
   /// Transfer an already authenticated transport without dropping queued frames.
@@ -100,12 +111,20 @@ final class TermbridgeClient: NSObject {
     self.listener = listener
   }
 
+  private func isCurrentSocket(_ task: RelayWebSocket) -> Bool {
+    socketLock.withLock { socket === task }
+  }
+
   func connect() {
-    guard socket == nil else { return }
-    closedByClient = false
-    failureReported = false
-    transportError = nil
-    socketLock.withLock { loggedControlEvents.removeAll() }
+    let canConnect = socketLock.withLock { () -> Bool in
+      guard socket == nil else { return false }
+      closedByClient = false
+      failureReported = false
+      _transportError = nil
+      loggedControlEvents.removeAll()
+      return true
+    }
+    guard canConnect else { return }
     diagnose("connect")
     emitState(.connecting)
 
@@ -125,19 +144,28 @@ final class TermbridgeClient: NSObject {
         : DirectWebSocket(url: url, parameters: DirectWebSocket.parameters(
           fingerprint: settings.normalizedFingerprint, secure: true))
       task.onOpen = { [weak self, weak task] in
-        guard let self, let task, self.socket === task else { return }
+        guard let self, let task, self.isCurrentSocket(task) else { return }
         self.diagnose("websocket_open"); self.emitState(.authenticating)
       }
       task.onEvent = { [weak self, weak task] event, fields in
-        guard let self, let task, self.socket === task else { return }
+        guard let self, let task, self.isCurrentSocket(task) else { return }
         self.diagnose(event, fields)
       }
       task.onClose = { [weak self, weak task] code in
         guard let self, let task else { return }
         self.didClose(task, code: code, reason: nil)
       }
-      socketLock.withLock { socket = task }
-      task.resume(); receiveNext(from: task); startPingTimer(for: task)
+      let installed = socketLock.withLock { () -> Bool in
+        guard socket == nil, !closedByClient, !failureReported else { return false }
+        socket = task
+        return true
+      }
+      guard installed else {
+        task.cancel(with: .normalClosure, reason: nil)
+        return
+      }
+      startPingTimer(for: task)
+      task.resume(); receiveNext(from: task)
       return
     }
     let configuration = Self.sessionConfiguration(for: settings)
@@ -154,13 +182,39 @@ final class TermbridgeClient: NSObject {
     }
     let task = session.webSocketTask(with: request)
     task.maximumMessageSize = 2 * 1024 * 1024
-    socketLock.withLock {
+    let installed = socketLock.withLock { () -> Bool in
+      guard socket == nil, !closedByClient, !failureReported else { return false }
       urlSession = session
       socket = task
+      return true
     }
+    guard installed else {
+      task.cancel(with: .normalClosure, reason: nil)
+      session.invalidateAndCancel()
+      return
+    }
+    startPingTimer(for: task)
     task.resume()
     receiveNext(from: task)
+  }
+
+  /// Internal test seam for deterministic concurrent lifecycle tests with a mock `RelayWebSocket`.
+  func connectForTesting(task: RelayWebSocket) {
+    let installed = socketLock.withLock { () -> Bool in
+      guard socket == nil else { return false }
+      closedByClient = false
+      failureReported = false
+      _transportError = nil
+      loggedControlEvents.removeAll()
+      socket = task
+      return true
+    }
+    guard installed else { return }
+    diagnose("connect")
+    emitState(.connecting)
     startPingTimer(for: task)
+    task.resume()
+    receiveNext(from: task)
   }
 
   static func sessionConfiguration(for settings: ConnectionSettings) -> URLSessionConfiguration {
@@ -177,33 +231,37 @@ final class TermbridgeClient: NSObject {
     return configuration
   }
 
-  @discardableResult
-  private func teardownTransport(
+  /// Caller must hold `socketLock`. Atomically extracts all transport objects and nils
+  /// them out so no other thread can retain a DispatchSourceTimer / task while it is being torn down.
+  private func extractTransportLocked() -> TornDownTransport {
+    let tornDown = TornDownTransport(task: socket, session: urlSession, timer: pingTimer)
+    socket = nil
+    urlSession = nil
+    pingTimer = nil
+    awaitingPongSequence = 0
+    return tornDown
+  }
+
+  /// Must be called outside `socketLock` on the single extracted local snapshot.
+  private func cancelTransport(
+    _ tornDown: TornDownTransport,
     closeCode: URLSessionWebSocketTask.CloseCode?,
     reason: Data?
-  ) -> Bool {
-    let (task, session, timer) = socketLock.withLock { () -> (RelayWebSocket?, URLSession?, DispatchSourceTimer?) in
-      let currentTask = socket
-      let currentSession = urlSession
-      let currentTimer = pingTimer
-      socket = nil
-      urlSession = nil
-      pingTimer = nil
-      awaitingPongSequence = 0
-      return (currentTask, currentSession, currentTimer)
-    }
-    timer?.cancel()
+  ) {
+    tornDown.timer?.cancel()
     if let closeCode {
-      task?.cancel(with: closeCode, reason: reason)
+      tornDown.task?.cancel(with: closeCode, reason: reason)
     }
-    session?.invalidateAndCancel()
-    return task != nil
+    tornDown.session?.invalidateAndCancel()
   }
 
   func disconnect() {
-    closedByClient = true
-    let hadTask = teardownTransport(closeCode: .normalClosure, reason: nil)
-    if hadTask { diagnose("disconnect_requested") }
+    let tornDown = socketLock.withLock { () -> TornDownTransport in
+      closedByClient = true
+      return extractTransportLocked()
+    }
+    cancelTransport(tornDown, closeCode: .normalClosure, reason: nil)
+    if tornDown.task != nil { diagnose("disconnect_requested") }
   }
 
   @discardableResult
@@ -225,7 +283,7 @@ final class TermbridgeClient: NSObject {
 
   private func receiveNext(from task: RelayWebSocket) {
     task.receive { [weak self, weak task] result in
-      guard let self, let task, self.socket === task else { return }
+      guard let self, let task, self.isCurrentSocket(task) else { return }
       switch result {
       case .success(let message):
         self.socketLock.withLock {
@@ -233,12 +291,12 @@ final class TermbridgeClient: NSObject {
         }
         switch message {
         case .data(let data): self.handle(data, from: task)
-        case .string: self.fail("Relay sent a text frame")
-        @unknown default: self.fail("Relay sent an unknown WebSocket message")
+        case .string: self.fail("Relay sent a text frame", from: task)
+        @unknown default: self.fail("Relay sent an unknown WebSocket message", from: task)
         }
-        if self.socket === task { self.receiveNext(from: task) }
+        if self.isCurrentSocket(task) { self.receiveNext(from: task) }
       case .failure(let error):
-        self.fail(error)
+        self.fail(error, from: task)
       }
     }
   }
@@ -248,7 +306,7 @@ final class TermbridgeClient: NSObject {
     do {
       frame = try FrameCodec.decode(data)
     } catch {
-      fail("Protocol error: \(error.localizedDescription)")
+      fail("Protocol error: \(error.localizedDescription)", from: task)
       return
     }
     switch frame {
@@ -280,11 +338,11 @@ final class TermbridgeClient: NSObject {
 
   private func handleAuthentication(_ message: ControlMessage, task: RelayWebSocket) {
     if message.bool("required") == true && settings.secret.isEmpty {
-      fail("This relay requires its shared password")
+      fail("This relay requires its shared password", from: task)
       return
     }
     guard let nonce = message.string("nonce"), !nonce.isEmpty else {
-      fail("Relay sent an invalid authentication challenge")
+      fail("Relay sent an invalid authentication challenge", from: task)
       return
     }
     let response: Data
@@ -304,20 +362,20 @@ final class TermbridgeClient: NSObject {
         "clientInstanceId": .string(Self.clientInstanceId),
       ])
     } catch {
-      fail("Could not encode authentication")
+      fail("Could not encode authentication", from: task)
       return
     }
     task.send(.data(response)) { [weak self, weak task] error in
-      guard let self, let task, self.socket === task else { return }
+      guard let self, let task, self.isCurrentSocket(task) else { return }
       if let error {
-        self.fail(error)
+        self.fail(error, from: task)
         return
       }
       self.diagnose("auth_response_sent")
       task.send(.data(hello)) { [weak self, weak task] error in
-        guard let self, let task, self.socket === task else { return }
+        guard let self, let task, self.isCurrentSocket(task) else { return }
         if let error {
-          self.fail(error)
+          self.fail(error, from: task)
           return
         }
         self.diagnose("hello_sent")
@@ -331,8 +389,8 @@ final class TermbridgeClient: NSObject {
   private func send(_ data: Data) -> Bool {
     guard let task = socketLock.withLock({ socket }), task.state == .running else { return false }
     task.send(.data(data)) { [weak self, weak task] error in
-      guard let self, let task, self.socketLock.withLock({ self.socket === task }), let error else { return }
-      self.fail(error)
+      guard let self, let task, self.isCurrentSocket(task), let error else { return }
+      self.fail(error, from: task)
     }
     return true
   }
@@ -344,7 +402,7 @@ final class TermbridgeClient: NSObject {
     timer.setEventHandler { [weak self, weak task] in
       guard let self, let task else { return }
       let seq: UInt64? = self.socketLock.withLock {
-        guard self.socket === task else { return nil }
+        guard self.socket === task, !self.closedByClient, !self.failureReported else { return nil }
         self.pingSequence &+= 1
         if self.pingSequence == 0 { self.pingSequence = 1 }
         self.awaitingPongSequence = self.pingSequence
@@ -355,47 +413,76 @@ final class TermbridgeClient: NSObject {
       // when an upstream relay connection silently drops; enforce a bounded pong deadline.
       queue.asyncAfter(deadline: .now() + 15) { [weak self, weak task] in
         guard let self, let task else { return }
-        let timedOut = self.socketLock.withLock { self.socket === task && self.awaitingPongSequence == seq }
+        let timedOut = self.socketLock.withLock {
+          self.socket === task && !self.closedByClient && !self.failureReported && self.awaitingPongSequence == seq
+        }
         if timedOut {
           self.diagnose("ping_timeout")
-          self.fail("WebSocket heartbeat timed out")
+          self.fail("WebSocket heartbeat timed out", from: task)
         }
       }
       task.sendPing { [weak self, weak task] error in
         guard let self, let task else { return }
         let active = self.socketLock.withLock { () -> Bool in
-          guard self.socket === task else { return false }
+          guard self.socket === task, !self.closedByClient, !self.failureReported else { return false }
           if self.awaitingPongSequence == seq { self.awaitingPongSequence = 0 }
           return true
         }
         guard active, let error else { return }
-        self.fail(error)
+        self.fail(error, from: task)
       }
     }
-    socketLock.withLock { pingTimer = timer }
+    // Resume before publishing into `socketLock` so a concurrent `cancel()` can never
+    // release a suspended DispatchSourceTimer (libdispatch API MISUSE).
     timer.resume()
+    let (installed, previousTimer) = socketLock.withLock { () -> (Bool, DispatchSourceTimer?) in
+      guard socket === task, !closedByClient, !failureReported else { return (false, nil) }
+      let previous = pingTimer
+      pingTimer = timer
+      return (true, previous)
+    }
+    previousTimer?.cancel()
+    if !installed {
+      timer.cancel()
+    }
   }
 
-  private func fail(_ error: Error) {
-    guard !closedByClient, !failureReported else { return }
-    transportError = error as NSError
-    var fields = ["domain": (error as NSError).domain, "code": String((error as NSError).code)]
-    let currentSocket = socketLock.withLock { socket }
-    if let response = (currentSocket as? URLSessionWebSocketTask)?.response as? HTTPURLResponse { fields["httpStatus"] = String(response.statusCode) }
+  private func fail(_ error: Error, from task: RelayWebSocket? = nil) {
+    let nsError = error as NSError
+    let transition = socketLock.withLock { () -> (tornDown: TornDownTransport, httpStatus: Int?)? in
+      guard !closedByClient, !failureReported else { return nil }
+      if let task, socket !== task { return nil }
+      failureReported = true
+      _transportError = nsError
+      let httpStatus = ((socket as? URLSessionWebSocketTask)?.response as? HTTPURLResponse)?.statusCode
+      let tornDown = extractTransportLocked()
+      return (tornDown, httpStatus)
+    }
+    guard let transition else { return }
+    var fields = ["domain": nsError.domain, "code": String(nsError.code)]
+    if let httpStatus = transition.httpStatus { fields["httpStatus"] = String(httpStatus) }
     else if let status = DirectSocketError.httpStatus(of: error) { fields["httpStatus"] = String(status) }
     if let stage = DirectSocketError.stage(of: error) { fields["stage"] = stage }
-    if let underlying = (error as NSError).userInfo[NSUnderlyingErrorKey] as? NSError {
+    if let underlying = nsError.userInfo[NSUnderlyingErrorKey] as? NSError {
       fields["underlyingDomain"] = underlying.domain; fields["underlyingCode"] = String(underlying.code)
     }
     diagnose("transport_failed", fields)
-    fail(error.localizedDescription)
+    let message = error.localizedDescription
+    diagnose("failed", ["cause": Self.failureCategory(message)])
+    cancelTransport(transition.tornDown, closeCode: .protocolError, reason: Data(message.utf8.prefix(100)))
+    emitState(.failed(message))
   }
 
-  private func fail(_ message: String) {
-    guard !closedByClient, !failureReported else { return }
-    failureReported = true
+  private func fail(_ message: String, from task: RelayWebSocket? = nil) {
+    let tornDown = socketLock.withLock { () -> TornDownTransport? in
+      guard !closedByClient, !failureReported else { return nil }
+      if let task, socket !== task { return nil }
+      failureReported = true
+      return extractTransportLocked()
+    }
+    guard let tornDown else { return }
     diagnose("failed", ["cause": Self.failureCategory(message)])
-    teardownTransport(closeCode: .protocolError, reason: Data(message.utf8.prefix(100)))
+    cancelTransport(tornDown, closeCode: .protocolError, reason: Data(message.utf8.prefix(100)))
     emitState(.failed(message))
   }
 
@@ -462,22 +549,41 @@ extension TermbridgeClient {
   }
 
   private func didClose(_ task: RelayWebSocket, code closeCode: URLSessionWebSocketTask.CloseCode, reason: Data?) {
-    let matches = socketLock.withLock { socket === task }
-    guard matches else { return }
+    let transition = socketLock.withLock { () -> (tornDown: TornDownTransport, shouldEmitDisconnected: Bool)? in
+      guard socket === task else { return nil }
+      let shouldEmit = !closedByClient && !failureReported
+      let tornDown = extractTransportLocked()
+      return (tornDown, shouldEmit)
+    }
+    guard let transition else { return }
     diagnose("websocket_closed", ["closeCode": String(closeCode.rawValue),
       "cause": Self.failureCategory(reason.flatMap { String(data: $0, encoding: .utf8) } ?? "")])
-    teardownTransport(closeCode: nil, reason: nil)
-    if !closedByClient && !failureReported { emitState(.disconnected) }
+    cancelTransport(transition.tornDown, closeCode: nil, reason: nil)
+    if transition.shouldEmitDisconnected { emitState(.disconnected) }
   }
 
   private func handleTaskDidComplete(_ session: URLSession, task: URLSessionTask, error: Error?) {
-    let matches = socketLock.withLock { session === urlSession && (task as? URLSessionWebSocketTask) === socket }
-    guard matches else {
-      session.invalidateAndCancel()
+    let wsTask = task as? URLSessionWebSocketTask
+    if let error {
+      let shouldFail = socketLock.withLock {
+        session === urlSession && wsTask != nil && socket === wsTask && !closedByClient && !failureReported
+      }
+      if shouldFail, let wsTask {
+        fail(error, from: wsTask)
+      } else {
+        session.invalidateAndCancel()
+      }
       return
     }
-    if let error, !closedByClient { fail(error) }
-    else { teardownTransport(closeCode: nil, reason: nil) }
+    let tornDown = socketLock.withLock { () -> TornDownTransport? in
+      guard session === urlSession, wsTask != nil, socket === wsTask else { return nil }
+      return extractTransportLocked()
+    }
+    if let tornDown {
+      cancelTransport(tornDown, closeCode: nil, reason: nil)
+    } else {
+      session.invalidateAndCancel()
+    }
   }
 
   private func handleAuthChallenge(
@@ -499,7 +605,8 @@ extension TermbridgeClient {
     let certificateData = SecCertificateCopyData(certificate) as Data
     let actual = Data(SHA256.hash(data: certificateData))
     guard let expected = Data(hex: fingerprint), constantTimeEqual(actual, expected) else {
-      fail("TLS fingerprint mismatch")
+      let activeTask = socketLock.withLock { session === urlSession ? socket : nil }
+      fail("TLS fingerprint mismatch", from: activeTask)
       completionHandler(.cancelAuthenticationChallenge, nil)
       return
     }
