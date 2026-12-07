@@ -10,46 +10,53 @@ struct TerminalScreen: View {
   @State private var showsPhotos = false
   @State private var photos: [PhotosPickerItem] = []
 
+  private static let chromeColor = Color(red: 0.075, green: 0.091, blue: 0.080)
+
   var body: some View {
-    VStack(spacing: 0) {
-      ZStack(alignment: .top) {
-        TerminalWebView(controller: model.terminal)
-        if model.showsStatus {
-          Text(model.status)
-            .font(.caption.weight(.semibold))
-            .foregroundStyle(Color.white.opacity(0.76))
-            .padding(.horizontal, 12)
-            .padding(.vertical, 7)
-            .background(Color.black.opacity(0.68), in: Capsule())
-            .padding(.top, 10)
-            .transition(.opacity)
-        }
-      }
-      .background(Color(red: 0.051, green: 0.063, blue: 0.055))
+    ZStack {
+      Self.chromeColor
+        .ignoresSafeArea(.all, edges: .all)
 
-      attachmentStrip
-      composer
-
-      ScrollView(.horizontal, showsIndicators: false) {
-        HStack(spacing: 5) {
-          key("ESC", width: 38, action: model.sendEscape)
-          toggleKey("CTRL", width: 42, isOn: model.controlLatched, action: model.toggleControl)
-          toggleKey("SHIFT", width: 46, isOn: model.shiftLatched, action: model.toggleShift)
-          toggleKey("ALT", width: 36, isOn: model.altLatched, action: model.toggleAlt)
-          key("TAB", width: 38, action: model.sendTab)
-          key("↑", width: 30, isSymbol: true, action: model.sendUp)
-          key("↓", width: 30, isSymbol: true, action: model.sendDown)
-          key("←", width: 30, isSymbol: true, action: model.sendLeft)
-          key("→", width: 30, isSymbol: true, action: model.sendRight)
-          key("HOME", width: 44, action: model.sendHome)
-          key("END", width: 38, action: model.sendEnd)
-          key("COPY", width: 44, action: model.copySelection)
-          key("PASTE", width: 48, action: model.pasteClipboard)
+      VStack(spacing: 0) {
+        ZStack(alignment: .top) {
+          TerminalWebView(controller: model.terminal)
+          if model.showsStatus {
+            Text(model.status)
+              .font(.caption.weight(.semibold))
+              .foregroundStyle(Color.white.opacity(0.76))
+              .padding(.horizontal, 12)
+              .padding(.vertical, 7)
+              .background(Color.black.opacity(0.68), in: Capsule())
+              .padding(.top, 10)
+              .transition(.opacity)
+          }
         }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 5)
+        .background(Color(red: 0.051, green: 0.063, blue: 0.055))
+
+        attachmentStrip
+        composer
+
+        ScrollView(.horizontal, showsIndicators: false) {
+          HStack(spacing: 6) {
+            key("ESC", width: 50, action: model.sendEscape)
+            toggleKey("CTRL", width: 54, isOn: model.controlLatched, action: model.toggleControl)
+            toggleKey("SHIFT", width: 56, isOn: model.shiftLatched, action: model.toggleShift)
+            toggleKey("ALT", width: 48, isOn: model.altLatched, action: model.toggleAlt)
+            key("TAB", width: 50, action: model.sendTab)
+            key("↑", width: 38, isSymbol: true, action: model.sendUp)
+            key("↓", width: 38, isSymbol: true, action: model.sendDown)
+            key("←", width: 38, isSymbol: true, action: model.sendLeft)
+            key("→", width: 38, isSymbol: true, action: model.sendRight)
+            key("HOME", width: 54, action: model.sendHome)
+            key("END", width: 48, action: model.sendEnd)
+            key("COPY", width: 54, action: model.copySelection)
+            key("PASTE", width: 58, action: model.pasteClipboard)
+          }
+          .padding(.horizontal, 8)
+          .padding(.vertical, 6)
+        }
+        .background(Self.chromeColor)
       }
-      .background(Color(red: 0.075, green: 0.091, blue: 0.080))
     }
     .navigationTitle(model.title)
     .navigationBarTitleDisplayMode(.inline)
@@ -220,17 +227,13 @@ struct TerminalScreen: View {
     isSymbol: Bool = false,
     action: @escaping () -> Void
   ) -> some View {
-    Button(title, action: action)
-      .font(.system(size: isSymbol ? 13 : 11, weight: .semibold))
-      .foregroundStyle(Color.white.opacity(0.82))
-      .frame(width: width, height: 29)
-      .background(
-        Color.white.opacity(0.085), in: RoundedRectangle(cornerRadius: 7, style: .continuous)
-      )
-      .overlay(
-        RoundedRectangle(cornerRadius: 7, style: .continuous)
-          .stroke(Color.white.opacity(0.08), lineWidth: 0.5)
-      )
+    let shape = RoundedRectangle(cornerRadius: 8.5, style: .continuous)
+    return Button(title, action: action)
+      .font(.system(size: isSymbol ? 14 : 12, weight: .semibold))
+      .foregroundStyle(Color.white.opacity(0.84))
+      .frame(width: width, height: 34)
+      .background(Color.white.opacity(0.085), in: shape)
+      .overlay(shape.stroke(Color.white.opacity(0.08), lineWidth: 0.5))
   }
 
   private func toggleKey(
@@ -239,19 +242,19 @@ struct TerminalScreen: View {
     isOn: Bool,
     action: @escaping () -> Void
   ) -> some View {
-    let shape = RoundedRectangle(cornerRadius: 7, style: .continuous)
+    let shape = RoundedRectangle(cornerRadius: 8.5, style: .continuous)
     let foreground: Color = isOn
       ? Color(red: 0.72, green: 0.90, blue: 1.0)
-      : Color.white.opacity(0.76)
+      : Color.white.opacity(0.78)
     let background: Color = isOn ? Color.blue.opacity(0.32) : Color.white.opacity(0.085)
     let border: Color = isOn ? Color.blue.opacity(0.72) : Color.white.opacity(0.08)
     let lineWidth: CGFloat = isOn ? 1 : 0.5
     let traits: AccessibilityTraits = isOn ? .isSelected : []
 
     return Button(title, action: action)
-      .font(.system(size: 11, weight: .semibold))
+      .font(.system(size: 12, weight: .semibold))
       .foregroundStyle(foreground)
-      .frame(width: width, height: 29)
+      .frame(width: width, height: 34)
       .background(background, in: shape)
       .overlay(shape.stroke(border, lineWidth: lineWidth))
       .accessibilityAddTraits(traits)

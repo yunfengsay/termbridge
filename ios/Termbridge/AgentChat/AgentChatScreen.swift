@@ -19,7 +19,7 @@ struct SessionScreen: View {
   }
 
   var body: some View {
-    VStack(spacing: 0) {
+    Group {
       if chatMode {
         AgentChatScreen(model: chat, title: route.displayName) {
           chatMode = false
