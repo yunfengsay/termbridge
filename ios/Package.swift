@@ -24,6 +24,10 @@ let package = Package(
             ],
             sources: [
                 "Models/SessionInfo.swift",
+                "Models/ThemePreference.swift",
+                "Models/BrainTimelineState.swift",
+                "Models/MarkdownBlocks.swift",
+                "Models/SelectedAssetStore.swift",
                 "AgentChat/AgentChatState.swift",
                 "Models/AppNavigation.swift",
                 "Models/AgentCompletionTracker.swift",
@@ -35,6 +39,7 @@ let package = Package(
                 "Review/ReviewSyntaxHighlighter.swift",
                 "Protocol/FrameCodec.swift",
                 "Protocol/MessagePack.swift",
+                "Security/ArtifactCrypto.swift",
                 "Security/ConnectionSettings.swift",
                 "Security/PairingCode.swift",
                 "Security/HMACHelper.swift"

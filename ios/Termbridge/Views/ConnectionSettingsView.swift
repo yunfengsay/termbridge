@@ -3,6 +3,7 @@ import SwiftUI
 struct ConnectionSettingsView: View {
   @Environment(\.dismiss) private var dismiss
   @AppStorage(SessionUIPreference.defaultsKey) private var sessionUI = SessionUIPreference.auto.rawValue
+  @AppStorage(ThemePreference.defaultsKey) private var themePreference = ThemePreference.system.rawValue
   @State private var profileID: UUID
   @State private var relayURL: String
   @State private var hostID: String
@@ -46,6 +47,12 @@ struct ConnectionSettingsView: View {
     NavigationStack {
       Form {
         Section {
+          Picker("外观", selection: $themePreference) {
+            ForEach(ThemePreference.allCases) { mode in
+              Text(mode.title).tag(mode.rawValue)
+            }
+          }
+          .accessibilityIdentifier("appearance-theme-preference")
           Picker("默认会话视图", selection: $sessionUI) {
             ForEach(SessionUIPreference.allCases) { preference in
               Text(preference.title).tag(preference.rawValue)

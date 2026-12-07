@@ -34,7 +34,12 @@ final class SessionListViewModel: ObservableObject {
   }
 
   var isConnected: Bool { connectionState == .connected }
-  var activeCount: Int { sessions.filter { $0.isWorking || $0.isActive }.count }
+  var attentionCount: Int { sessions.filter(\.needsAttention).count }
+  var activeCount: Int { sessions.filter(\.isActiveOrAttention).count }
+
+  func visibleSessions(activeOnly: Bool) -> [SessionInfo] {
+    activeOnly ? sessions.filter(\.isActiveOrAttention) : sessions
+  }
 
   func start() {
     guard !started else { return }
@@ -112,6 +117,7 @@ final class SessionListViewModel: ObservableObject {
     let next = TermbridgeClient(
       settings: activeProfile,
       listener: self,
+      acceptsPeerTools: true,
       quietDiagnostics: consecutiveReconnectFailures > 0
     )
     client = next
@@ -144,12 +150,53 @@ final class SessionListViewModel: ObservableObject {
     return !fatalWords.contains { message.localizedCaseInsensitiveContains($0) }
   }
 
-  private func rejectToolRequest(_ message: ControlMessage) {
-    guard let id = message.string("id") else { return }
-    client?.sendControl([
-      "t": .string("tool_response"), "id": .string(id), "ok": .bool(false),
-      "error": .string("The iOS viewer does not expose peer tools"),
-    ])
+  private func handleToolRequest(_ message: ControlMessage) {
+    guard let id = message.string("id"), !id.isEmpty else { return }
+    let op = message.string("op") ?? ""
+    let args = message.fields["args"]?.mapValue ?? [:]
+    switch op {
+    case "phone.asset.read":
+      do {
+        let data = try IOSSelectedAssetStore.shared.readChunk(args: args)
+        client?.sendControl([
+          "t": .string("tool_response"),
+          "id": .string(id),
+          "ok": .bool(true),
+          "data": .map(data),
+        ])
+      } catch {
+        client?.sendControl([
+          "t": .string("tool_response"),
+          "id": .string(id),
+          "ok": .bool(false),
+          "error": .string(error.localizedDescription),
+        ])
+      }
+    case "phone.asset.delete":
+      do {
+        let data = try IOSSelectedAssetStore.shared.delete(args: args)
+        client?.sendControl([
+          "t": .string("tool_response"),
+          "id": .string(id),
+          "ok": .bool(true),
+          "data": .map(data),
+        ])
+      } catch {
+        client?.sendControl([
+          "t": .string("tool_response"),
+          "id": .string(id),
+          "ok": .bool(false),
+          "error": .string(error.localizedDescription),
+        ])
+      }
+    default:
+      client?.sendControl([
+        "t": .string("tool_response"),
+        "id": .string(id),
+        "ok": .bool(false),
+        "error": .string("The iOS peer only supports explicitly selected assets (\(op) is not enabled)"),
+      ])
+    }
   }
 }
 
@@ -170,6 +217,14 @@ extension SessionListViewModel: TermbridgeClientListener {
     Task { @MainActor in
       guard self.client === client else { return }
       client.sendControl(["t": .string("session_list")])
+      client.sendControl([
+        "t": .string("peer_register"),
+        "deviceId": .string(IOSDeviceIdentity.deviceID()),
+        "platform": .string("ios"),
+        "name": .string(UIDevice.current.name),
+        "role": .string("manager"),
+        "capabilities": .array([.string("phone.asset.read.e2ee")]),
+      ])
       client.sendControl(["t": .string(RemoteDesktopProtocol.subscribe), "deviceId": .string(UIDevice.current.identifierForVendor?.uuidString ?? activeProfile.profileID.uuidString), "foreground": .bool(true)])
       client.sendControl(["t": .string("agents")])
     }
@@ -198,18 +253,7 @@ extension SessionListViewModel: TermbridgeClientListener {
         for completed in completionTracker.update(next) {
           NotificationCoordinator.shared.notifyCompletion(completed, profile: activeProfile)
         }
-        sessions = next.sorted { lhs, rhs in
-          let lhsBlank = lhs.workspace?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true
-          let rhsBlank = rhs.workspace?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true
-          if lhsBlank != rhsBlank { return !lhsBlank }
-          let wsCmp = (lhs.workspace ?? "").localizedStandardCompare(rhs.workspace ?? "")
-          if wsCmp != .orderedSame { return wsCmp == .orderedAscending }
-          if lhs.isHerdr != rhs.isHerdr { return lhs.isHerdr }
-          if lhsBlank && lhs.createdAtMilliseconds != rhs.createdAtMilliseconds {
-            return lhs.createdAtMilliseconds < rhs.createdAtMilliseconds
-          }
-          return lhs.sessionID.localizedStandardCompare(rhs.sessionID) == .orderedAscending
-        }
+        sessions = SessionInfo.prioritized(next)
         schedulePoll()
       case "agents_result": agents = Array(Set(message.strings("names"))).sorted()
       case "error":
@@ -217,7 +261,7 @@ extension SessionListViewModel: TermbridgeClientListener {
         client.disconnect()
         self.client = nil
         scheduleReconnect(for: detail)
-      case "tool_request": rejectToolRequest(message)
+      case "tool_request": handleToolRequest(message)
       default: break
       }
     }

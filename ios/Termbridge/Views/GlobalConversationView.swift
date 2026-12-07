@@ -1,55 +1,79 @@
+import PhotosUI
 import SwiftUI
+import UIKit
+import UniformTypeIdentifiers
 
 struct GlobalConversationView: View {
   @StateObject private var model = GlobalConversationViewModel()
   @State private var showClearConfirmation = false
-  let openTask: (BrainTaskInfo) -> Void
+  @State private var showCancelConfirmation = false
+  @State private var showPhotosPicker = false
+  @State private var showFileImporter = false
+  @State private var selectedPhotos: [PhotosPickerItem] = []
+  @State private var expandedToolCards: Set<String> = []
+  @State private var expandedExecutions: Set<String> = []
+  @State private var hasRenderedOnce = false
+  @State private var lastTimelineID: String?
+
+  let openSession: (String, String, String) -> Void
 
   var body: some View {
     VStack(spacing: 0) {
       connectionBar
       ScrollViewReader { proxy in
         ScrollView {
-          LazyVStack(spacing: 14) {
-            if model.messages.isEmpty && !model.isLoading {
+          LazyVStack(spacing: 12) {
+            if model.timelineItems.isEmpty && !model.isLoading {
               ContentUnavailableView(
-                "Start a global conversation", systemImage: "sparkles",
-                description: Text("Tell Brain what you want to do. It will answer or delegate when execution is needed."))
-              .padding(.top, 72)
+                "开始 Global 对话",
+                systemImage: "sparkles",
+                description: nil
+              )
+              .padding(.top, 84)
             }
-            ForEach(model.messages) { message in
-              BrainMessageBubble(message: message)
-                .id("message:\(message.id)")
-            }
-            ForEach(model.tasks) { task in
-              BrainTaskCard(task: task) { openTask(task) }
-                .id("task:\(task.id)")
-            }
-            ForEach(model.deliverables) { deliverable in
-              BrainDeliverableCard(deliverable: deliverable)
-                .id("deliverable:\(deliverable.id)")
-            }
-            ForEach(executionTraces) { trace in
-              ExecutionForkCard(trace: trace)
-                .id("execution:\(trace.id)")
+            ForEach(model.timelineItems) { item in
+              timelineRow(for: item)
+                .id(item.stableID)
             }
           }
-          .padding(20)
+          .padding(.horizontal, 16)
+          .padding(.vertical, 14)
         }
-        .onChange(of: model.messages.count) { _, _ in
-          if let last = model.messages.last { proxy.scrollTo("message:\(last.id)", anchor: .bottom) }
+        .scrollDismissesKeyboard(.interactively)
+        .onChange(of: model.timelineItems.last?.stableID) { _, nextID in
+          let shouldScroll = BrainTimelineState.shouldFollowLatestTimelineItem(
+            firstRender: !hasRenderedOnce,
+            wasAtBottom: true,
+            previousLastID: lastTimelineID,
+            nextLastID: nextID
+          )
+          hasRenderedOnce = true
+          lastTimelineID = nextID
+          if shouldScroll, let nextID {
+            withAnimation(.easeOut(duration: 0.18)) {
+              proxy.scrollTo(nextID, anchor: .bottom)
+            }
+          }
+        }
+        .onChange(of: model.messages.last?.text.count ?? 0) { _, _ in
+          if let lastID = model.timelineItems.last?.stableID {
+            proxy.scrollTo(lastID, anchor: .bottom)
+          }
         }
       }
+      attachmentStrip
       composer
     }
     .background(Color(.systemGroupedBackground))
     .navigationTitle("Global")
+    .navigationBarTitleDisplayMode(.inline)
     .toolbar {
       ToolbarItemGroup(placement: .topBarTrailing) {
-        Button("New conversation", systemImage: "plus", action: model.newConversation)
-        Menu("History", systemImage: "clock.arrow.circlepath") {
+        Button("新对话", systemImage: "plus", action: model.newConversation)
+          .disabled(!model.isConnected || model.isGenerating)
+        Menu("历史", systemImage: "clock.arrow.circlepath") {
           if model.history.isEmpty {
-            Text("No previous conversations")
+            Text("暂无历史对话")
           } else {
             ForEach(model.history) { conversation in
               Button {
@@ -61,174 +85,630 @@ struct GlobalConversationView: View {
             }
           }
         }
-        Menu("Tools", systemImage: "point.3.connected.trianglepath.dotted") {
-          if model.toolCatalog.isEmpty {
-            Text("Tool catalog unavailable")
-          } else {
-            ForEach(model.toolCatalog) { tool in
-              VStack(alignment: .leading) {
-                Text(tool.label)
-                Text("\(tool.execution) · \(tool.category)")
+        Menu("更多", systemImage: "ellipsis.circle") {
+          if model.supportsSilentWorkflow {
+            Picker("执行档位", selection: $model.modelTier) {
+              Text("标准思考").tag(BrainModelTier.advanced)
+              Text("深度分析").tag(BrainModelTier.deep)
+            }
+            Divider()
+          }
+          if !model.toolCatalog.isEmpty {
+            Menu("可用工具 (\(model.toolCatalog.count))") {
+              ForEach(model.toolCatalog) { tool in
+                Text("\(tool.label) · \(tool.category)")
               }
             }
+            Divider()
           }
-        }
-        Menu("More", systemImage: "ellipsis.circle") {
-          Button("Refresh", systemImage: "arrow.clockwise", action: model.refresh)
-          Button("Clear all conversations", systemImage: "trash", role: .destructive) {
+          Button("刷新", systemImage: "arrow.clockwise", action: model.refresh)
+          Button("清空全部历史", systemImage: "trash", role: .destructive) {
             showClearConfirmation = true
           }
+          .disabled(model.isGenerating)
         }
       }
     }
+    .photosPicker(
+      isPresented: $showPhotosPicker,
+      selection: $selectedPhotos,
+      maxSelectionCount: max(1, IOSSelectedAssetStore.maxItems - model.pendingImages.count),
+      matching: .images
+    )
+    .onChange(of: selectedPhotos) { _, items in
+      guard !items.isEmpty else { return }
+      model.addPhotos(items)
+      selectedPhotos = []
+    }
+    .fileImporter(
+      isPresented: $showFileImporter,
+      allowedContentTypes: [.image],
+      allowsMultipleSelection: true
+    ) { result in
+      switch result {
+      case .success(let urls): model.addImageFiles(urls)
+      case .failure(let error): model.attachmentError = error.localizedDescription
+      }
+    }
     .confirmationDialog(
-      "Clear Global history?",
+      "清空全部 Global 历史？",
       isPresented: $showClearConfirmation,
       titleVisibility: .visible
     ) {
-      Button("Clear", role: .destructive, action: model.clearConversation)
+      Button("清空", role: .destructive, action: model.clearConversation)
     } message: {
-      Text("The current conversation and every archived conversation will be permanently removed.")
+      Text("当前对话及全部已归档对话将被永久删除。")
+    }
+    .confirmationDialog(
+      "停止当前生成？",
+      isPresented: $showCancelConfirmation,
+      titleVisibility: .visible
+    ) {
+      Button("停止生成", role: .destructive, action: model.cancelActiveGeneration)
+    } message: {
+      Text("将中止当前 Global 编排；已派发的终端 Agent 需单独停止。")
+    }
+    .alert(
+      "附件",
+      isPresented: Binding(
+        get: { model.attachmentError != nil },
+        set: { if !$0 { model.attachmentError = nil } }
+      )
+    ) {
+      Button("好", role: .cancel) { model.attachmentError = nil }
+    } message: {
+      Text(model.attachmentError ?? "")
     }
     .onAppear { model.start() }
     .onDisappear { model.stop() }
   }
 
-  private var executionTraces: [ExecutionForkTrace] {
-    Dictionary(grouping: model.executionEvents, by: \.forkID).values.compactMap(ExecutionForkTrace.init(events:))
-      .sorted { $0.startedAtMilliseconds < $1.startedAtMilliseconds }
+  @ViewBuilder
+  private func timelineRow(for item: BrainTimelineItem) -> some View {
+    switch item {
+    case .message(let message):
+      BrainMessageBubble(message: message)
+    case .task(let task):
+      BrainTaskCard(task: task) {
+        if let sessionID = task.sessionID {
+          openSession(sessionID, task.agent, "pty")
+        }
+      }
+    case .toolResult(let result):
+      let cardKey = String(result.id.split(separator: "..", maxSplits: 1).first ?? Substring(result.id))
+      BrainToolResultCard(
+        result: result,
+        isExpanded: expandedToolCards.contains(cardKey),
+        toggleExpand: {
+          if expandedToolCards.contains(cardKey) {
+            expandedToolCards.remove(cardKey)
+          } else {
+            expandedToolCards.insert(cardKey)
+          }
+        },
+        openItem: { row in
+          if let sessionID = row.sessionID {
+            openSession(sessionID, row.title, row.source ?? "herdr")
+          }
+        }
+      )
+    case .deliverable(let deliverable):
+      BrainDeliverableCard(deliverable: deliverable)
+    case .execution(let trace):
+      let isExpanded = trace.isActive || expandedExecutions.contains(trace.forkID)
+      ExecutionForkCard(
+        trace: trace,
+        isExpanded: isExpanded,
+        toggleExpand: {
+          if expandedExecutions.contains(trace.forkID) {
+            expandedExecutions.remove(trace.forkID)
+          } else {
+            expandedExecutions.insert(trace.forkID)
+          }
+        }
+      )
+    }
   }
 
   private var connectionBar: some View {
     HStack(spacing: 8) {
-      Circle().fill(model.isConnected ? Color.green : Color.secondary).frame(width: 8, height: 8)
-      Text(model.connectionLabel).font(.caption.weight(.semibold)).lineLimit(1)
+      Circle()
+        .fill(model.isConnected ? Color.blue : Color.secondary)
+        .frame(width: 7, height: 7)
+      Text(model.connectionLabel)
+        .font(.caption.weight(.medium))
+        .lineLimit(1)
       Spacer()
-      if model.isLoading { ProgressView().controlSize(.small) }
+      if model.isLoading || model.isPreparingAttachments {
+        ProgressView().controlSize(.small)
+      }
     }
     .foregroundStyle(.secondary)
-    .padding(.horizontal, 20).padding(.vertical, 5)
-    .background(.ultraThinMaterial)
+    .padding(.horizontal, 16)
+    .padding(.vertical, 6)
+    .background(.bar)
+  }
+
+  @ViewBuilder
+  private var attachmentStrip: some View {
+    if !model.pendingImages.isEmpty {
+      ScrollView(.horizontal, showsIndicators: false) {
+        HStack(spacing: 10) {
+          ForEach(model.pendingImages) { item in
+            ZStack(alignment: .topTrailing) {
+              if let uiImage = item.thumbnail {
+                Image(uiImage: uiImage)
+                  .resizable()
+                  .scaledToFill()
+                  .frame(width: 58, height: 58)
+                  .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+              } else {
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                  .fill(Color(.tertiarySystemGroupedBackground))
+                  .frame(width: 58, height: 58)
+                  .overlay(Image(systemName: "photo").foregroundStyle(.secondary))
+              }
+              Button {
+                model.removePendingImage(item.id)
+              } label: {
+                Image(systemName: "xmark.circle.fill")
+                  .font(.system(size: 18))
+                  .symbolRenderingMode(.palette)
+                  .foregroundStyle(.white, .black.opacity(0.7))
+              }
+              .offset(x: 5, y: -5)
+              .accessibilityLabel("移除 \(item.name)")
+            }
+            .padding(.top, 6)
+          }
+        }
+        .padding(.horizontal, 16)
+        .padding(.bottom, 6)
+      }
+      .background(.bar)
+    }
   }
 
   private var composer: some View {
-    VStack(spacing: 8) {
+    VStack(spacing: 6) {
       if let status = model.composerStatus {
         HStack {
           Spacer()
-          Text(status).font(.caption).foregroundStyle(.secondary)
+          Text(status).font(.caption2).foregroundStyle(.secondary)
         }
       }
-      HStack(alignment: .bottom, spacing: 10) {
-        TextField("Ask every Mac agent…", text: $model.draft, axis: .vertical)
-          .lineLimit(1...6).textFieldStyle(.plain).padding(12)
-          .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14))
+      HStack(alignment: .bottom, spacing: 8) {
+        Menu {
+          Button("照片图库", systemImage: "photo") { showPhotosPicker = true }
+          Button("图片文件", systemImage: "doc") { showFileImporter = true }
+          Button("粘贴图片", systemImage: "doc.on.clipboard", action: model.pasteImageFromClipboard)
+        } label: {
+          Image(systemName: "paperclip")
+            .font(.system(size: 19, weight: .medium))
+            .foregroundStyle(.secondary)
+            .frame(width: 36, height: 36)
+        }
+        .disabled(model.pendingImages.count >= IOSSelectedAssetStore.maxItems || model.isGenerating)
+        .accessibilityLabel("添加图片")
+
+        TextField("向 Global 提问或派发任务…", text: $model.draft, axis: .vertical)
+          .lineLimit(1...6)
+          .textFieldStyle(.plain)
+          .padding(.horizontal, 12)
+          .padding(.vertical, 10)
+          .background(
+            Color(.secondarySystemGroupedBackground),
+            in: RoundedRectangle(cornerRadius: 14, style: .continuous)
+          )
           .onSubmit(model.send)
-        Button("Send", systemImage: "arrow.up.circle.fill", action: model.send)
-          .labelStyle(.iconOnly).font(.system(size: 34)).disabled(!model.canSend)
+
+        if model.activeCancellableRequestID != nil {
+          Button {
+            showCancelConfirmation = true
+          } label: {
+            Image(systemName: "stop.circle.fill")
+              .font(.system(size: 32))
+              .foregroundStyle(Color.red)
+          }
+          .disabled(model.isCancelling)
+          .accessibilityLabel("停止生成")
+          .accessibilityIdentifier("global-stop-generation")
+        } else {
+          Button(action: model.send) {
+            Image(systemName: "arrow.up.circle.fill")
+              .font(.system(size: 32))
+          }
+          .disabled(!model.canSend)
+          .accessibilityLabel("发送")
+          .accessibilityIdentifier("global-send")
+        }
       }
     }
-    .padding(.horizontal, 16).padding(.vertical, 10)
+    .padding(.horizontal, 14)
+    .padding(.vertical, 10)
     .background(.bar)
   }
 }
 
-private struct ExecutionForkTrace: Identifiable {
-  let id: String
-  let model: String
-  let phase: String
-  let startedAtMilliseconds: Double
-  let tools: [ExecutionForkEventInfo]
+private struct BrainMessageBubble: View {
+  let message: BrainMessageInfo
 
-  init?(events: [ExecutionForkEventInfo]) {
-    let ordered = events.sorted { $0.createdAtMilliseconds < $1.createdAtMilliseconds }
-    guard let first = ordered.first, let last = ordered.last else { return nil }
-    id = first.forkID
-    model = ordered.compactMap(\.model).last ?? "qwen3.8-flash"
-    phase = ordered.last { ["fork_completed", "fork_failed", "fork_cancelled"].contains($0.phase) }?.phase ?? last.phase
-    startedAtMilliseconds = first.createdAtMilliseconds
-    tools = Dictionary(grouping: ordered.filter { $0.callID != nil }, by: { $0.callID ?? "" })
-      .values.compactMap { $0.last }.sorted { $0.createdAtMilliseconds < $1.createdAtMilliseconds }
+  private var isUser: Bool { message.role == "user" }
+  private var isStreaming: Bool { message.voiceStatus == "streaming" }
+
+  var body: some View {
+    HStack {
+      if isUser { Spacer(minLength: 44) }
+      VStack(alignment: .leading, spacing: 6) {
+        if let status = message.voiceStatus, status != "completed" {
+          HStack(spacing: 6) {
+            if isStreaming {
+              ProgressView().controlSize(.mini)
+            }
+            Text(status == "interrupted" ? "已打断" : "正在输出")
+              .font(.caption2.weight(.medium))
+              .foregroundStyle(.secondary)
+          }
+        }
+        if isUser {
+          Text(message.text)
+            .textSelection(.enabled)
+        } else {
+          MarkdownMessageContent(text: message.text)
+        }
+      }
+      .padding(.horizontal, 14)
+      .padding(.vertical, 11)
+      .background(
+        isUser ? Color.accentColor.opacity(0.18) : Color(.secondarySystemGroupedBackground),
+        in: RoundedRectangle(cornerRadius: 16, style: .continuous)
+      )
+      if !isUser { Spacer(minLength: 32) }
+    }
+  }
+}
+
+struct MarkdownMessageContent: View {
+  let text: String
+
+  private var blocks: [MarkdownBlock] { MarkdownBlockParser.parse(text) }
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 8) {
+      ForEach(blocks) { block in
+        switch block {
+        case .heading(let level, let content, _):
+          inlineText(content)
+            .font(level <= 2 ? .headline : .subheadline.weight(.semibold))
+            .textSelection(.enabled)
+        case .codeBlock(let language, let code, _):
+          MarkdownCodeBlockView(language: language, code: code)
+        case .quote(let content, _):
+          HStack(alignment: .top, spacing: 8) {
+            Rectangle()
+              .fill(Color.secondary.opacity(0.4))
+              .frame(width: 2.5)
+            inlineText(content)
+              .font(.callout)
+              .foregroundStyle(.secondary)
+              .textSelection(.enabled)
+          }
+        case .listItem(let marker, let content, _):
+          HStack(alignment: .firstTextBaseline, spacing: 6) {
+            Text(marker)
+              .font(.callout.weight(.semibold))
+              .foregroundStyle(.secondary)
+            inlineText(content)
+              .textSelection(.enabled)
+          }
+        case .paragraph(let content, _):
+          inlineText(content)
+            .textSelection(.enabled)
+        }
+      }
+    }
+  }
+
+  private func inlineText(_ value: String) -> Text {
+    let options = AttributedString.MarkdownParsingOptions(
+      interpretedSyntax: .inlineOnlyPreservingWhitespace
+    )
+    if let attributed = try? AttributedString(markdown: value, options: options) {
+      return Text(attributed)
+    }
+    return Text(value)
+  }
+}
+
+private struct MarkdownCodeBlockView: View {
+  let language: String?
+  let code: String
+  @State private var copied = false
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 6) {
+      HStack {
+        Text(language?.isEmpty == false ? language! : "code")
+          .font(.caption2.monospaced())
+          .foregroundStyle(.secondary)
+        Spacer()
+        Button {
+          UIPasteboard.general.string = code
+          copied = true
+          DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { copied = false }
+        } label: {
+          Label(copied ? "已复制" : "复制", systemImage: copied ? "checkmark" : "doc.on.doc")
+            .font(.caption2)
+            .foregroundStyle(.secondary)
+        }
+        .buttonStyle(.plain)
+      }
+      ScrollView(.horizontal, showsIndicators: false) {
+        Text(code)
+          .font(.system(.caption, design: .monospaced))
+          .textSelection(.enabled)
+          .frame(maxWidth: .infinity, alignment: .leading)
+      }
+    }
+    .padding(10)
+    .background(
+      Color(.tertiarySystemGroupedBackground),
+      in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+    )
+  }
+}
+
+private struct BrainToolResultCard: View {
+  let result: BrainToolResultInfo
+  let isExpanded: Bool
+  let toggleExpand: () -> Void
+  let openItem: (VoiceToolViewItemInfo) -> Void
+
+  var body: some View {
+    let display = BrainTimelineState.visibleToolRows(for: result.view, expanded: isExpanded)
+    VStack(alignment: .leading, spacing: 8) {
+      Button(action: toggleExpand) {
+        HStack(spacing: 8) {
+          Image(systemName: iconName)
+            .font(.caption.weight(.semibold))
+            .foregroundStyle(.secondary)
+          Text(result.view.title)
+            .font(.footnote.weight(.semibold))
+            .foregroundStyle(.primary)
+            .lineLimit(1)
+          Spacer(minLength: 4)
+          if result.view.items.count > BrainTimelineState.maxCollapsedToolRows {
+            Text("\(result.view.items.count)")
+              .font(.caption2.monospacedDigit())
+              .foregroundStyle(.secondary)
+            Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
+              .font(.caption2)
+              .foregroundStyle(.tertiary)
+          }
+        }
+        .contentShape(Rectangle())
+      }
+      .buttonStyle(.plain)
+
+      if !display.rows.isEmpty {
+        VStack(alignment: .leading, spacing: 6) {
+          ForEach(display.rows) { row in
+            if row.isOpenable {
+              Button { openItem(row) } label: {
+                toolRowContent(row, openable: true)
+              }
+              .buttonStyle(.plain)
+            } else {
+              toolRowContent(row, openable: false)
+            }
+          }
+        }
+      }
+
+      if display.hiddenCount > 0 {
+        Button(action: toggleExpand) {
+          Text("展开其余 \(display.hiddenCount) 项")
+            .font(.caption2.weight(.medium))
+            .foregroundStyle(Color.accentColor)
+        }
+        .buttonStyle(.plain)
+      }
+    }
+    .padding(12)
+    .background(
+      Color(.secondarySystemGroupedBackground),
+      in: RoundedRectangle(cornerRadius: 14, style: .continuous)
+    )
+  }
+
+  private func toolRowContent(_ row: VoiceToolViewItemInfo, openable: Bool) -> some View {
+    HStack(alignment: .firstTextBaseline, spacing: 8) {
+      VStack(alignment: .leading, spacing: 2) {
+        HStack(spacing: 6) {
+          Text(row.title)
+            .font(.caption.weight(.medium))
+            .foregroundStyle(.primary)
+            .lineLimit(1)
+          if let status = row.status, !status.isEmpty {
+            Text(status)
+              .font(.system(size: 10, weight: .semibold, design: .monospaced))
+              .foregroundStyle(statusColor(status))
+          }
+        }
+        if let detail = row.detail ?? row.subtitle, !detail.isEmpty {
+          Text(detail)
+            .font(.caption2)
+            .foregroundStyle(.secondary)
+            .lineLimit(2)
+        }
+      }
+      Spacer(minLength: 4)
+      if openable {
+        Image(systemName: "chevron.right")
+          .font(.caption2)
+          .foregroundStyle(.tertiary)
+      }
+    }
+  }
+
+  private var iconName: String {
+    switch result.view.kind {
+    case "agent_list", "agent": return "terminal"
+    case "completion_list": return "checkmark.circle"
+    case "task_list": return "list.bullet"
+    default: return "wrench.and.screwdriver"
+    }
+  }
+
+  private func statusColor(_ status: String) -> Color {
+    let lowered = status.lowercased()
+    if ["failed", "error", "blocked", "waiting_approval", "waiting"].contains(lowered) {
+      return .red
+    }
+    if ["working", "running", "active", "dispatched"].contains(lowered) {
+      return .blue
+    }
+    return .secondary
   }
 }
 
 private struct ExecutionForkCard: View {
-  let trace: ExecutionForkTrace
+  let trace: BrainExecutionTrace
+  let isExpanded: Bool
+  let toggleExpand: () -> Void
+
   var body: some View {
-    VStack(alignment: .leading, spacing: 7) {
-      HStack {
-        ProgressView().controlSize(.small).opacity(isActive ? 1 : 0)
-        Text(trace.model).font(.subheadline.weight(.semibold))
-        Spacer()
-        Text(status).font(.caption.weight(.semibold)).foregroundStyle(isFailed ? .red : .secondary)
+    VStack(alignment: .leading, spacing: 8) {
+      Button(action: toggleExpand) {
+        HStack(spacing: 8) {
+          if trace.isActive {
+            ProgressView().controlSize(.mini)
+          } else {
+            Image(systemName: trace.isFailed ? "exclamationmark.circle.fill" : trace.isCancelled ? "stop.circle" : "checkmark.circle.fill")
+              .font(.caption)
+              .foregroundStyle(trace.isFailed ? Color.red : Color.secondary)
+          }
+          Text(headerSummary)
+            .font(.caption.weight(.semibold))
+            .foregroundStyle(.primary)
+            .lineLimit(1)
+          Spacer(minLength: 4)
+          Text(trace.statusLabel)
+            .font(.caption2.weight(.semibold))
+            .foregroundStyle(trace.isFailed ? Color.red : trace.isActive ? Color.blue : Color.secondary)
+          if !trace.tools.isEmpty && !trace.isActive {
+            Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
+              .font(.caption2)
+              .foregroundStyle(.tertiary)
+          }
+        }
+        .contentShape(Rectangle())
       }
-      if trace.tools.isEmpty {
-        Text(isActive ? "Analyzing context…" : "No tools used").font(.caption).foregroundStyle(.secondary)
-      } else {
-        ForEach(trace.tools) { tool in
-          HStack(alignment: .firstTextBaseline, spacing: 6) {
-            Image(systemName: tool.phase == "tool_failed" ? "exclamationmark.circle" : tool.phase == "tool_completed" ? "checkmark.circle" : "circle.dotted")
-            Text(tool.summary ?? tool.toolName ?? "Tool").lineLimit(2)
-          }.font(.caption).foregroundStyle(.secondary)
+      .buttonStyle(.plain)
+
+      if isExpanded {
+        if trace.tools.isEmpty {
+          if trace.isActive {
+            Text("正在分析上下文…")
+              .font(.caption2)
+              .foregroundStyle(.secondary)
+          }
+        } else {
+          VStack(alignment: .leading, spacing: 5) {
+            ForEach(trace.tools) { step in
+              HStack(alignment: .firstTextBaseline, spacing: 6) {
+                Image(
+                  systemName: step.isFailed
+                    ? "exclamationmark.circle"
+                    : step.isCompleted ? "checkmark.circle" : "circle.dotted"
+                )
+                .foregroundStyle(step.isFailed ? Color.red : step.isCompleted ? Color.secondary : Color.blue)
+                Text(step.summary)
+                  .lineLimit(2)
+              }
+              .font(.caption2)
+              .foregroundStyle(.secondary)
+            }
+          }
         }
       }
     }
     .padding(12)
-    .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 15))
+    .background(
+      Color(.secondarySystemGroupedBackground),
+      in: RoundedRectangle(cornerRadius: 14, style: .continuous)
+    )
   }
-  private var isActive: Bool { !["fork_completed", "fork_failed", "fork_cancelled"].contains(trace.phase) }
-  private var isFailed: Bool { trace.phase == "fork_failed" }
-  private var status: String { isActive ? "Running" : isFailed ? "Failed" : trace.phase == "fork_cancelled" ? "Cancelled" : "Completed" }
-}
 
-private struct BrainMessageBubble: View {
-  let message: BrainMessageInfo
-  var body: some View {
-    HStack {
-      if message.role == "user" { Spacer(minLength: 48) }
-      VStack(alignment: .leading, spacing: 5) {
-        Text(message.role == "user" ? "You" : "Brain")
-          .font(.caption2.weight(.bold)).foregroundStyle(.secondary)
-        if let status = message.voiceStatus, status != "completed" {
-          Text(status == "interrupted" ? "Voice · Interrupted" : "Voice · Responding")
-            .font(.caption2).foregroundStyle(.secondary)
-        }
-        Text(message.text).textSelection(.enabled)
-      }
-      .padding(14)
-      .background(
-        message.role == "user" ? Color.accentColor.opacity(0.22) : Color(.secondarySystemGroupedBackground),
-        in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-      if message.role != "user" { Spacer(minLength: 48) }
-    }
+  private var headerSummary: String {
+    if trace.tools.isEmpty { return trace.model }
+    return "\(trace.model) · \(trace.tools.count) 次工具调用"
   }
 }
 
 private struct BrainTaskCard: View {
   let task: BrainTaskInfo
   let open: () -> Void
+
   var body: some View {
     Button(action: open) {
       HStack(spacing: 12) {
         Image(systemName: statusSymbol).foregroundStyle(statusColor)
         VStack(alignment: .leading, spacing: 3) {
-          Text(task.agent).font(.subheadline.weight(.semibold)).foregroundStyle(.primary)
-          Text(task.error ?? task.text).font(.caption).foregroundStyle(.secondary).lineLimit(2)
+          Text(task.agent)
+            .font(.subheadline.weight(.semibold))
+            .foregroundStyle(.primary)
+          Text(task.error ?? task.text)
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .lineLimit(2)
         }
-        Spacer()
-        Text(task.status.capitalized).font(.caption.weight(.semibold)).foregroundStyle(statusColor)
-        if task.sessionID != nil { Image(systemName: "chevron.right").font(.caption).foregroundStyle(.tertiary) }
+        Spacer(minLength: 4)
+        Text(statusLabel)
+          .font(.caption2.weight(.semibold))
+          .foregroundStyle(statusColor)
+        if task.sessionID != nil {
+          Image(systemName: "chevron.right")
+            .font(.caption2)
+            .foregroundStyle(.tertiary)
+        }
       }
-      .padding(13)
-      .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 15))
+      .padding(12)
+      .background(
+        Color(.secondarySystemGroupedBackground),
+        in: RoundedRectangle(cornerRadius: 14, style: .continuous)
+      )
     }
-    .buttonStyle(.plain).disabled(task.sessionID == nil)
+    .buttonStyle(.plain)
+    .disabled(task.sessionID == nil)
   }
 
   private var statusSymbol: String {
-    switch task.status { case "completed": return "checkmark.circle.fill"; case "failed": return "xmark.circle.fill"; default: return "bolt.circle.fill" }
+    switch task.status {
+    case "completed": return "checkmark.circle.fill"
+    case "failed", "cancelled": return "xmark.circle.fill"
+    default: return "bolt.circle.fill"
+    }
   }
-  private var statusColor: Color { task.status == "failed" ? .red : task.status == "completed" ? .green : .orange }
+
+  private var statusColor: Color {
+    switch task.status {
+    case "failed", "cancelled": return .red
+    case "completed": return .secondary
+    default: return .blue
+    }
+  }
+
+  private var statusLabel: String {
+    switch task.status {
+    case "completed": return "已完成"
+    case "failed": return "失败"
+    case "cancelled": return "已取消"
+    case "dispatched": return "执行中"
+    case "queued": return "排队中"
+    default: return task.status
+    }
+  }
 }
 
 private struct BrainDeliverableCard: View {
@@ -247,18 +727,28 @@ private struct BrainDeliverableCard: View {
 
   private var content: some View {
     HStack(spacing: 12) {
-      Image(systemName: symbol).foregroundStyle(.cyan)
+      Image(systemName: symbol).foregroundStyle(Color.accentColor)
       VStack(alignment: .leading, spacing: 3) {
-        Text(deliverable.title).font(.subheadline.weight(.semibold)).foregroundStyle(.primary)
-        Text(deliverable.path ?? deliverable.url?.absoluteString ?? deliverable.kind.capitalized)
-          .font(.caption).foregroundStyle(.secondary).lineLimit(2)
+        Text(deliverable.title)
+          .font(.subheadline.weight(.semibold))
+          .foregroundStyle(.primary)
+        Text(deliverable.path ?? deliverable.url?.absoluteString ?? deliverable.kind)
+          .font(.caption)
+          .foregroundStyle(.secondary)
+          .lineLimit(2)
       }
-      Spacer()
-      Text(deliverable.kind.capitalized).font(.caption.weight(.semibold)).foregroundStyle(.cyan)
-      if deliverable.url != nil { Image(systemName: "arrow.up.right").font(.caption).foregroundStyle(.tertiary) }
+      Spacer(minLength: 4)
+      if deliverable.url != nil {
+        Image(systemName: "arrow.up.right")
+          .font(.caption2)
+          .foregroundStyle(.tertiary)
+      }
     }
-    .padding(13)
-    .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 15))
+    .padding(12)
+    .background(
+      Color(.secondarySystemGroupedBackground),
+      in: RoundedRectangle(cornerRadius: 14, style: .continuous)
+    )
   }
 
   private var symbol: String {

@@ -2,6 +2,8 @@ import SwiftUI
 
 @main
 struct TermbridgeApp: App {
+  @AppStorage(ThemePreference.defaultsKey) private var themeRawValue = ThemePreference.system.rawValue
+
   init() {
     _ = SettingsStore.applyDebugEnvironment()
     NotificationCoordinator.shared.configure()
@@ -10,7 +12,8 @@ struct TermbridgeApp: App {
   var body: some Scene {
     WindowGroup {
       SessionListView()
-        .tint(Color(red: 0.34, green: 0.76, blue: 0.46))
+        .preferredColorScheme(ThemePreference.from(rawValue: themeRawValue).colorScheme)
+        .tint(Color(uiColor: .systemBlue))
     }
   }
 }

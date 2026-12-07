@@ -199,15 +199,120 @@ struct SessionInfo: Identifiable, Hashable {
   var id: String { sessionID }
   var isActive: Bool { viewers > 0 }
   var isHerdr: Bool { source == "herdr" }
-  var isWorking: Bool { status?.lowercased() == "working" }
+  var isWorking: Bool {
+    let normalized = status?.lowercased() ?? ""
+    return Self.workingStatuses.contains(normalized)
+  }
   var isDone: Bool { status?.lowercased() == "done" }
   var needsAttention: Bool {
     let normalized = status?.lowercased() ?? ""
-    return ["waiting", "waiting_approval", "approval", "blocked", "failed", "error"].contains(normalized)
+    return Self.attentionStatuses.contains(normalized)
   }
+  var isActiveOrAttention: Bool { needsAttention || isWorking || isActive }
   var createdAt: Date { Date(timeIntervalSince1970: createdAtMilliseconds / 1_000) }
   var completedAt: Date? { completedAtMilliseconds.map { Date(timeIntervalSince1970: $0 / 1_000) } }
   var displayName: String { name?.nonEmpty ?? workspace?.nonEmpty ?? agent?.nonEmpty ?? command }
+
+  /// Blocked-state title takeover (OSC 7501): surface the concrete prompt directly as the primary title.
+  var blockedActionTitle: String? {
+    guard needsAttention else { return nil }
+    return statusTitle?.trimmedNonEmpty
+  }
+
+  /// Semantic attention tag aligned with macOS 0.3.62 (`审批` / `提问` / `鉴权` / `出错`).
+  var blockedKindLabel: String? {
+    guard needsAttention else { return nil }
+    switch statusKind?.lowercased() {
+    case "permission": return "审批"
+    case "question": return "提问"
+    case "auth": return "鉴权"
+    default:
+      let normalized = status?.lowercased() ?? ""
+      if normalized == "waiting_approval" || normalized == "approval" { return "审批" }
+      if normalized == "error" || normalized == "failed" { return "出错" }
+      return "等待"
+    }
+  }
+
+  /// Validated 0...100 progress percentage from OSC 7501 / OSC 9;4.
+  var clampedProgress: Int? {
+    guard let progress, (0...100).contains(progress) else { return nil }
+    return progress
+  }
+
+  /// Compact remote Mac/Linux working directory path (`~/...`).
+  var compactPath: String? {
+    guard let raw = cwd?.trimmedNonEmpty else { return nil }
+    for prefix in ["/Users/", "/home/"] {
+      if raw.hasPrefix(prefix) {
+        let rest = raw.dropFirst(prefix.count)
+        if let slash = rest.firstIndex(of: "/") {
+          return "~" + rest[slash...]
+        }
+        return "~"
+      }
+    }
+    return raw
+  }
+
+  var primaryTitle: String { blockedActionTitle ?? displayName }
+
+  var statusTag: String {
+    if let label = blockedKindLabel { return label }
+    switch status?.lowercased() ?? "" {
+    case "working", "running", "active": return "工作中"
+    case "done": return "已完成"
+    case "idle": return "空闲"
+    case "ready": return "就绪"
+    case "": return isActive ? "活跃" : "就绪"
+    default: return (status ?? "").uppercased()
+    }
+  }
+
+  var secondarySummary: String? {
+    let livePreview = preview?.trimmedNonEmpty
+    if let blockedTitle = blockedActionTitle {
+      if let livePreview, livePreview != blockedTitle {
+        return "\(displayName) · \(livePreview)"
+      }
+      if let path = compactPath {
+        return "\(displayName) · \(path)"
+      }
+      return displayName
+    }
+    return livePreview ?? statusTitle?.trimmedNonEmpty ?? compactPath
+  }
+
+  var statusPriority: Int {
+    if needsAttention { return 0 }
+    if isWorking { return 1 }
+    if isActive { return 2 }
+    if isDone { return 3 }
+    return 4
+  }
+
+  static func prioritized(_ sessions: [SessionInfo]) -> [SessionInfo] {
+    sessions.sorted { lhs, rhs in
+      if lhs.statusPriority != rhs.statusPriority {
+        return lhs.statusPriority < rhs.statusPriority
+      }
+      let lhsBlank = lhs.workspace?.trimmedNonEmpty == nil
+      let rhsBlank = rhs.workspace?.trimmedNonEmpty == nil
+      if lhsBlank != rhsBlank { return !lhsBlank }
+      let wsCmp = (lhs.workspace ?? "").localizedStandardCompare(rhs.workspace ?? "")
+      if wsCmp != .orderedSame { return wsCmp == .orderedAscending }
+      if lhs.isHerdr != rhs.isHerdr { return lhs.isHerdr }
+      if lhs.createdAtMilliseconds != rhs.createdAtMilliseconds {
+        return lhs.createdAtMilliseconds > rhs.createdAtMilliseconds
+      }
+      return lhs.sessionID.localizedStandardCompare(rhs.sessionID) == .orderedAscending
+    }
+  }
+
+  private static let attentionStatuses: Set<String> = [
+    "waiting", "waiting_approval", "approval", "blocked", "failed", "error",
+  ]
+  private static let workingStatuses: Set<String> = ["working", "running", "active"]
 
   init?(map: [String: MessagePackValue]) {
     guard let sessionID = map["sessionId"]?.stringValue else { return nil }
@@ -750,6 +855,7 @@ struct BrainMessageInfo: Identifiable, Hashable {
   let text: String
   let createdAtMilliseconds: Double
   let taskID: String?
+  let modality: String?
   let voiceStatus: String?
 
   init(
@@ -758,6 +864,7 @@ struct BrainMessageInfo: Identifiable, Hashable {
     text: String,
     createdAtMilliseconds: Double,
     taskID: String? = nil,
+    modality: String? = nil,
     voiceStatus: String? = nil
   ) {
     self.id = id
@@ -765,6 +872,7 @@ struct BrainMessageInfo: Identifiable, Hashable {
     self.text = text
     self.createdAtMilliseconds = createdAtMilliseconds
     self.taskID = taskID
+    self.modality = modality
     self.voiceStatus = voiceStatus
   }
 
@@ -776,6 +884,7 @@ struct BrainMessageInfo: Identifiable, Hashable {
     self.text = text
     createdAtMilliseconds = map["createdAt"]?.doubleValue ?? 0
     taskID = map["taskId"]?.stringValue
+    modality = map["modality"]?.stringValue
     voiceStatus = map["voiceStatus"]?.stringValue
   }
 }
@@ -1049,22 +1158,166 @@ struct BrainConversationHistoryInfo: Identifiable, Hashable {
   }
 }
 
-struct BrainImageAssetInfo: Equatable {
+struct VoiceToolViewItemInfo: Identifiable, Hashable, Sendable {
+  let id: String
+  let title: String
+  let subtitle: String?
+  let detail: String?
+  let status: String?
+  let timestampMilliseconds: Double?
+  let sessionID: String?
+  let source: String?
+
+  var isOpenable: Bool { sessionID?.trimmedNonEmpty != nil }
+
+  init(
+    id: String,
+    title: String,
+    subtitle: String? = nil,
+    detail: String? = nil,
+    status: String? = nil,
+    timestampMilliseconds: Double? = nil,
+    sessionID: String? = nil,
+    source: String? = nil
+  ) {
+    self.id = id
+    self.title = title
+    self.subtitle = subtitle
+    self.detail = detail
+    self.status = status
+    self.timestampMilliseconds = timestampMilliseconds
+    self.sessionID = sessionID
+    self.source = source
+  }
+
+  init?(map: [String: MessagePackValue]) {
+    guard let id = map["id"]?.stringValue?.bounded(128),
+      let title = map["title"]?.stringValue?.bounded(160)
+    else { return nil }
+    let rawSource = map["source"]?.stringValue?.bounded(16)
+    let validSource = (rawSource == "pty" || rawSource == "herdr") ? rawSource : nil
+    let rawTimestamp = map["timestamp"]?.doubleValue
+    self.id = id
+    self.title = title
+    subtitle = map["subtitle"]?.stringValue?.bounded(256)
+    detail = map["detail"]?.stringValue?.bounded(600)
+    status = map["status"]?.stringValue?.bounded(64)
+    timestampMilliseconds = rawTimestamp.flatMap { $0 >= 0 ? $0 : nil }
+    sessionID = map["sessionId"]?.stringValue?.bounded(128)
+    source = validSource
+  }
+}
+
+struct VoiceToolViewInfo: Hashable, Sendable {
+  static let supportedKinds: Set<String> = [
+    "agent_list", "completion_list", "task_list", "agent", "receipt",
+  ]
+  let kind: String
+  let title: String
+  let items: [VoiceToolViewItemInfo]
+
+  init(kind: String, title: String, items: [VoiceToolViewItemInfo]) {
+    self.kind = kind
+    self.title = title
+    self.items = items
+  }
+
+  init?(map: [String: MessagePackValue]) {
+    guard let kind = map["kind"]?.stringValue?.bounded(32),
+      Self.supportedKinds.contains(kind),
+      let title = map["title"]?.stringValue?.bounded(160)
+    else { return nil }
+    self.kind = kind
+    self.title = title
+    items = Array(
+      (map["items"]?.arrayValue ?? []).prefix(8).compactMap {
+        $0.mapValue.flatMap(VoiceToolViewItemInfo.init(map:))
+      })
+  }
+}
+
+struct BrainToolResultInfo: Identifiable, Hashable, Sendable {
+  let id: String
+  let requestID: String
+  let callID: String
+  let toolName: String
+  let createdAtMilliseconds: Double
+  let view: VoiceToolViewInfo
+
+  init(
+    id: String,
+    requestID: String,
+    callID: String,
+    toolName: String,
+    createdAtMilliseconds: Double,
+    view: VoiceToolViewInfo
+  ) {
+    self.id = id
+    self.requestID = requestID
+    self.callID = callID
+    self.toolName = toolName
+    self.createdAtMilliseconds = createdAtMilliseconds
+    self.view = view
+  }
+
+  init?(map: [String: MessagePackValue]) {
+    guard let viewMap = map["view"]?.mapValue,
+      let view = VoiceToolViewInfo(map: viewMap),
+      let id = map["id"]?.stringValue?.bounded(128),
+      let requestID = map["requestId"]?.stringValue?.bounded(128),
+      let callID = map["callId"]?.stringValue?.bounded(128),
+      let toolName = map["toolName"]?.stringValue?.bounded(128),
+      let createdAt = map["createdAt"]?.doubleValue, createdAt >= 0
+    else { return nil }
+    self.id = id
+    self.requestID = requestID
+    self.callID = callID
+    self.toolName = toolName
+    createdAtMilliseconds = createdAt
+    self.view = view
+  }
+}
+
+struct BrainImageAssetInfo: Equatable, Codable, Identifiable, Sendable {
   let assetID: String
   let name: String
   let mime: String
   let size: Int
   let sha256: String
+
+  var id: String { assetID }
+
+  var messagePackValue: MessagePackValue {
+    .map([
+      "assetId": .string(assetID),
+      "name": .string(name),
+      "mime": .string(mime),
+      "size": .int(Int64(size)),
+      "sha256": .string(sha256),
+    ])
+  }
 }
 
-struct BrainImageAttachmentInfo: Equatable {
+struct BrainImageAttachmentInfo: Equatable, Codable, Sendable {
   let actionID: String
   let deviceID: String
   let assets: [BrainImageAssetInfo]
+
+  var messagePackValue: MessagePackValue {
+    .map([
+      "actionId": .string(actionID),
+      "deviceId": .string(deviceID),
+      "assets": .array(assets.map(\.messagePackValue)),
+    ])
+  }
 }
 
 extension String {
   fileprivate var nonEmpty: String? { isEmpty ? nil : self }
+  fileprivate var trimmedNonEmpty: String? {
+    let trimmed = trimmingCharacters(in: .whitespacesAndNewlines)
+    return trimmed.isEmpty ? nil : trimmed
+  }
   fileprivate func bounded(_ maxLength: Int) -> String? {
     guard !isEmpty, count <= maxLength else { return nil }
     return self
@@ -1157,6 +1410,30 @@ struct ControlMessage {
     mappedArray("messages", BrainMessageInfo.init(map:))
   }
   func brainTasks() -> [BrainTaskInfo] { mappedArray("tasks", BrainTaskInfo.init(map:)) }
+  func brainToolResults() -> [BrainToolResultInfo] {
+    Array(mappedArray("toolResults", BrainToolResultInfo.init(map:)).suffix(100))
+  }
+  func brainVoiceToolResult() -> BrainToolResultInfo? {
+    guard type == "brain_voice_tool_result",
+      let viewMap = fields["view"]?.mapValue,
+      let view = VoiceToolViewInfo(map: viewMap),
+      let requestID = string("requestId")?.bounded(128),
+      let callID = string("callId")?.bounded(128),
+      let toolName = string("toolName")?.bounded(128)
+    else { return nil }
+    let createdAt = fields["createdAt"]?.doubleValue ?? (Date().timeIntervalSince1970 * 1_000)
+    return BrainToolResultInfo(
+      id: string("id")?.bounded(128) ?? "\(requestID):\(callID)",
+      requestID: requestID,
+      callID: callID,
+      toolName: toolName,
+      createdAtMilliseconds: max(0, createdAt),
+      view: view
+    )
+  }
+  var supportsSilentWorkflow: Bool { strings("workflows").contains(BrainWorkflow.silent.rawValue) }
+  var supportsDictation: Bool { bool("dictation") == true }
+  var supportsSilentCall: Bool { bool(DictationProtocol.silentCallCapability) == true }
   func agentRegistry() -> [AgentDescriptorInfo] {
     mappedArray("agentRegistry", AgentDescriptorInfo.init(map:))
   }

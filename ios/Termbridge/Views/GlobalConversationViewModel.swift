@@ -1,120 +1,381 @@
 import Combine
 import Foundation
+import PhotosUI
+import SwiftUI
+import UIKit
+import UniformTypeIdentifiers
+
+struct GlobalPendingImage: Identifiable, Equatable {
+  let id: UUID
+  let name: String
+  let mime: String
+  let data: Data
+
+  var thumbnail: UIImage? { UIImage(data: data) }
+}
 
 @MainActor
 final class GlobalConversationViewModel: ObservableObject {
+  @Published private(set) var timelineItems: [BrainTimelineItem] = []
   @Published private(set) var messages: [BrainMessageInfo] = []
   @Published private(set) var tasks: [BrainTaskInfo] = []
   @Published private(set) var deliverables: [BrainDeliverableInfo] = []
   @Published private(set) var toolCatalog: [BrainToolDescriptorInfo] = []
-  @Published private(set) var executionEvents: [ExecutionForkEventInfo] = []
   @Published private(set) var history: [BrainConversationSummaryInfo] = []
   @Published private(set) var connectionState: ConnectionState = .disconnected
   @Published private(set) var isLoading = true
   @Published private(set) var composerStatus: String?
+  @Published private(set) var supportsSilentWorkflow = false
+  @Published private(set) var supportsDictation = false
+  @Published private(set) var supportsSilentCall = false
+  @Published private(set) var isCancelling = false
+  @Published private(set) var pendingImages: [GlobalPendingImage] = []
+  @Published private(set) var isPreparingAttachments = false
+  @Published var attachmentError: String?
+  @Published var modelTier: BrainModelTier = .advanced
   @Published var draft = ""
 
+  private var timeline = BrainTimelineState()
   private var client: TermbridgeClient?
   private var reconnectWork: DispatchWorkItem?
   private var pollWork: DispatchWorkItem?
   private var pendingRequestID: String?
   private var pendingText: String?
+  private var pendingWorkflow: BrainWorkflow = .standard
+  private var pendingModelTier: BrainModelTier = .advanced
+  private var pendingAttachment: BrainImageAttachmentInfo?
+  private var pendingAccepted = false
+  private var consecutiveReconnectFailures = 0
+  private var fatal = false
   private var started = false
 
   var isConnected: Bool { connectionState == .connected }
-  var canSend: Bool {
-    isConnected && !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-      && pendingRequestID == nil
+
+  var activeCancellableRequestID: String? {
+    timeline.activeSilentRequestID(
+      pendingRequestID: pendingRequestID,
+      pendingWorkflow: pendingWorkflow
+    )
   }
+
+  var isGenerating: Bool {
+    pendingRequestID != nil || timeline.hasActiveStreamingDraft || activeCancellableRequestID != nil
+  }
+
+  var canSend: Bool {
+    isConnected
+      && !isPreparingAttachments
+      && pendingRequestID == nil
+      && (!draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !pendingImages.isEmpty)
+  }
+
   var connectionLabel: String {
     switch connectionState {
-    case .connecting: return "Connecting"
-    case .authenticating: return "Authenticating"
-    case .connected: return "Connected to \(SettingsStore.load().displayName)"
-    case .disconnected: return "Disconnected"
+    case .connecting: return "正在连接…"
+    case .authenticating: return "正在认证…"
+    case .connected: return SettingsStore.load().displayName
+    case .disconnected: return "未连接"
     case .failed(let message): return message
     }
   }
 
-  func start() { guard !started else { return }; started = true; connectNow() }
+  func start() {
+    guard !started else { return }
+    started = true
+    connectNow()
+  }
+
   func stop() {
-    started = false; reconnectWork?.cancel(); pollWork?.cancel(); client?.disconnect(); client = nil
+    started = false
+    reconnectWork?.cancel()
+    pollWork?.cancel()
+    reconnectWork = nil
+    pollWork = nil
+    client?.disconnect()
+    client = nil
   }
 
   func refresh() {
-    guard let client, isConnected else { connectNow(); return }
+    guard let client, isConnected else {
+      consecutiveReconnectFailures = 0
+      fatal = false
+      connectNow()
+      return
+    }
     client.sendControl(["t": .string("brain_snapshot")])
   }
 
   func send() {
-    let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+    let rawText = draft.trimmingCharacters(in: .whitespacesAndNewlines)
     guard canSend else { return }
+    let text = rawText.isEmpty && !pendingImages.isEmpty ? "请帮我看看附上的图片。" : rawText
+
+    var importedAttachment: BrainImageAttachmentInfo?
+    if !pendingImages.isEmpty {
+      do {
+        let inputs = pendingImages.map {
+          IOSSelectedAssetStore.ImportInput(name: $0.name, mime: $0.mime, data: $0.data)
+        }
+        importedAttachment = try IOSSelectedAssetStore.shared.importBatch(inputs: inputs)
+      } catch {
+        attachmentError = error.localizedDescription
+        return
+      }
+    }
+
     let requestID = UUID().uuidString.lowercased()
+    let workflow: BrainWorkflow = supportsSilentWorkflow ? .silent : .standard
+    let tier = modelTier
     pendingRequestID = requestID
     pendingText = text
-    composerStatus = "Sending…"
-    draft = ""
-    sendRequest(requestID: requestID, text: text)
+    pendingWorkflow = workflow
+    pendingModelTier = tier
+    pendingAttachment = importedAttachment
+    pendingAccepted = false
+    isCancelling = false
+    composerStatus = "正在发送…"
+
+    if sendRequest(
+      requestID: requestID,
+      text: text,
+      workflow: workflow,
+      modelTier: tier,
+      attachment: importedAttachment
+    ) {
+      draft = ""
+      pendingImages = []
+      schedulePoll()
+    } else {
+      if let importedAttachment {
+        IOSSelectedAssetStore.shared.delete(actionID: importedAttachment.actionID)
+      }
+      clearPendingState()
+      composerStatus = "发送失败，请重试"
+    }
+  }
+
+  func cancelActiveGeneration() {
+    guard isConnected, let requestID = activeCancellableRequestID, !isCancelling else { return }
+    isCancelling = true
+    composerStatus = "正在停止…"
+    if client?.sendControl([
+      "t": .string(BrainSilentProtocol.cancel),
+      "requestId": .string(requestID),
+    ]) != true {
+      isCancelling = false
+      composerStatus = "连接未就绪，无法停止"
+    }
+  }
+
+  func addPhotos(_ items: [PhotosPickerItem]) {
+    guard !items.isEmpty else { return }
+    let remaining = max(0, IOSSelectedAssetStore.maxItems - pendingImages.count)
+    guard remaining > 0 else {
+      attachmentError = "单次最多附加 \(IOSSelectedAssetStore.maxItems) 张图片"
+      return
+    }
+    let batch = Array(items.prefix(remaining))
+    isPreparingAttachments = true
+    Task { @MainActor [weak self] in
+      guard let self else { return }
+      defer { self.isPreparingAttachments = false }
+      for item in batch {
+        do {
+          guard let transfer = try await item.loadTransferable(type: TerminalPhotoTransfer.self) else {
+            self.attachmentError = "无法读取所选照片"
+            continue
+          }
+          self.appendPreparedImage(transfer.attachment)
+        } catch {
+          self.attachmentError = error.localizedDescription
+        }
+      }
+    }
+  }
+
+  func addImageFiles(_ urls: [URL]) {
+    guard !urls.isEmpty else { return }
+    let remaining = max(0, IOSSelectedAssetStore.maxItems - pendingImages.count)
+    guard remaining > 0 else {
+      attachmentError = "单次最多附加 \(IOSSelectedAssetStore.maxItems) 张图片"
+      return
+    }
+    let batch = Array(urls.prefix(remaining))
+    isPreparingAttachments = true
+    Task { @MainActor [weak self] in
+      guard let self else { return }
+      defer { self.isPreparingAttachments = false }
+      for url in batch {
+        do {
+          let prepared = try await TerminalAttachmentReader.shared.read(url)
+          guard prepared.isImage else {
+            self.attachmentError = "Global 对话暂仅支持图片附件（JPEG / PNG / WebP）"
+            continue
+          }
+          self.appendPreparedImage(prepared)
+        } catch {
+          self.attachmentError = error.localizedDescription
+        }
+      }
+    }
+  }
+
+  func pasteImageFromClipboard() {
+    guard UIPasteboard.general.hasImages,
+      let type = UIPasteboard.general.types.first(where: { UTType($0)?.conforms(to: .image) == true }),
+      let data = UIPasteboard.general.data(forPasteboardType: type)
+    else {
+      attachmentError = "剪贴板中没有图片"
+      return
+    }
+    guard pendingImages.count < IOSSelectedAssetStore.maxItems else {
+      attachmentError = "单次最多附加 \(IOSSelectedAssetStore.maxItems) 张图片"
+      return
+    }
+    isPreparingAttachments = true
+    Task { @MainActor [weak self] in
+      guard let self else { return }
+      defer { self.isPreparingAttachments = false }
+      do {
+        let prepared = try await TerminalAttachmentReader.shared.imageData(data)
+        self.appendPreparedImage(prepared)
+      } catch {
+        self.attachmentError = error.localizedDescription
+      }
+    }
+  }
+
+  func removePendingImage(_ id: UUID) {
+    pendingImages.removeAll { $0.id == id }
   }
 
   func newConversation() {
-    guard isConnected, pendingRequestID == nil else { return }
+    guard isConnected, pendingRequestID == nil, activeCancellableRequestID == nil else { return }
+    timeline.clearStreamingDrafts()
     client?.sendControl(["t": .string("brain_new")])
   }
 
   func clearConversation() {
-    guard isConnected, pendingRequestID == nil else { return }
+    guard isConnected, pendingRequestID == nil, activeCancellableRequestID == nil else { return }
+    timeline.clearStreamingDrafts()
     client?.sendControl(["t": .string("brain_clear")])
   }
 
   func restoreHistory(_ conversation: BrainConversationSummaryInfo) {
-    guard isConnected else { return }
+    guard isConnected, pendingRequestID == nil, activeCancellableRequestID == nil else { return }
+    timeline.clearStreamingDrafts()
     client?.sendControl([
       "t": .string("brain_restore"),
       "conversationId": .string(conversation.id),
     ])
   }
 
+  private func appendPreparedImage(_ prepared: PreparedAttachment) {
+    guard pendingImages.count < IOSSelectedAssetStore.maxItems else { return }
+    pendingImages.append(
+      GlobalPendingImage(
+        id: UUID(),
+        name: prepared.name,
+        mime: prepared.mime,
+        data: prepared.data
+      ))
+  }
+
+  private func syncPublishedTimeline() {
+    messages = timeline.mergedMessages()
+    tasks = timeline.tasks
+    deliverables = timeline.deliverables
+    history = timeline.history
+    timelineItems = timeline.buildTimelineItems()
+  }
+
+  private func clearPendingState() {
+    pendingRequestID = nil
+    pendingText = nil
+    pendingAttachment = nil
+    pendingAccepted = false
+    isCancelling = false
+  }
+
   private func connectNow() {
-    reconnectWork?.cancel(); pollWork?.cancel(); client?.disconnect(); client = nil
+    reconnectWork?.cancel()
+    pollWork?.cancel()
+    reconnectWork = nil
+    pollWork = nil
+    client?.disconnect()
+    client = nil
+    fatal = false
+
     let settings = SettingsStore.load()
-    guard SettingsStore.isConfigured else { connectionState = .disconnected; isLoading = false; return }
-    if let error = settings.validationError { connectionState = .failed(error); isLoading = false; return }
-    let next = TermbridgeClient(settings: settings, listener: self)
+    guard SettingsStore.isConfigured else {
+      connectionState = .disconnected
+      isLoading = false
+      return
+    }
+    if let error = settings.validationError {
+      connectionState = .failed(error)
+      isLoading = false
+      return
+    }
+    let next = TermbridgeClient(
+      settings: settings,
+      listener: self,
+      quietDiagnostics: consecutiveReconnectFailures > 0
+    )
     client = next
     next.connect()
   }
 
-  private func sendRequest(requestID: String, text: String) {
-    let fields: [String: MessagePackValue] = [
-      "t": .string("brain_send"), "requestId": .string(requestID), "text": .string(text),
+  @discardableResult
+  private func sendRequest(
+    requestID: String,
+    text: String,
+    workflow: BrainWorkflow,
+    modelTier: BrainModelTier,
+    attachment: BrainImageAttachmentInfo?
+  ) -> Bool {
+    var fields: [String: MessagePackValue] = [
+      "t": .string("brain_send"),
+      "requestId": .string(requestID),
+      "text": .string(text),
       "clientPlatform": .string("ios"),
     ]
-    if client?.sendControl(fields) != true {
-      pendingRequestID = nil; pendingText = nil; composerStatus = "Send failed"; draft = text
+    if workflow == .silent {
+      fields["workflow"] = .string(workflow.rawValue)
+      fields["modelTier"] = .string(modelTier.rawValue)
     }
+    if let attachment {
+      fields["imageAttachment"] = attachment.messagePackValue
+    }
+    return client?.sendControl(fields) == true
   }
 
   private func schedulePoll() {
     pollWork?.cancel()
+    pollWork = nil
     guard started, isConnected else { return }
+    let interval: TimeInterval = (pendingRequestID != nil || timeline.hasActiveWork) ? 2.5 : 15.0
     let work = DispatchWorkItem { [weak self] in self?.refresh() }
     pollWork = work
-    DispatchQueue.main.asyncAfter(deadline: .now() + 3, execute: work)
+    DispatchQueue.main.asyncAfter(deadline: .now() + interval, execute: work)
   }
 
   private func scheduleReconnect(_ message: String) {
     connectionState = .failed(message)
-    guard started else { return }
+    isLoading = false
+    fatal = !shouldRetry(message)
+    guard started, !fatal else { return }
+    let delay = BrainTimelineState.reconnectDelaySeconds(attempt: consecutiveReconnectFailures)
+    consecutiveReconnectFailures += 1
     let work = DispatchWorkItem { [weak self] in self?.connectNow() }
-    reconnectWork?.cancel(); reconnectWork = work
-    DispatchQueue.main.asyncAfter(deadline: .now() + 3, execute: work)
+    reconnectWork?.cancel()
+    reconnectWork = work
+    DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
   }
 
-  private func rejectToolRequest(_ message: ControlMessage) {
-    guard let id = message.string("id") else { return }
-    client?.sendControl(["t": .string("tool_response"), "id": .string(id), "ok": .bool(false),
-      "error": .string("The iOS Global view does not expose peer tools")])
+  private func shouldRetry(_ message: String) -> Bool {
+    let fatalWords = ["password", "fingerprint", "authentication", "host not found", "invalid"]
+    return !fatalWords.contains { message.localizedCaseInsensitiveContains($0) }
   }
 }
 
@@ -123,16 +384,31 @@ extension GlobalConversationViewModel: TermbridgeClientListener {
     Task { @MainActor in
       guard self.client === client else { return }
       connectionState = state
-      if case .disconnected = state { scheduleReconnect("Disconnected") }
-      if case .failed(let message) = state { scheduleReconnect(message) }
+      switch state {
+      case .disconnected:
+        if !fatal { scheduleReconnect("已断开连接") }
+      case .failed(let message):
+        scheduleReconnect(message)
+      default:
+        break
+      }
     }
   }
 
   nonisolated func clientIsReady(_ client: TermbridgeClient) {
     Task { @MainActor in
       guard self.client === client else { return }
+      consecutiveReconnectFailures = 0
       refresh()
-      if let pendingRequestID, let pendingText { sendRequest(requestID: pendingRequestID, text: pendingText) }
+      if let pendingRequestID, let pendingText, !pendingAccepted {
+        sendRequest(
+          requestID: pendingRequestID,
+          text: pendingText,
+          workflow: pendingWorkflow,
+          modelTier: pendingModelTier,
+          attachment: pendingAttachment
+        )
+      }
     }
   }
 
@@ -141,48 +417,112 @@ extension GlobalConversationViewModel: TermbridgeClientListener {
       guard self.client === client else { return }
       switch message.type {
       case "brain_snapshot_result":
-        messages = message.brainMessages(); tasks = message.brainTasks()
-        deliverables = message.brainDeliverables()
+        consecutiveReconnectFailures = 0
+        supportsSilentWorkflow = message.supportsSilentWorkflow
+        supportsDictation = message.supportsDictation
+        supportsSilentCall = message.supportsSilentCall
         toolCatalog = message.brainToolCatalog()
-        executionEvents = message.brainExecutionEvents()
-        history = message.brainHistory(); isLoading = false
-        if let pendingRequestID, tasks.contains(where: { $0.requestID == pendingRequestID }) {
-          self.pendingRequestID = nil; pendingText = nil; composerStatus = nil
+        timeline.applySnapshot(
+          messages: message.brainMessages(),
+          tasks: message.brainTasks(),
+          toolResults: message.brainToolResults(),
+          deliverables: message.brainDeliverables(),
+          executionEvents: message.brainExecutionEvents(),
+          history: message.brainHistory()
+        )
+        isLoading = false
+        if let pendingRequestID, timeline.snapshotCompletes(requestID: pendingRequestID) {
+          clearPendingState()
+          composerStatus = nil
         }
+        syncPublishedTimeline()
         schedulePoll()
+
       case "brain_execution_event":
         if let event = message.brainExecutionEvent() {
-          executionEvents.removeAll { $0.id == event.id }
-          executionEvents.append(event)
-          executionEvents = Array(executionEvents.sorted { $0.createdAtMilliseconds < $1.createdAtMilliseconds }.suffix(300))
+          timeline.applyExecutionEvent(event)
+          if event.requestID == pendingRequestID,
+            BrainExecutionTrace.terminalPhases.contains(event.phase)
+          {
+            isCancelling = false
+            if event.phase == "fork_cancelled" {
+              composerStatus = "已停止生成"
+            }
+          }
+          syncPublishedTimeline()
+          schedulePoll()
         }
+
+      case "brain_voice_tool_result":
+        if let result = message.brainVoiceToolResult() {
+          timeline.applyToolResult(result)
+          syncPublishedTimeline()
+        }
+
       case BrainSilentProtocol.textDelta:
-        if let requestID = message.string("requestId"), !requestID.isEmpty,
-           let text = message.string("text")?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty {
-          let messageID = "\(requestID)-brain"
-          let isFinal = message.boolean("final") == true
-          let timestamp = messages.first(where: { $0.id == messageID })?.createdAtMilliseconds
-            ?? max(Date().timeIntervalSince1970 * 1_000, (messages.map(\.createdAtMilliseconds).max() ?? 0) + 1)
-          let draftMessage = BrainMessageInfo(
-            id: messageID,
-            role: "brain",
-            text: text,
-            createdAtMilliseconds: timestamp,
-            voiceStatus: isFinal ? "completed" : "streaming"
-          )
-          if let idx = messages.firstIndex(where: { $0.id == messageID }) {
-            messages[idx] = draftMessage
-          } else {
-            messages.append(draftMessage)
+        if let requestID = message.string("requestId"),
+          let text = message.string("text")
+        {
+          let isFinal = message.bool("final") == true
+          if timeline.applyTextDelta(requestID: requestID, text: text, isFinal: isFinal) {
+            if requestID == pendingRequestID {
+              composerStatus = isFinal ? nil : "正在回复…"
+            }
+            syncPublishedTimeline()
           }
         }
-      case "brain_accepted": if message.string("requestId") == pendingRequestID { composerStatus = "Accepted" }
+
+      case BrainSilentProtocol.textResult:
+        if let requestID = message.string("requestId") {
+          timeline.clearStreamingDraft(requestID: requestID)
+          if requestID == pendingRequestID {
+            let status = message.string("status")
+            clearPendingState()
+            composerStatus = status == "cancelled" ? "已停止生成" : nil
+          } else {
+            isCancelling = false
+          }
+          syncPublishedTimeline()
+          refresh()
+        }
+
+      case BrainSilentProtocol.cancelResult:
+        isCancelling = false
+        if message.bool("cancelled") == true {
+          if let requestID = message.string("requestId") {
+            timeline.clearStreamingDraft(requestID: requestID)
+            if requestID == pendingRequestID {
+              clearPendingState()
+            }
+          }
+          composerStatus = "已停止生成"
+          syncPublishedTimeline()
+          refresh()
+        } else {
+          composerStatus = "当前回答已结束，无需停止"
+        }
+
+      case "brain_accepted":
+        if message.string("requestId") == pendingRequestID {
+          pendingAccepted = true
+          composerStatus = pendingWorkflow == .silent ? "正在执行…" : "已接收…"
+        }
+
       case "error":
-        composerStatus = message.string("message") ?? "Host rejected the request"
-        if let pendingText { draft = pendingText }
-        pendingRequestID = nil; pendingText = nil
-      case "tool_request": rejectToolRequest(message)
-      default: break
+        let detail = message.string("message") ?? "Host rejected the request"
+        composerStatus = detail
+        if let pendingText, !pendingAccepted, draft.isEmpty {
+          draft = pendingText
+        }
+        clearPendingState()
+        if !shouldRetry(detail) {
+          client.disconnect()
+          self.client = nil
+          scheduleReconnect(detail)
+        }
+
+      default:
+        break
       }
     }
   }
