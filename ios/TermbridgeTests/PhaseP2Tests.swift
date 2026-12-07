@@ -129,4 +129,44 @@ final class PhaseP2Tests: XCTestCase {
     XCTAssertEqual(reloaded.record("act-1")?["state"]?.stringValue, "completed")
     XCTAssertEqual(reloaded.record("act-1")?["createdAt"]?.intValue, 1_765_000_000_000)
   }
+
+  func testAgentBrandDetectionAndOfficialVectorPaths() {
+    XCTAssertEqual(
+      AgentBrand.detect(agent: "claude", statusApp: nil, command: "zsh", name: nil),
+      .claude
+    )
+    XCTAssertEqual(
+      AgentBrand.detect(agent: nil, statusApp: nil, command: "herdr", name: "清理磁盘 · codex"),
+      .codex
+    )
+    XCTAssertEqual(
+      AgentBrand.detect(agent: nil, statusApp: nil, command: "herdr", name: "实时流模型 · agy"),
+      .antigravity
+    )
+    XCTAssertEqual(
+      AgentBrand.detect(agent: "antigravity", statusApp: nil, command: "agy", name: nil),
+      .antigravity
+    )
+    XCTAssertEqual(
+      AgentBrand.detect(agent: "shell", statusApp: nil, command: "zsh", name: "My Shell"),
+      .shell
+    )
+
+    let targetRect = CGRect(x: 0, y: 0, width: 24, height: 24)
+    let claudePath = AgentBrandPaths.cgPath(
+      from: AgentBrandPaths.claudePathData,
+      viewport: AgentBrandPaths.claudeViewport,
+      in: targetRect
+    )
+    XCTAssertFalse(claudePath.isEmpty)
+    XCTAssertTrue(claudePath.boundingBoxOfPath.width > 12)
+
+    let codexPath = AgentBrandPaths.cgPath(
+      from: AgentBrandPaths.codexPathData,
+      viewport: AgentBrandPaths.codexViewport,
+      in: targetRect
+    )
+    XCTAssertFalse(codexPath.isEmpty)
+    XCTAssertTrue(codexPath.boundingBoxOfPath.width > 18)
+  }
 }

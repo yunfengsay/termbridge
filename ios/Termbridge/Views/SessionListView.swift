@@ -416,7 +416,7 @@ private struct SessionRowView: View {
   var body: some View {
     Button(action: onEnter) {
       HStack(alignment: .top, spacing: 10) {
-        agentAvatar
+        AgentBrandIcon(session: session, statusDotColor: statusDotColor)
           .padding(.top, 2)
 
         VStack(alignment: .leading, spacing: 2.5) {
@@ -505,34 +505,6 @@ private struct SessionRowView: View {
         Button("终止会话", systemImage: "trash", role: .destructive, action: onKill)
       }
     }
-  }
-
-  private var agentAvatar: some View {
-    let badge = agentAppearance
-    return ZStack(alignment: .bottomTrailing) {
-      RoundedRectangle(cornerRadius: 7, style: .continuous)
-        .fill(badge.tint.opacity(0.14))
-        .frame(width: 28, height: 28)
-        .overlay(
-          Image(systemName: badge.symbol)
-            .font(.system(size: 13, weight: .semibold))
-            .foregroundStyle(badge.tint)
-        )
-      Circle()
-        .fill(statusDotColor)
-        .frame(width: 8, height: 8)
-        .overlay(Circle().stroke(Color(.systemBackground), lineWidth: 1.5))
-        .offset(x: 2, y: 2)
-    }
-    .frame(width: 30, height: 30)
-  }
-
-  private var agentAppearance: (symbol: String, tint: Color) {
-    let key = (session.agent ?? session.statusApp ?? session.command).lowercased()
-    if key.contains("claude") { return ("sparkles", .orange) }
-    if key.contains("codex") { return ("chevron.left.forwardslash.chevron.right", .blue) }
-    if key.contains("agy") || key.contains("antigravity") { return ("bolt.fill", .teal) }
-    return (session.isHerdr ? "square.split.2x1" : "terminal", .secondary)
   }
 
   private var metadata: String {

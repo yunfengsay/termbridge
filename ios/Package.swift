@@ -38,6 +38,7 @@ let package = Package(
                 "Models/RemoteBrowserPolicy.swift",
                 "Models/RemoteDesktopTier.swift",
                 "Models/PhoneActionRequest.swift",
+                "Models/AgentBrand.swift",
                 "AgentChat/AgentChatState.swift",
                 "Models/AppNavigation.swift",
                 "Models/AgentCompletionTracker.swift",
