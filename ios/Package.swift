@@ -13,6 +13,7 @@ let package = Package(
             path: "Termbridge",
             exclude: [
                 "App",
+                "Assets.xcassets",
                 "AgentChat/AgentChatScreen.swift",
                 "AgentChat/AgentChatViewModel.swift",
                 "AgentChat/AgentChatWebView.swift",
@@ -34,6 +35,7 @@ let package = Package(
                 "Models/MarkdownBlocks.swift",
                 "Models/SelectedAssetStore.swift",
                 "Models/AudioRingBuffer.swift",
+                "Models/VoiceAuraDynamics.swift",
                 "Models/GlobalCallState.swift",
                 "Models/ArtifactPreviewModel.swift",
                 "Models/RemoteBrowserPolicy.swift",

@@ -14,6 +14,8 @@ final class GlobalCallController: ObservableObject {
   @Published private(set) var audioRoute: VoiceAudioRoute = .earpiece
   @Published private(set) var muted = false
   @Published private(set) var inputLevel: Float = 0
+  @Published private(set) var outputLevel: Float = 0
+  @Published private(set) var callStartedAt: Date?
   @Published private(set) var activeWorkflow: BrainWorkflow = .standard
   @Published var provider = UserDefaults.standard.string(forKey: "voice.provider") ?? "auto"
   @Published var textOnly = false
@@ -26,7 +28,9 @@ final class GlobalCallController: ObservableObject {
   private var audioStarted = false
   private var hasUncommittedSilentAudio = false
   private var isInterrupted = false
-  private let inFlightInputBudget = DispatchSemaphore(value: 6)
+  private var sentFirstInputChunk = false
+  private var speakerBargeInFrames = 0
+  private let inFlightInputBudget = DispatchSemaphore(value: 8)
 
   var isActive: Bool { state.isActive }
   var canStart: Bool { state.phase == .idle }
@@ -34,13 +38,40 @@ final class GlobalCallController: ObservableObject {
   var status: String {
     if isInterrupted { return "通话已暂时中断" }
     switch state.phase {
-    case .idle: return "未通话"
+    case .idle: return "准备就绪"
     case .permission: return "请求麦克风权限…"
-    case .connecting: return "正在接通语音…"
+    case .connecting: return "正在接通…"
     case .listening: return muted ? "已静音" : (activeWorkflow == .silent ? "静默聆听中" : "正在聆听")
-    case .responding: return textOnly ? "正在文字回复" : "正在语音回复"
+    case .responding: return textOnly ? "正在文字回复" : "正在回复"
     case .tool: return activeToolSummary ?? "正在调用工具…"
     case .stopping: return "正在挂断…"
+    }
+  }
+
+  /// Current volumetric aura mode for the Siri-style orb.
+  var auraMode: VoiceAuraMode {
+    if isInterrupted { return .muted }
+    switch state.phase {
+    case .idle: return .idle
+    case .permission, .connecting, .stopping: return .connecting
+    case .listening: return muted ? .muted : .listening
+    case .responding: return .speaking
+    case .tool: return .tool
+    }
+  }
+
+  /// Lock-free instantaneous audio energy (`0...1`) sampled by the 60/120 Hz orb render loop.
+  func liveAuraEnergy() -> Float {
+    guard isActive, !isInterrupted else { return 0 }
+    let mic = muted ? Float(0) : audio.liveInputLevel
+    let playback = textOnly ? Float(0) : audio.liveOutputLevel
+    switch state.phase {
+    case .responding:
+      return max(playback, mic * 0.45)
+    case .listening, .tool:
+      return max(mic, playback * 0.65)
+    case .idle, .permission, .connecting, .stopping:
+      return 0
     }
   }
 
@@ -53,8 +84,12 @@ final class GlobalCallController: ObservableObject {
     activeProviderName = nil
     muted = false
     inputLevel = 0
+    outputLevel = 0
+    callStartedAt = nil
     isInterrupted = false
     hasUncommittedSilentAudio = false
+    sentFirstInputChunk = false
+    speakerBargeInFrames = 0
     activeWorkflow = workflow
     if workflow == .silent { textOnly = true }
 
@@ -74,6 +109,10 @@ final class GlobalCallController: ObservableObject {
 
       let selectedProvider = ["auto", "bailian", "volcengine"].contains(self.provider) ? self.provider : "auto"
       UserDefaults.standard.set(selectedProvider, forKey: "voice.provider")
+      self.recordDiagnostic("remote_start_requested", requestID: id, fields: [
+        "preference": selectedProvider,
+        "workflow": workflow.rawValue,
+      ])
 
       var fields: [String: MessagePackValue] = [
         "t": .string("brain_voice_start"),
@@ -114,26 +153,66 @@ final class GlobalCallController: ObservableObject {
       timeout?.cancel()
       timeout = nil
       activeProviderName = message.string("provider")
+      callStartedAt = Date()
+      recordDiagnostic("remote_ready", requestID: id, fields: [
+        "model": message.string("model") ?? "",
+        "connectLatencyMs": String(message.int("connectLatencyMs") ?? 0),
+      ])
       Task {
         guard state.requestID == id else { return }
         do {
           let budget = inFlightInputBudget
-          let route = try await audio.start(mode: .fullDuplexCall, speaker: speaker) { [weak self] event in
+          let route = try await audio.start(
+            mode: .fullDuplexCall,
+            speaker: speaker,
+            onDiagnostic: { [weak self] event, fields in
+              Task { @MainActor [weak self] in
+                guard let self, self.state.requestID == id else { return }
+                self.recordDiagnostic(event, requestID: id, fields: fields)
+              }
+            },
+            onFailure: { [weak self] reason in
+              Task { @MainActor [weak self] in
+                guard let self, self.state.requestID == id else { return }
+                self.stop(error: reason)
+              }
+            }
+          ) { [weak self] event in
             guard budget.wait(timeout: .now()) == .success else { return }
             Task { @MainActor in
               defer { budget.signal() }
               guard let self, self.state.requestID == id, self.state.capturesAudio,
                 self.audioStarted, !self.isInterrupted
               else { return }
+              self.outputLevel = self.textOnly ? 0 : self.audio.liveOutputLevel
               if self.muted {
                 self.inputLevel = 0
+                self.speakerBargeInFrames = 0
                 return
               }
               self.inputLevel = event.observation.level
               // Local barge-in: immediately clear queued AI playback when user starts speaking,
               // while continuously uploading user audio so the provider interrupts cleanly.
-              if event.observation.speechStarted && self.state.phase == .responding {
-                self.audio.interruptPlayback()
+              // On built-in speaker while AI audio is playing, require stronger sustained voice
+              // energy so residual acoustic echo does not cut off the AI reply prematurely.
+              if self.state.phase == .responding {
+                let speakerPlaybackActive = self.audioRoute == .speaker && self.audio.liveOutputLevel > 0.025
+                if speakerPlaybackActive {
+                  if event.observation.level >= 0.16 {
+                    self.speakerBargeInFrames += 1
+                    if self.speakerBargeInFrames >= 4 {
+                      self.speakerBargeInFrames = 0
+                      self.audio.interruptPlayback()
+                    }
+                  } else {
+                    self.speakerBargeInFrames = 0
+                  }
+                } else if event.observation.speechStarted {
+                  self.speakerBargeInFrames = 0
+                  self.audio.interruptPlayback()
+                }
+              } else {
+                self.speakerBargeInFrames = 0
               }
               guard self.send?([
                 "t": .string("brain_voice_input_audio"),
@@ -142,6 +221,13 @@ final class GlobalCallController: ObservableObject {
               ]) == true else {
                 self.stop(error: "语音连接已断开。")
                 return
+              }
+              if !self.sentFirstInputChunk {
+                self.sentFirstInputChunk = true
+                self.recordDiagnostic("first_input_chunk", requestID: id, fields: [
+                  "bytes": String(event.pcm16.count),
+                  "level": String(format: "%.3f", event.observation.level),
+                ])
               }
               if self.activeWorkflow == .silent {
                 if event.observation.isSpeaking || event.observation.speechStarted {
@@ -186,9 +272,10 @@ final class GlobalCallController: ObservableObject {
       }
 
     case "brain_voice_output_audio":
+      let sampleRate = message.int("sampleRate") ?? 24_000
       guard audioStarted, !textOnly,
         let data = message.data("data"),
-        message.int("sampleRate") == 24_000
+        sampleRate == 24_000
       else { return }
       audio.enqueuePlayback(data) { [weak self] in
         Task { @MainActor in
@@ -202,9 +289,11 @@ final class GlobalCallController: ObservableObject {
       case "responding":
         caption = ""
         activeToolSummary = nil
+        speakerBargeInFrames = 0
         state.update(.responding, for: id)
       case "listening":
         activeToolSummary = nil
+        speakerBargeInFrames = 0
         state.update(.listening, for: id)
       case "tool":
         activeToolSummary = message.string("toolSummary") ?? message.string("toolName")
@@ -252,7 +341,10 @@ final class GlobalCallController: ObservableObject {
 
   func toggleMute() {
     muted.toggle()
-    if muted { inputLevel = 0 }
+    if muted {
+      inputLevel = 0
+      speakerBargeInFrames = 0
+    }
   }
 
   func toggleSpeaker() {
@@ -277,7 +369,10 @@ final class GlobalCallController: ObservableObject {
   func setTextOnly(_ enabled: Bool) {
     textOnly = enabled
     guard let id = state.requestID else { return }
-    if enabled { audio.interruptPlayback() }
+    if enabled {
+      audio.interruptPlayback()
+      outputLevel = 0
+    }
     _ = send?([
       "t": .string("brain_voice_output_mode"),
       "requestId": .string(id),
@@ -291,8 +386,12 @@ final class GlobalCallController: ObservableObject {
     audioStarted = false
     muted = true
     inputLevel = 0
+    outputLevel = 0
+    callStartedAt = nil
     isInterrupted = false
     hasUncommittedSilentAudio = false
+    sentFirstInputChunk = false
+    speakerBargeInFrames = 0
     activeToolSummary = nil
     UIApplication.shared.isIdleTimerDisabled = false
     if let error { self.error = error }
@@ -301,12 +400,28 @@ final class GlobalCallController: ObservableObject {
     observers.forEach(NotificationCenter.default.removeObserver)
     observers = []
     if let id {
+      recordDiagnostic("call_stopped", requestID: id, fields: [
+        "reason": error == nil ? "hangup" : "error",
+      ])
       _ = send?(["t": .string("brain_voice_stop"), "requestId": .string(id)])
     }
     Task {
       await audio.stop()
       state.didStop()
     }
+  }
+
+  private func recordDiagnostic(_ event: String, requestID: String, fields: [String: String]) {
+    var payload: [String: MessagePackValue] = [
+      "t": .string("brain_voice_diagnostic"),
+      "requestId": .string(requestID),
+      "event": .string(event),
+      "fields": .map(fields.mapValues(MessagePackValue.string)),
+    ]
+    if let activeProviderName, ["bailian", "volcengine"].contains(activeProviderName) {
+      payload["provider"] = .string(activeProviderName)
+    }
+    _ = send?(payload)
   }
 
   private func observeAudioSession() {
@@ -335,6 +450,7 @@ final class GlobalCallController: ObservableObject {
           case .began:
             self.isInterrupted = true
             self.inputLevel = 0
+            self.outputLevel = 0
             self.audio.interruptPlayback()
           case .ended:
             let rawOptions = note.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0

@@ -192,6 +192,7 @@ struct GlobalConversationView: View {
         connected: model.isConnected,
         tier: model.modelTier,
         supportsSilentCall: model.supportsSilentCall,
+        autoStart: callPresentationID != nil,
         phoneActions: phoneActions
       )
     }
@@ -282,7 +283,12 @@ struct GlobalConversationView: View {
         showCallSheet = true
       } label: {
         HStack(spacing: 8) {
-          Circle().fill(Color.blue).frame(width: 8, height: 8)
+          VoiceAuraOrbView(
+            mode: model.call.auraMode,
+            levelProvider: { model.call.liveAuraEnergy() },
+            compact: true
+          )
+          .frame(width: 24, height: 24)
           Text(model.call.status)
             .font(.caption.weight(.semibold))
             .foregroundStyle(.primary)
