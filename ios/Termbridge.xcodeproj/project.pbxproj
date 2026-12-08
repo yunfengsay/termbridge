@@ -72,6 +72,7 @@
 		6AE2D1F270DE9A2A97B46BEF /* HMACHelper.swift in Sources */ = {isa = PBXBuildFile; fileRef = F6AEF72EB5FB89040B2E61BF /* HMACHelper.swift */; };
 		6C1EB31F6E2618412BC6F33F /* LANConnectionTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5C372819549D38901C07A6B2 /* LANConnectionTests.swift */; };
 		6C7A27F8053644391529F4FE /* NotificationCoordinator.swift in Sources */ = {isa = PBXBuildFile; fileRef = D3C99A6F19CEA9CA11C07D48 /* NotificationCoordinator.swift */; };
+		6E4E3A254A47D701F28F61D3 /* IMEComposerField.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0676A6492BF4A1842255F097 /* IMEComposerField.swift */; };
 		7182827FBA6DC24161C3997C /* RemoteBrowserScreen.swift in Sources */ = {isa = PBXBuildFile; fileRef = 89EBE0EF680C0748215E7402 /* RemoteBrowserScreen.swift */; };
 		7A0F36E510A649A10752A91E /* IOSPhoneActions.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8BB292EE04198EA4B7C96944 /* IOSPhoneActions.swift */; };
 		7A572EA2F89177B08E25B4C3 /* BrainTimelineState.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3AE227F23C62DED321BE7973 /* BrainTimelineState.swift */; };
@@ -198,6 +199,7 @@
 		01D1246472B8231DD53B530C /* AppIcon1024.png */ = {isa = PBXFileReference; lastKnownFileType = image.png; path = AppIcon1024.png; sourceTree = "<group>"; };
 		01E37B637EB23894A07F8C5C /* ShareDestinationSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ShareDestinationSheet.swift; sourceTree = "<group>"; };
 		03971BE3DB8283D05A3430F5 /* DirectWebSocket.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DirectWebSocket.swift; sourceTree = "<group>"; };
+		0676A6492BF4A1842255F097 /* IMEComposerField.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = IMEComposerField.swift; sourceTree = "<group>"; };
 		098EF28679CB153BA8EDA447 /* ConnectionSettingsTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ConnectionSettingsTests.swift; sourceTree = "<group>"; };
 		0AEE247566BCD6BF5D68FD4D /* AppIcon40.png */ = {isa = PBXFileReference; lastKnownFileType = image.png; path = AppIcon40.png; sourceTree = "<group>"; };
 		0CC58AF6D26775A420BEA332 /* ReviewNavigatorPresentation.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReviewNavigatorPresentation.swift; sourceTree = "<group>"; };
@@ -468,6 +470,7 @@
 				B6049B66ED2408C5F7A30809 /* ConnectionSettingsView.swift */,
 				36DA71A708A085B5EE03C4B7 /* GlobalConversationView.swift */,
 				34FE5179E9EABA6FDA809B1A /* GlobalConversationViewModel.swift */,
+				0676A6492BF4A1842255F097 /* IMEComposerField.swift */,
 				CFDF69C37676E006EF5A242D /* PairingImportView.swift */,
 				689852B2A3E82E4C3D893CA5 /* RemoteDesktopScreen.swift */,
 				61EA5F883556F8916C555AC6 /* ReviewScreen.swift */,
@@ -882,6 +885,7 @@
 				4AE67B8D3988BB8A314AC6A1 /* GlobalConversationView.swift in Sources */,
 				F05786867B6400FA7383A811 /* GlobalConversationViewModel.swift in Sources */,
 				26E034AB2886EF4B270D0378 /* HMACHelper.swift in Sources */,
+				6E4E3A254A47D701F28F61D3 /* IMEComposerField.swift in Sources */,
 				9C28630D5D2FE72F9F547369 /* IOSLocalProxyServer.swift in Sources */,
 				38F02B190668CF176DEC3976 /* IOSPhoneActionCenter.swift in Sources */,
 				7A0F36E510A649A10752A91E /* IOSPhoneActions.swift in Sources */,

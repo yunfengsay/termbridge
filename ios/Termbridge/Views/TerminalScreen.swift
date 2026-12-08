@@ -5,7 +5,7 @@ import UniformTypeIdentifiers
 struct TerminalScreen: View {
   @ObservedObject var model: TerminalViewModel
   var switchToChat: (() -> Void)? = nil
-  @FocusState private var composerFocused: Bool
+  @State private var focusTrigger = 0
   @State private var showsFiles = false
   @State private var showsPhotos = false
   @State private var photos: [PhotosPickerItem] = []
@@ -80,7 +80,7 @@ struct TerminalScreen: View {
     .toolbarBackground(.visible, for: .navigationBar)
     .toolbar {
       ToolbarItemGroup(placement: .topBarTrailing) {
-        Button("Keyboard", systemImage: "keyboard") { composerFocused = true }
+        Button("Keyboard", systemImage: "keyboard") { focusTrigger += 1 }
         if let route = model.reviewRoute {
           NavigationLink(value: route) {
             Label("Review changes", systemImage: "arrow.triangle.branch")
@@ -165,33 +165,25 @@ struct TerminalScreen: View {
       .accessibilityLabel("添加附件")
       .accessibilityIdentifier("terminal-add-attachment")
       .disabled(model.attachmentQueue.items.count >= ComposerAttachmentQueue.limit)
-      TextField(
-        "",
+      SingleLineComposerField(
         text: $model.draft,
-        prompt: Text("给这个 Agent 发消息").foregroundStyle(Color.white.opacity(0.45))
-      )
-        .focused($composerFocused)
-        .foregroundStyle(Color(white: 0.94))
-        .tint(Color(red: 0.45, green: 0.78, blue: 1.0))
-        .textInputAutocapitalization(.never)
-        .autocorrectionDisabled()
-        .submitLabel(.send)
-        .onSubmit {
+        placeholder: "给这个 Agent 发消息",
+        focusTrigger: focusTrigger,
+        onSubmit: {
           model.submitComposer()
-          composerFocused = true
-        }
-        .onChange(of: model.draft) { oldValue, newValue in
+        },
+        onTextChange: { oldValue, newValue in
           model.consumeModifierKeystrokeIfNeeded(oldDraft: oldValue, newDraft: newValue)
         }
-        .font(.system(.body, design: .monospaced))
-        .padding(.horizontal, 12)
-        .padding(.vertical, 9)
-        .background(
-          Color.white.opacity(0.10), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+      )
+      .frame(minHeight: 22)
+      .padding(.horizontal, 12)
+      .padding(.vertical, 9)
+      .background(
+        Color.white.opacity(0.10), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
 
       Button {
         model.submitComposer()
-        composerFocused = true
       } label: {
         Image(systemName: "arrow.up.circle.fill").font(.system(size: 27))
       }

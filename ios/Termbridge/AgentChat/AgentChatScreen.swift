@@ -83,7 +83,7 @@ struct AgentChatScreen: View {
   let title: String
   let openTerminal: () -> Void
   @Environment(\.scenePhase) private var scenePhase
-  @FocusState private var composerFocused: Bool
+  @State private var focusTrigger = 0
 
   var body: some View {
     VStack(spacing: 0) {
@@ -122,18 +122,18 @@ struct AgentChatScreen: View {
           }
         }
         HStack(alignment: .bottom, spacing: 8) {
-          TextField("给这个 Agent 发消息", text: $model.composer.draft, axis: .vertical)
-            .lineLimit(1...6)
-            .focused($composerFocused)
-            .foregroundStyle(.primary)
-            .textInputAutocapitalization(.never)
-            .autocorrectionDisabled()
-            .padding(.horizontal, 12).padding(.vertical, 9)
-            .background(.quaternary, in: RoundedRectangle(cornerRadius: 12))
-            .accessibilityIdentifier("agent-chat-composer")
+          MultiLineComposerField(
+            text: $model.composer.draft,
+            placeholder: "给这个 Agent 发消息",
+            focusTrigger: focusTrigger,
+            autocapitalization: .none,
+            autocorrection: .no
+          )
+          .padding(.horizontal, 12).padding(.vertical, 9)
+          .background(.quaternary, in: RoundedRectangle(cornerRadius: 12))
+          .accessibilityIdentifier("agent-chat-composer")
           Button {
             model.send()
-            composerFocused = true
           } label: {
             Image(systemName: "arrow.up.circle.fill").font(.system(size: 30))
           }
@@ -152,7 +152,7 @@ struct AgentChatScreen: View {
         Menu {
           Button("切换至终端视图", systemImage: "terminal", action: openTerminal)
           Divider()
-          Button("显示键盘", systemImage: "keyboard") { composerFocused = true }
+          Button("显示键盘", systemImage: "keyboard") { focusTrigger += 1 }
           Button("重新连接", systemImage: "arrow.clockwise", action: model.reconnect)
           Divider()
           Label("附件、停止与审批请在终端操作", systemImage: "info.circle")

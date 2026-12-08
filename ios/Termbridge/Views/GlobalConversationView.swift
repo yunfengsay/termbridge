@@ -420,21 +420,18 @@ struct GlobalConversationView: View {
           .accessibilityIdentifier("global-dictation")
         }
 
-        TextField(
-          model.dictation.isRecording ? "正在听写，说完可点击停止或说“发送”…" : "向 Global 提问或派发任务…",
+        MultiLineComposerField(
           text: $model.draft,
-          axis: .vertical
+          placeholder: model.dictation.isRecording
+            ? "正在听写，说完可点击停止或说“发送”…"
+            : "向 Global 提问或派发任务…"
         )
-          .foregroundStyle(.primary)
-          .lineLimit(1...6)
-          .textFieldStyle(.plain)
-          .padding(.horizontal, 12)
-          .padding(.vertical, 10)
-          .background(
-            Color(.secondarySystemGroupedBackground),
-            in: RoundedRectangle(cornerRadius: 14, style: .continuous)
-          )
-          .onSubmit(model.send)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .background(
+          Color(.secondarySystemGroupedBackground),
+          in: RoundedRectangle(cornerRadius: 14, style: .continuous)
+        )
 
         if model.activeCancellableRequestID != nil {
           Button {
