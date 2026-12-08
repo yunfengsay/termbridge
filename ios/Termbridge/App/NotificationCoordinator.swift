@@ -1,9 +1,11 @@
+import Combine
 import Foundation
 import UserNotifications
 
-final class NotificationCoordinator: NSObject, UNUserNotificationCenterDelegate {
+final class NotificationCoordinator: NSObject, ObservableObject, UNUserNotificationCenterDelegate {
   static let shared = NotificationCoordinator()
-  private var pendingRoute: [AnyHashable: Any]?
+
+  @Published private(set) var pendingRoute: NotificationRoute?
 
   func configure() {
     UNUserNotificationCenter.current().delegate = self
@@ -17,53 +19,65 @@ final class NotificationCoordinator: NSObject, UNUserNotificationCenterDelegate 
 
   func notifyCompletion(_ session: SessionInfo, profile: ConnectionSettings) {
     let content = UNMutableNotificationContent()
-    content.title = "Agent finished"
-    content.body = "\(session.displayName) completed on \(profile.displayName)"
+    content.title = "\(session.displayName) 已完成"
     if let preview = session.preview?.trimmingCharacters(in: .whitespacesAndNewlines),
-      !preview.isEmpty { content.subtitle = String(preview.prefix(140)) }
+      !preview.isEmpty
+    {
+      content.body = String(preview.prefix(140))
+    } else {
+      content.body = "在 \(profile.displayName) 上已完成，点击查看"
+    }
     content.sound = .default
     content.threadIdentifier = "termbridge:\(profile.hostID)"
-    content.userInfo = [
-      NotificationRouteKey.hostID: profile.hostID,
-      NotificationRouteKey.sessionID: session.sessionID,
-      NotificationRouteKey.displayName: session.displayName,
-      NotificationRouteKey.source: session.source,
-    ]
+
+    // One-shot Global worker sessions (`sess-*`) exit upon completion; route directly to Global
+    // where their full result is preserved, while live Herdr/PTY sessions open directly into detail.
+    let route: NotificationRoute = session.sessionID.hasPrefix("sess-")
+      ? .global(hostID: profile.hostID)
+      : .session(
+        SessionDeepLink(
+          hostID: profile.hostID,
+          sessionID: session.sessionID,
+          displayName: session.displayName,
+          source: session.source
+        )
+      )
+    content.userInfo = route.userInfo
+
     let identifier = "\(profile.hostID):\(session.sessionID):\(Int(session.completedAtMilliseconds ?? 0))"
     UNUserNotificationCenter.current().add(
       UNNotificationRequest(identifier: identifier, content: content, trigger: nil))
   }
 
-  func takePendingRoute() -> [AnyHashable: Any]? {
+  @MainActor
+  func takePendingRoute() -> NotificationRoute? {
     defer { pendingRoute = nil }
     return pendingRoute
   }
 
   func userNotificationCenter(
     _ center: UNUserNotificationCenter,
-    willPresent notification: UNNotification
-  ) async -> UNNotificationPresentationOptions {
-    [.banner, .list, .sound]
+    willPresent notification: UNNotification,
+    withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void
+  ) {
+    completionHandler([.banner, .list, .sound])
   }
 
   func userNotificationCenter(
     _ center: UNUserNotificationCenter,
-    didReceive response: UNNotificationResponse
-  ) async {
-    await MainActor.run { self.postRoute(response.notification.request.content.userInfo) }
+    didReceive response: UNNotificationResponse,
+    withCompletionHandler completionHandler: @escaping () -> Void
+  ) {
+    let userInfo = response.notification.request.content.userInfo
+    DispatchQueue.main.async {
+      self.stageRoute(from: userInfo)
+      completionHandler()
+    }
   }
 
-  @MainActor private func postRoute(_ userInfo: [AnyHashable: Any]) {
-    guard let sessionID = userInfo[NotificationRouteKey.sessionID] as? String else { return }
-    pendingRoute = userInfo
-    NotificationCenter.default.post(
-      name: .termbridgeOpenSession,
-      object: nil,
-      userInfo: [
-        NotificationRouteKey.hostID: userInfo[NotificationRouteKey.hostID] as? String ?? "",
-        NotificationRouteKey.sessionID: sessionID,
-        NotificationRouteKey.displayName: userInfo[NotificationRouteKey.displayName] as? String ?? "Agent",
-        NotificationRouteKey.source: userInfo[NotificationRouteKey.source] as? String ?? "herdr",
-      ])
+  @MainActor
+  private func stageRoute(from userInfo: [AnyHashable: Any]) {
+    guard let route = NotificationRoute(userInfo: userInfo) else { return }
+    pendingRoute = route
   }
 }

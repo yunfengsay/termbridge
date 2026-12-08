@@ -3,8 +3,10 @@ import SwiftUI
 struct SessionListView: View {
   @Environment(\.scenePhase) private var scenePhase
   @StateObject private var model = SessionListViewModel()
+  @State private var preferredCompactColumn: NavigationSplitViewColumn = .detail
   @State private var sidebarItem: SidebarItem?
   @State private var terminalPath = NavigationPath()
+  @State private var suppressNextSidebarClear = false
   @State private var showSettings = !SettingsStore.isConfigured
   @State private var showNewSession = false
   @State private var showDesktop = false
@@ -18,7 +20,7 @@ struct SessionListView: View {
   @State private var routeError: String?
 
   var body: some View {
-    NavigationSplitView {
+    NavigationSplitView(preferredCompactColumn: $preferredCompactColumn) {
       sidebar
         .navigationSplitViewColumnWidth(min: 220, ideal: 260, max: 320)
     } detail: {
@@ -49,8 +51,8 @@ struct SessionListView: View {
             )
           }
         }
-        .navigationDestination(for: TerminalRoute.self) { SessionScreen(route: $0) }
-        .navigationDestination(for: ReviewRoute.self) { ReviewScreen(route: $0) }
+        .navigationDestination(for: TerminalRoute.self) { SessionScreen(route: $0).id($0.id) }
+        .navigationDestination(for: ReviewRoute.self) { ReviewScreen(route: $0).id($0.id) }
       }
     }
     .navigationSplitViewStyle(.balanced)
@@ -104,9 +106,7 @@ struct SessionListView: View {
       if sidebarItem == nil { sidebarItem = .mac(model.activeProfile.profileID) }
       model.start()
       if SettingsStore.isConfigured { NotificationCoordinator.shared.requestAuthorization() }
-      if let pending = NotificationCoordinator.shared.takePendingRoute() {
-        handleNotification(pending)
-      }
+      consumePendingNotification()
       if GlobalCallIntentRoute.take() {
         openGlobalCall(hostID: "")
       }
@@ -114,12 +114,19 @@ struct SessionListView: View {
     }
     .onChange(of: scenePhase) { _, phase in
       if phase == .active {
+        consumePendingNotification()
         checkPendingSharedInbox()
       }
     }
     .onDisappear { model.stop() }
-    .onChange(of: sidebarItem) { _, item in
-      terminalPath = NavigationPath()
+    .onChange(of: sidebarItem) { oldItem, item in
+      // Initial default assignment (`nil -> .mac(...)`) or programmatic deep-link routing must not
+      // wipe a freshly-pushed notification/widget destination from `terminalPath`.
+      if suppressNextSidebarClear {
+        suppressNextSidebarClear = false
+      } else if oldItem != nil && oldItem != item {
+        terminalPath = NavigationPath()
+      }
       // Picking a Mac is the act of switching to it; the detail column then shows
       // that Mac's sessions, so the sidebar can never disagree with what is shown.
       if let profileID = item?.macProfileID, profileID != model.activeProfile.profileID {
@@ -127,12 +134,13 @@ struct SessionListView: View {
       }
     }
     .onOpenURL(perform: handleURL)
+    .onReceive(NotificationCoordinator.shared.$pendingRoute) { route in
+      guard route != nil else { return }
+      consumePendingNotification()
+    }
     .onReceive(NotificationCenter.default.publisher(for: GlobalCallIntentRoute.notification)) { _ in
       _ = GlobalCallIntentRoute.take()
       openGlobalCall(hostID: "")
-    }
-    .onReceive(NotificationCenter.default.publisher(for: .termbridgeOpenSession)) { note in
-      handleNotification(note.userInfo ?? [:])
     }
     .onReceive(NotificationCenter.default.publisher(for: Notification.Name("termbridgeOpenDesktop"))) { _ in showDesktop = true }
   }
@@ -203,11 +211,17 @@ struct SessionListView: View {
   }
 
   private func handleURL(_ url: URL) {
-    if url.scheme == "termbridge", url.host == "desktop" { showDesktop = true; return }
+    if url.scheme == "termbridge", url.host == "desktop" {
+      dismissActiveModals()
+      showDesktop = true
+      return
+    }
     if url.scheme == "termbridge", url.host == "global",
       url.path.isEmpty || url.path == "/"
     {
-      sidebarItem = .global
+      let hostID = URLComponents(url: url, resolvingAgainstBaseURL: false)?
+        .queryItems?.first(where: { $0.name == "host" })?.value ?? ""
+      openGlobal(hostID: hostID)
       return
     }
     if url.scheme == "termbridge", url.host == "browser" {
@@ -248,10 +262,38 @@ struct SessionListView: View {
     openSession(route)
   }
 
-  private func handleNotification(_ userInfo: [AnyHashable: Any]) {
-    _ = NotificationCoordinator.shared.takePendingRoute()
-    guard let route = SessionDeepLink(userInfo: userInfo) else { return }
-    openSession(route)
+  private func consumePendingNotification() {
+    guard let route = NotificationCoordinator.shared.takePendingRoute() else { return }
+    handleNotificationRoute(route)
+  }
+
+  private func handleNotificationRoute(_ route: NotificationRoute) {
+    dismissActiveModals()
+    switch route {
+    case .session(let link):
+      openSession(link)
+    case .global(let hostID):
+      openGlobal(hostID: hostID)
+    case .globalCall(let hostID):
+      openGlobalCall(hostID: hostID)
+    case .desktop(let hostID):
+      guard selectProfile(hostID: hostID) else { return }
+      preferredCompactColumn = .detail
+      showDesktop = true
+    case .phoneActions(let hostID):
+      guard selectProfile(hostID: hostID) else { return }
+      preferredCompactColumn = .detail
+      showPhoneActions = true
+    }
+  }
+
+  private func dismissActiveModals() {
+    showSettings = false
+    showNewSession = false
+    showDesktop = false
+    showRemoteBrowser = false
+    showPhoneActions = false
+    incomingShare = nil
   }
 
   private func handleShareDeepLink(_ link: ShareDeepLink) {
@@ -304,6 +346,7 @@ struct SessionListView: View {
   private func routeShareToGlobal(_ payload: SharedIncomingPayload) {
     incomingShare = nil
     ShareHandoffStore.shared.stageForGlobal(payload)
+    preferredCompactColumn = .detail
     if sidebarItem != .global {
       sidebarItem = .global
     }
@@ -319,19 +362,32 @@ struct SessionListView: View {
     push(TerminalRoute.attach(session))
   }
 
+  private func openGlobal(hostID: String) {
+    guard selectProfile(hostID: hostID) else { return }
+    dismissActiveModals()
+    terminalPath = NavigationPath()
+    sidebarItem = .global
+    preferredCompactColumn = .detail
+  }
+
   private func openGlobalCall(hostID: String) {
     guard selectProfile(hostID: hostID) else { return }
+    dismissActiveModals()
+    terminalPath = NavigationPath()
     sidebarItem = .global
+    preferredCompactColumn = .detail
     callPresentationID = UUID()
   }
 
   private func openReview(_ deepLink: ReviewDeepLink) {
     guard selectProfile(hostID: deepLink.hostID) else { return }
+    dismissActiveModals()
     push(deepLink.route)
   }
 
   private func openSession(_ deepLink: SessionDeepLink) {
     guard selectProfile(hostID: deepLink.hostID) else { return }
+    dismissActiveModals()
     push(
       TerminalRoute.attach(
         sessionID: deepLink.sessionID, displayName: deepLink.displayName,
@@ -340,7 +396,10 @@ struct SessionListView: View {
 
   private func selectProfile(hostID: String) -> Bool {
     guard !hostID.isEmpty else { return true }
-    guard let profile = SettingsStore.profiles().first(where: { $0.hostID == hostID }) else {
+    let profiles = SettingsStore.profiles()
+    let matched = profiles.first(where: { $0.hostID == hostID })
+      ?? (profiles.count == 1 ? profiles.first : nil)
+    guard let profile = matched else {
       routeError = "The Mac profile for this session is no longer available. Pair it again first."
       return false
     }
@@ -353,12 +412,27 @@ struct SessionListView: View {
 
   private func push<Route: Hashable>(_ route: Route) {
     let target = SidebarItem.mac(model.activeProfile.profileID)
+    preferredCompactColumn = .detail
     if sidebarItem == target {
-      terminalPath = NavigationPath([route])
+      if terminalPath.isEmpty {
+        terminalPath = NavigationPath([route])
+      } else {
+        // Give UINavigationController one transition beat to pop the previous session cleanly
+        // before pushing the notification/deep-link target.
+        terminalPath = NavigationPath()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+          preferredCompactColumn = .detail
+          terminalPath.append(route)
+        }
+      }
     } else {
-      // Selecting the Mac clears the stack, so the route has to land after it.
+      suppressNextSidebarClear = true
       sidebarItem = target
-      DispatchQueue.main.async { terminalPath = NavigationPath([route]) }
+      terminalPath = NavigationPath()
+      DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
+        preferredCompactColumn = .detail
+        terminalPath = NavigationPath([route])
+      }
     }
   }
 }

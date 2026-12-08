@@ -16,6 +16,34 @@ final class DeepLinkTests: XCTestCase {
   func testRejectsMissingNotificationSession() {
     XCTAssertNil(SessionDeepLink(userInfo: ["hostId": "mac-a"]))
   }
+
+  func testNotificationRouteRoundTripsLegacyAndTypedPayloads() {
+    // Legacy payload without `kind` still routes to session detail
+    let legacy = NotificationRoute(userInfo: [
+      "hostId": "mac-a",
+      "sessionId": "herdr:w1:p1",
+      "displayName": "Codex",
+      "source": "herdr",
+    ])
+    XCTAssertEqual(
+      legacy,
+      .session(SessionDeepLink(hostID: "mac-a", sessionID: "herdr:w1:p1", displayName: "Codex", source: "herdr"))
+    )
+
+    let globalRoute = NotificationRoute.global(hostID: "mac-a")
+    XCTAssertEqual(NotificationRoute(userInfo: globalRoute.userInfo), globalRoute)
+
+    let callRoute = NotificationRoute.globalCall(hostID: "mac-a")
+    XCTAssertEqual(NotificationRoute(userInfo: callRoute.userInfo), callRoute)
+
+    let desktopRoute = NotificationRoute.desktop(hostID: "mac-a")
+    XCTAssertEqual(NotificationRoute(userInfo: desktopRoute.userInfo), desktopRoute)
+
+    let phoneRoute = NotificationRoute.phoneActions(hostID: "mac-a")
+    XCTAssertEqual(NotificationRoute(userInfo: phoneRoute.userInfo), phoneRoute)
+
+    XCTAssertNil(NotificationRoute(userInfo: [:]))
+  }
 }
 
 final class ReviewDeepLinkTests: XCTestCase {

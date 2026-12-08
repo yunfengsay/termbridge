@@ -61,10 +61,78 @@ extension Notification.Name {
 }
 
 enum NotificationRouteKey {
+  static let kind = "kind"
   static let hostID = "hostId"
   static let sessionID = "sessionId"
   static let displayName = "displayName"
   static let source = "source"
+}
+
+/// Typed destination carried inside local notification `userInfo` payloads.
+/// Remains backwards-compatible with legacy notifications that omit `kind` and carry only `sessionId`.
+enum NotificationRoute: Equatable, Sendable {
+  case session(SessionDeepLink)
+  case global(hostID: String)
+  case globalCall(hostID: String)
+  case desktop(hostID: String)
+  case phoneActions(hostID: String)
+
+  init?(userInfo: [AnyHashable: Any]) {
+    let kind = (userInfo[NotificationRouteKey.kind] as? String)?.lowercased()
+    let hostID = userInfo[NotificationRouteKey.hostID] as? String ?? ""
+    switch kind {
+    case "global":
+      self = .global(hostID: hostID)
+    case "global_call":
+      self = .globalCall(hostID: hostID)
+    case "desktop":
+      self = .desktop(hostID: hostID)
+    case "phone_actions":
+      self = .phoneActions(hostID: hostID)
+    case "session", nil:
+      guard let session = SessionDeepLink(userInfo: userInfo) else { return nil }
+      self = .session(session)
+    default:
+      if let session = SessionDeepLink(userInfo: userInfo) {
+        self = .session(session)
+      } else {
+        return nil
+      }
+    }
+  }
+
+  var userInfo: [String: String] {
+    switch self {
+    case .session(let link):
+      return [
+        NotificationRouteKey.kind: "session",
+        NotificationRouteKey.hostID: link.hostID,
+        NotificationRouteKey.sessionID: link.sessionID,
+        NotificationRouteKey.displayName: link.displayName,
+        NotificationRouteKey.source: link.source,
+      ]
+    case .global(let hostID):
+      return [
+        NotificationRouteKey.kind: "global",
+        NotificationRouteKey.hostID: hostID,
+      ]
+    case .globalCall(let hostID):
+      return [
+        NotificationRouteKey.kind: "global_call",
+        NotificationRouteKey.hostID: hostID,
+      ]
+    case .desktop(let hostID):
+      return [
+        NotificationRouteKey.kind: "desktop",
+        NotificationRouteKey.hostID: hostID,
+      ]
+    case .phoneActions(let hostID):
+      return [
+        NotificationRouteKey.kind: "phone_actions",
+        NotificationRouteKey.hostID: hostID,
+      ]
+    }
+  }
 }
 
 /// `termbridge://review?host=…&id=…&name=…&mode=working` opens the read-only Git
@@ -94,11 +162,18 @@ struct ReviewDeepLink: Equatable {
   }
 }
 
-struct SessionDeepLink: Equatable {
+struct SessionDeepLink: Equatable, Sendable {
   let hostID: String
   let sessionID: String
   let displayName: String
   let source: String
+
+  init(hostID: String, sessionID: String, displayName: String, source: String) {
+    self.hostID = hostID
+    self.sessionID = sessionID
+    self.displayName = displayName
+    self.source = source
+  }
 
   init?(url: URL) {
     guard url.scheme?.lowercased() == "termbridge", url.host?.lowercased() == "session",
