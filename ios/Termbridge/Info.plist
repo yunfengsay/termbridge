@@ -21,33 +21,6 @@
             </array>
         </dict>
     </array>
-    <key>CFBundleIcons</key>
-    <dict>
-        <key>CFBundlePrimaryIcon</key>
-        <dict>
-            <key>CFBundleIconFiles</key>
-            <array>
-                <string>AppIcon20</string>
-                <string>AppIcon29</string>
-                <string>AppIcon40</string>
-                <string>AppIcon60</string>
-            </array>
-        </dict>
-    </dict>
-    <key>CFBundleIcons~ipad</key>
-    <dict>
-        <key>CFBundlePrimaryIcon</key>
-        <dict>
-            <key>CFBundleIconFiles</key>
-            <array>
-                <string>AppIcon20</string>
-                <string>AppIcon29</string>
-                <string>AppIcon40</string>
-                <string>AppIcon76</string>
-                <string>AppIcon83.5</string>
-            </array>
-        </dict>
-    </dict>
     <key>CFBundleInfoDictionaryVersion</key>
     <string>6.0</string>
     <key>CFBundleName</key>

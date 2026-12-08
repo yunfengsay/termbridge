@@ -45,6 +45,7 @@ targets:
         PRODUCT_NAME: Termbridge
         INFOPLIST_FILE: Termbridge/Info.plist
         CODE_SIGN_ENTITLEMENTS: Termbridge/Termbridge.entitlements
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
     scheme:
       testTargets:
         - TermbridgeTests
@@ -70,6 +71,8 @@ targets:
       - path: Termbridge/Networking/SocketWebSocket.swift
       - path: Termbridge/Resources/AgentIconAntigravity.png
         buildPhase: resources
+      - path: Termbridge/Resources/PrivacyInfo.xcprivacy
+        buildPhase: resources
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.termbridge.ios.share
@@ -93,6 +96,8 @@ targets:
       - path: Termbridge/Protocol/MessagePack.swift
       - path: Termbridge/Security/ConnectionSettings.swift
       - path: Termbridge/Resources/AgentIconAntigravity.png
+        buildPhase: resources
+      - path: Termbridge/Resources/PrivacyInfo.xcprivacy
         buildPhase: resources
     settings:
       base:
