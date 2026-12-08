@@ -74,14 +74,19 @@ cp ".build/release/TermBridgeControlCenter" "$contents_dir/MacOS/TermBridgeContr
 cp ".build/checkouts/SwiftTerm/LICENSE" "$contents_dir/Resources/SwiftTerm-LICENSE.txt"
 ditto ".build/release/SwiftTerm_SwiftTerm.bundle" "$contents_dir/Resources/SwiftTerm_SwiftTerm.bundle"
 ditto ".build/release/TermBridgeControlCenter_TermBridgeControlCenter.bundle" "$contents_dir/Resources/TermBridgeControlCenter_TermBridgeControlCenter.bundle"
-packaged_desktop="$contents_dir/Resources/TermBridgeControlCenter_TermBridgeControlCenter.bundle/Desktop/desktop.js"
+bundle_dir="$contents_dir/Resources/TermBridgeControlCenter_TermBridgeControlCenter.bundle"
+bundle_res_dir="$bundle_dir"
+if [[ -d "$bundle_dir/Contents/Resources" ]]; then
+  bundle_res_dir="$bundle_dir/Contents/Resources"
+fi
+packaged_desktop="$bundle_res_dir/Desktop/desktop.js"
 [[ -f "$packaged_desktop" && "$desktop_ui_sha" == "$(/usr/bin/shasum -a 256 "$packaged_desktop" | cut -d' ' -f1)" ]] || {
   print -u2 'Packaged desktop viewer is missing or stale'; exit 2
 }
 # The three stages must agree: what was generated, what SwiftPM bundled, and
 # what the app carries. A mismatch means a stale renderer is about to ship.
 for file in ${(k)shared_ui_shas}; do
-  packaged="$contents_dir/Resources/TermBridgeControlCenter_TermBridgeControlCenter.bundle/AgentChat/$file"
+  packaged="$bundle_res_dir/AgentChat/$file"
   [[ -f "$packaged" ]] || { print -u2 "Packaged app is missing AgentChat/$file"; exit 2; }
   bundled_ui_sha=$(/usr/bin/shasum -a 256 "$packaged" | cut -d' ' -f1)
   [[ "$bundled_ui_sha" == "${shared_ui_shas[$file]}" ]] || {
@@ -89,7 +94,7 @@ for file in ${(k)shared_ui_shas}; do
   }
 done
 for file in ${(k)markdown_ui_shas}; do
-  packaged="$contents_dir/Resources/TermBridgeControlCenter_TermBridgeControlCenter.bundle/MarkdownPreview/$file"
+  packaged="$bundle_res_dir/MarkdownPreview/$file"
   [[ -f "$packaged" ]] || { print -u2 "Packaged app is missing MarkdownPreview/$file"; exit 2; }
   bundled_md_sha=$(/usr/bin/shasum -a 256 "$packaged" | cut -d' ' -f1)
   [[ "$bundled_md_sha" == "${markdown_ui_shas[$file]}" ]] || {

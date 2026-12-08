@@ -52,15 +52,34 @@ enum HerdrTerminalIdentity {
             let workspaceID = pane["workspace_id"] as? String
             let workspace = workspaces.first { $0["workspace_id"] as? String == workspaceID }
             let agent = agents.first { $0["pane_id"] as? String == id }
-            let title = workspace?["label"] as? String ?? workspaceID
-            let kind = pane["display_agent"] as? String ?? pane["agent"] as? String ?? agent?["agent"] as? String
+            let workspaceLabel = nonempty(workspace?["label"] as? String) ?? nonempty(workspaceID)
+            let kind = nonempty(pane["display_agent"] as? String)
+                ?? nonempty(pane["agent"] as? String)
+                ?? nonempty(agent?["agent"] as? String)
+            let explicitName = nonempty(agent?["name"] as? String)
+                ?? nonempty(pane["title"] as? String)
+                ?? nonempty(pane["label"] as? String)
+            let resolvedName: String? = {
+                if let explicitName {
+                    if let kind, explicitName.caseInsensitiveCompare(kind) == .orderedSame, let workspaceLabel {
+                        return workspaceLabel
+                    }
+                    return explicitName
+                }
+                return workspaceLabel ?? kind
+            }()
+            let cwd = nonempty(pane["foreground_cwd"] as? String)
+                ?? nonempty(agent?["foreground_cwd"] as? String)
+                ?? nonempty(pane["cwd"] as? String)
+                ?? nonempty(agent?["cwd"] as? String)
             let rawTitle = pane["terminal_title_stripped"] as? String ?? pane["terminal_title"] as? String
             let meaningfulTitle = GlobalAgentContextBuilder.cleanMeaningfulTitle(rawTitle)
             return AgentRecord(sessionId: "herdr:" + id, source: "herdr",
-                name: agent?["name"] as? String ?? pane["title"] as? String ?? pane["label"] as? String ?? kind ?? title,
-                workspace: title, paneId: id, agent: kind,
-                status: agent?["agent_status"] as? String ?? pane["agent_status"] as? String ?? "unknown",
-                preview: meaningfulTitle, lastSeenAt: now.timeIntervalSince1970 * 1000, statusChangedAt: 0, present: true)
+                name: resolvedName,
+                workspace: workspaceLabel, paneId: id, agent: kind,
+                status: nonempty(agent?["agent_status"] as? String) ?? nonempty(pane["agent_status"] as? String) ?? "unknown",
+                preview: meaningfulTitle, lastSeenAt: now.timeIntervalSince1970 * 1000, statusChangedAt: 0, present: true,
+                cwd: cwd)
         }
     }
 
@@ -111,6 +130,13 @@ enum HerdrTerminalIdentity {
             throw ResolutionError.invalidSnapshot
         }
         return snapshot
+    }
+
+    private static func nonempty(_ value: String?) -> String? {
+        guard let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+            return nil
+        }
+        return trimmed
     }
 
     enum ResolutionError: LocalizedError, Equatable {

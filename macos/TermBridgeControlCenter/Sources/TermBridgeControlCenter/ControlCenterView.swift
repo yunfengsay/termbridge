@@ -640,6 +640,14 @@ private struct AgentRow: View {
         return agent.summary
     }
 
+    private var agentRuntimeTag: String? {
+        guard let raw = agent.agent?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+            return nil
+        }
+        if raw.caseInsensitiveCompare(primaryTitle) == .orderedSame { return nil }
+        return raw
+    }
+
     var body: some View {
         HStack(alignment: .top, spacing: 11) {
             Button(action: open) {
@@ -653,6 +661,12 @@ private struct AgentRow: View {
                             Text(primaryTitle)
                                 .font(.system(size: 13, weight: .semibold))
                                 .lineLimit(1)
+                            if let runtime = agentRuntimeTag {
+                                Text(runtime)
+                                    .font(.system(size: 10, weight: .medium, design: .monospaced))
+                                    .foregroundStyle(.secondary)
+                                    .fixedSize()
+                            }
                             Text(statusTagText)
                                 .font(.system(size: 9, weight: .bold, design: .monospaced))
                                 .foregroundStyle(statusTextColor)

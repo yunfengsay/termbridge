@@ -382,12 +382,22 @@ final class ControlCenterModel: ObservableObject, @preconcurrency TermbridgeClie
             guard !Task.isCancelled, let self else { return }
             self.localRefresh = nil
             // Only recent Host-owned PTYs may supplement the live Herdr list.
-            // Cached Herdr rows can never make a missing pane selectable.
+            // Cached Herdr rows can never make a missing pane selectable, but fresh Host
+            // context metadata (preview, cwd, statusChangedAt, OSC progress/title) enriches
+            // panes confirmed present in the live Herdr snapshot.
             let age = snapshot.map { Date().timeIntervalSince1970 - $0.generatedAt / 1000 } ?? .infinity
-            let ptys = age >= -5 && age <= 30 ? snapshot?.records.filter { $0.source != "herdr" && $0.present } ?? [] : []
+            let isFreshContext = age >= -5 && age <= 30
+            let ptys = isFreshContext ? snapshot?.records.filter { $0.source != "herdr" && $0.present } ?? [] : []
+            let cachedHerdrByID: [String: AgentRecord] = isFreshContext
+                ? Dictionary((snapshot?.records.filter { $0.source == "herdr" } ?? []).map { ($0.sessionId, $0) },
+                             uniquingKeysWith: { _, latest in latest })
+                : [:]
             switch result {
             case .success(let live):
-                self.liveLocalAgents = AgentRecord.prioritized(live + ptys)
+                let enrichedLive = live.map { record in
+                    cachedHerdrByID[record.sessionId].map { record.enriched(with: $0) } ?? record
+                }
+                self.liveLocalAgents = AgentRecord.prioritized(enrichedLive + ptys)
                 if self.activeProfileID == nil {
                     self.agents = self.liveLocalAgents
                     self.generatedAt = Date(); self.state = .ready

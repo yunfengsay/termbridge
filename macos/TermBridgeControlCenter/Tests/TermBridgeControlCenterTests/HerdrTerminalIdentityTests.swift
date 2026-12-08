@@ -21,6 +21,16 @@ final class HerdrTerminalIdentityTests: XCTestCase {
         XCTAssertThrowsError(try HerdrTerminalIdentity.agents(snapshot: Data(#"{"result":{"snapshot":{}}}"#.utf8)))
     }
 
+    func testUnnamedPaneUsesWorkspaceLabelInsteadOfBareAgentKindAndPreservesCwd() throws {
+        let data = Data(#"{"result":{"snapshot":{"workspaces":[{"workspace_id":"w2S","label":"termbridge"}],"agents":[{"pane_id":"w2S:p1","name":null,"agent":"agy","agent_status":"working","cwd":"/Users/test/code/termbridge"}],"panes":[{"pane_id":"w2S:p1","workspace_id":"w2S","title":null,"label":null,"agent":"agy","terminal_title_stripped":"proxy && agy --dangerously-skip-permissions","foreground_cwd":"/Users/test/code/termbridge","agent_status":"working"}]}}}"#.utf8)
+        let row = try XCTUnwrap(HerdrTerminalIdentity.agents(snapshot: data).first)
+        XCTAssertEqual(row.displayName, "termbridge")
+        XCTAssertEqual(row.workspace, "termbridge")
+        XCTAssertEqual(row.agent, "agy")
+        XCTAssertEqual(row.cwd, "/Users/test/code/termbridge")
+        XCTAssertEqual(row.summary, "/Users/test/code/termbridge")
+    }
+
     func testMissingPaneDoesNotFallBackToAnotherTerminal() {
         XCTAssertThrowsError(try HerdrTerminalIdentity.terminalId(paneId: "wA:p3", snapshot: snapshot))
     }

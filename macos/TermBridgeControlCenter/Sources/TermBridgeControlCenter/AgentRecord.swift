@@ -13,9 +13,9 @@ struct AgentRecord: Decodable, Identifiable, Equatable, Sendable {
     let paneId: String?
     let agent: String?
     let status: String
-    let preview: String?
+    var preview: String?
     let lastSeenAt: TimeInterval
-    let statusChangedAt: TimeInterval
+    var statusChangedAt: TimeInterval
     let present: Bool
     var createdAt: TimeInterval? = nil
     var statusKind: String? = nil
@@ -73,6 +73,24 @@ struct AgentRecord: Decodable, Identifiable, Equatable, Sendable {
     var summary: String { nonempty(preview) ?? nonempty(statusTitle) ?? compactPath ?? "No recent summary" }
     var needsAttention: Bool { Self.attentionStatuses.contains(status.lowercased()) }
     var isWorking: Bool { Self.workingStatuses.contains(status.lowercased()) }
+
+    /// Enriches a live Herdr row with non-authoritative metadata scraped by the local Host
+    /// (`preview`, `cwd`, `statusChangedAt`, OSC status/progress) while preserving live identity
+    /// and liveness from Herdr itself.
+    func enriched(with cached: AgentRecord) -> AgentRecord {
+        var merged = self
+        if nonempty(merged.preview) == nil { merged.preview = nonempty(cached.preview) }
+        if nonempty(merged.cwd) == nil { merged.cwd = nonempty(cached.cwd) }
+        if merged.statusChangedAt <= 0 && cached.statusChangedAt > 0 {
+            merged.statusChangedAt = cached.statusChangedAt
+        }
+        if merged.createdAt == nil { merged.createdAt = cached.createdAt }
+        if nonempty(merged.statusKind) == nil { merged.statusKind = nonempty(cached.statusKind) }
+        if merged.progress == nil { merged.progress = cached.progress }
+        if nonempty(merged.statusTitle) == nil { merged.statusTitle = nonempty(cached.statusTitle) }
+        if nonempty(merged.statusApp) == nil { merged.statusApp = nonempty(cached.statusApp) }
+        return merged
+    }
 
     static func prioritized(_ records: [AgentRecord]) -> [AgentRecord] {
         records.filter(\.present).sorted { left, right in

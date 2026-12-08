@@ -27,6 +27,27 @@ private final class LocalSourceFixture: @unchecked Sendable {
         XCTAssertTrue(model.agents.isEmpty, "Failure cannot revive the old context file")
     }
 
+    func testFreshContextEnrichesLiveHerdrPreviewWithoutRevivingMissingPanes() async throws {
+        let context = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: context) }
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+        let json = """
+        {"generatedAt":\(nowMs),"records":[
+          {"sessionId":"herdr:live:p7","source":"herdr","name":"live","agent":"codex","status":"working","preview":"Edited 4 files","cwd":"/tmp/demo","lastSeenAt":\(nowMs),"statusChangedAt":\(nowMs),"present":true},
+          {"sessionId":"herdr:stale:p9","source":"herdr","name":"ghost","agent":"agy","status":"idle","preview":"Should not appear","lastSeenAt":\(nowMs),"statusChangedAt":\(nowMs),"present":true}
+        ]}
+        """
+        try Data(json.utf8).write(to: context)
+        let source = LocalSourceFixture()
+        let model = ControlCenterModel(contextURL: context, profiles: [], startServices: false, loadLocalAgents: { try source.load() })
+        defer { model.disconnectTerminals() }
+        try await until { model.state == .ready }
+        XCTAssertEqual(model.agents.map(\.sessionId), ["herdr:live:p7"])
+        XCTAssertEqual(model.agents.first?.preview, "Edited 4 files")
+        XCTAssertEqual(model.agents.first?.cwd, "/tmp/demo")
+        XCTAssertEqual(model.agents.first?.statusChangedAt, TimeInterval(nowMs))
+    }
+
     func testLateLocalResultDoesNotReplaceRemoteHostOrReviveShutdown() async throws {
         for shutdown in [false, true] {
             let started = expectation(description: "Local read started")
