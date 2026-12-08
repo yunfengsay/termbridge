@@ -163,7 +163,7 @@ test('CompletionSupervisor circuit-breaks repeated judge outages and uses fallba
   }
 });
 
-test('resolveBrainAgent supports agy non-interactive print mode alongside codex and claude', () => {
+test('resolveBrainAgent supports agy live stream-json mode alongside codex and claude', () => {
   const resolved = resolveBrainAgent(
     { shell: '/bin/zsh', agents: { agy: 'proxy && agy --dangerously-skip-permissions', codex: 'codex', claude: 'claude' } },
     'agy',
@@ -171,8 +171,9 @@ test('resolveBrainAgent supports agy non-interactive print mode alongside codex 
     '/tmp/result.md',
   );
   assert.ok(resolved);
-  assert.match(resolved.args[1] ?? '', /agy --dangerously-skip-permissions -p "\$TB_BRAIN_PROMPT"/);
+  assert.match(resolved.args[1] ?? '', /agy --dangerously-skip-permissions --output-format stream-json -p "\$TB_BRAIN_PROMPT"/);
   assert.equal(resolved.env.TB_BRAIN_RESULT, '/tmp/result.md');
+  assert.ok(resolved.env.TB_BRAIN_AGY_FORMATTER?.includes('step_update'));
 });
 
 test('toolHistorySummary retains recent turn tool evidence for multi-turn Pi continuity', () => {

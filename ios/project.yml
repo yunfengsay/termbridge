@@ -37,6 +37,8 @@ targets:
     dependencies:
       - target: TermbridgeShare
         embed: true
+      - target: TermbridgeWidget
+        embed: true
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.termbridge.ios
@@ -55,12 +57,49 @@ targets:
           - Info.plist
           - TermbridgeShare.entitlements
       - path: Termbridge/Models/SharedIncomingPayload.swift
+      - path: Termbridge/Models/SessionInfo.swift
+      - path: Termbridge/Models/AgentBrand.swift
+      - path: Termbridge/Views/AgentBrandIcon.swift
+      - path: Termbridge/Terminal/ComposerPayload.swift
+      - path: Termbridge/Protocol/FrameCodec.swift
+      - path: Termbridge/Protocol/MessagePack.swift
+      - path: Termbridge/Security/ConnectionSettings.swift
+      - path: Termbridge/Security/HMACHelper.swift
+      - path: Termbridge/Networking/TermbridgeClient.swift
+      - path: Termbridge/Networking/DirectWebSocket.swift
+      - path: Termbridge/Networking/SocketWebSocket.swift
+      - path: Termbridge/Resources/AgentIconAntigravity.png
+        buildPhase: resources
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.termbridge.ios.share
         PRODUCT_NAME: TermbridgeShare
         INFOPLIST_FILE: TermbridgeShare/Info.plist
         CODE_SIGN_ENTITLEMENTS: TermbridgeShare/TermbridgeShare.entitlements
+        APPLICATION_EXTENSION_API_ONLY: YES
+        SKIP_INSTALL: YES
+  TermbridgeWidget:
+    type: app-extension
+    platform: iOS
+    sources:
+      - path: TermbridgeWidget
+        excludes:
+          - Info.plist
+          - TermbridgeWidget.entitlements
+      - path: Termbridge/Models/SharedIncomingPayload.swift
+      - path: Termbridge/Models/SessionInfo.swift
+      - path: Termbridge/Models/AgentBrand.swift
+      - path: Termbridge/Views/AgentBrandIcon.swift
+      - path: Termbridge/Protocol/MessagePack.swift
+      - path: Termbridge/Security/ConnectionSettings.swift
+      - path: Termbridge/Resources/AgentIconAntigravity.png
+        buildPhase: resources
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.termbridge.ios.widget
+        PRODUCT_NAME: TermbridgeWidget
+        INFOPLIST_FILE: TermbridgeWidget/Info.plist
+        CODE_SIGN_ENTITLEMENTS: TermbridgeWidget/TermbridgeWidget.entitlements
         APPLICATION_EXTENSION_API_ONLY: YES
         SKIP_INSTALL: YES
   TermbridgeTests:

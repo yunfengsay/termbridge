@@ -82,6 +82,86 @@ struct SharedFileItem: Identifiable, Codable, Equatable, Hashable, Sendable {
   }
 }
 
+/// Target conversation selected inside the floating Share Extension sheet.
+enum ShareTargetDestination: Codable, Equatable, Hashable, Sendable {
+  case global
+  case session(id: String, displayName: String, source: String)
+
+  var displayLabel: String {
+    switch self {
+    case .global: return "Global 对话"
+    case .session(_, let name, _): return name
+    }
+  }
+}
+
+/// Codable mirror of `ConnectionSettings` stored inside the shared Keychain group so
+/// `TermbridgeShare` can connect directly to the paired Mac without leaving the source app.
+struct SharedConnectionSnapshot: Codable, Equatable, Sendable {
+  let profileID: UUID
+  let relayURL: String
+  let hostID: String
+  let secret: String
+  let tlsFingerprint: String
+  let hostName: String
+  let modeRawValue: String?
+  let originRawValue: String
+  let alternateRoutes: [SharedRouteSnapshot]
+
+  struct SharedRouteSnapshot: Codable, Equatable, Sendable {
+    let relayURL: String
+    let secret: String
+    let tlsFingerprint: String
+    let modeRawValue: String?
+  }
+}
+
+/// Lightweight Codable mirror of `SessionInfo` cached in the shared Keychain group so the
+/// floating Share Extension displays the live session list immediately on frame 1.
+struct SharedSessionSnapshot: Codable, Equatable, Identifiable, Sendable {
+  let sessionID: String
+  let command: String
+  let cols: Int
+  let rows: Int
+  let createdAtMilliseconds: Double
+  let viewers: Int
+  let source: String
+  let name: String?
+  let workspace: String?
+  let paneID: String?
+  let agent: String?
+  let status: String?
+  let statusKind: String?
+  let progress: Int?
+  let statusTitle: String?
+  let statusApp: String?
+  let cwd: String?
+  let completedAtMilliseconds: Double?
+  let preview: String?
+
+  var id: String { sessionID }
+}
+
+/// Shared state mirrored from the main app into the shared Keychain group for `TermbridgeShare`.
+struct SharedExtensionContext: Codable, Equatable, Sendable {
+  var activeSettings: SharedConnectionSnapshot?
+  var sessions: [SharedSessionSnapshot]
+  var updatedAt: Date
+  var lastDestination: ShareTargetDestination?
+
+  init(
+    activeSettings: SharedConnectionSnapshot? = nil,
+    sessions: [SharedSessionSnapshot] = [],
+    updatedAt: Date = Date(),
+    lastDestination: ShareTargetDestination? = nil
+  ) {
+    self.activeSettings = activeSettings
+    self.sessions = sessions
+    self.updatedAt = updatedAt
+    self.lastDestination = lastDestination
+  }
+}
+
 /// Unified payload passed from the iOS Share Extension (or `termbridge://share` URL)
 /// into the main Termbridge app.
 struct SharedIncomingPayload: Identifiable, Codable, Equatable, Sendable {
@@ -90,12 +170,14 @@ struct SharedIncomingPayload: Identifiable, Codable, Equatable, Sendable {
   var text: String
   var links: [SharedLinkCard]
   var files: [SharedFileItem]
+  /// Optional destination already selected in the floating Share Extension sheet.
+  var destination: ShareTargetDestination?
   /// Local directory containing `files` once materialized into the main app's temporary workspace.
   /// Not persisted to JSON; populated by `SharedInboxStore.takePayload`.
   var baseDirectoryPath: String?
 
   enum CodingKeys: String, CodingKey {
-    case id, createdAt, text, links, files
+    case id, createdAt, text, links, files, destination
   }
 
   init(
@@ -104,6 +186,7 @@ struct SharedIncomingPayload: Identifiable, Codable, Equatable, Sendable {
     text: String = "",
     links: [SharedLinkCard] = [],
     files: [SharedFileItem] = [],
+    destination: ShareTargetDestination? = nil,
     baseDirectoryPath: String? = nil
   ) {
     self.id = id
@@ -111,6 +194,7 @@ struct SharedIncomingPayload: Identifiable, Codable, Equatable, Sendable {
     self.text = text.trimmingCharacters(in: .whitespacesAndNewlines)
     self.links = links
     self.files = files
+    self.destination = destination
     self.baseDirectoryPath = baseDirectoryPath
   }
 
@@ -603,5 +687,183 @@ enum SharedInboxStore {
         try? FileManager.default.removeItem(at: dir)
       }
     }
+  }
+}
+
+/// Persists the active connection snapshot, recent session list, and last chosen share target
+/// inside the shared Keychain group (`<TeamID>.com.termbridge.ios.sharebox`) so `TermbridgeShare`
+/// can render destinations and send directly while floating over the source app.
+enum SharedExtensionContextStore {
+  static let keychainService = "com.termbridge.ios.share.context"
+  static let keychainAccount = "active-context"
+
+  static func load(fileURL: URL? = nil) -> SharedExtensionContext? {
+    let data: Data?
+    if let fileURL {
+      data = try? Data(contentsOf: fileURL)
+    } else {
+      data = readKeychain()
+    }
+    guard let data else { return nil }
+    let decoder = JSONDecoder()
+    decoder.dateDecodingStrategy = .iso8601
+    return try? decoder.decode(SharedExtensionContext.self, from: data)
+  }
+
+  static func save(_ context: SharedExtensionContext, fileURL: URL? = nil) {
+    let encoder = JSONEncoder()
+    encoder.dateEncodingStrategy = .iso8601
+    guard let data = try? encoder.encode(context) else { return }
+    if let fileURL {
+      try? FileManager.default.createDirectory(
+        at: fileURL.deletingLastPathComponent(),
+        withIntermediateDirectories: true
+      )
+      try? data.write(to: fileURL, options: .atomic)
+      return
+    }
+    writeKeychain(data)
+  }
+
+  static func updateLastDestination(_ destination: ShareTargetDestination, fileURL: URL? = nil) {
+    var context = load(fileURL: fileURL) ?? SharedExtensionContext()
+    context.lastDestination = destination
+    save(context, fileURL: fileURL)
+  }
+
+  static func sync(
+    settings: ConnectionSettings,
+    sessions: [SessionInfo],
+    fileURL: URL? = nil
+  ) {
+    var context = load(fileURL: fileURL) ?? SharedExtensionContext()
+    if settings.validationError == nil {
+      context.activeSettings = SharedConnectionSnapshot(settings: settings)
+    }
+    if !sessions.isEmpty {
+      context.sessions = sessions.map(SharedSessionSnapshot.init(session:))
+    }
+    context.updatedAt = Date()
+    save(context, fileURL: fileURL)
+  }
+
+  private static func baseQuery() -> [String: Any] {
+    var query: [String: Any] = [
+      kSecClass as String: kSecClassGenericPassword,
+      kSecAttrService as String: keychainService,
+      kSecAttrAccount as String: keychainAccount,
+    ]
+    if let group = SharedInboxStore.keychainAccessGroup {
+      query[kSecAttrAccessGroup as String] = group
+    }
+    return query
+  }
+
+  private static func readKeychain() -> Data? {
+    var query = baseQuery()
+    query[kSecReturnData as String] = true
+    query[kSecMatchLimit as String] = kSecMatchLimitOne
+    var result: AnyObject?
+    let status = SecItemCopyMatching(query as CFDictionary, &result)
+    guard status == errSecSuccess else { return nil }
+    return result as? Data
+  }
+
+  private static func writeKeychain(_ data: Data) {
+    SecItemDelete(baseQuery() as CFDictionary)
+    var add = baseQuery()
+    add[kSecValueData as String] = data
+    add[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+    SecItemAdd(add as CFDictionary, nil)
+  }
+}
+
+extension SharedConnectionSnapshot {
+  init(settings: ConnectionSettings) {
+    profileID = settings.profileID
+    relayURL = settings.relayURL
+    hostID = settings.hostID
+    secret = settings.secret
+    tlsFingerprint = settings.tlsFingerprint
+    hostName = settings.hostName
+    modeRawValue = settings.mode?.rawValue
+    originRawValue = settings.origin.rawValue
+    alternateRoutes = settings.alternateRoutes.map {
+      SharedRouteSnapshot(
+        relayURL: $0.relayURL,
+        secret: $0.secret,
+        tlsFingerprint: $0.tlsFingerprint,
+        modeRawValue: $0.mode?.rawValue
+      )
+    }
+  }
+
+  var connectionSettings: ConnectionSettings {
+    ConnectionSettings(
+      profileID: profileID,
+      relayURL: relayURL,
+      hostID: hostID,
+      secret: secret,
+      tlsFingerprint: tlsFingerprint,
+      hostName: hostName,
+      mode: modeRawValue.flatMap(ConnectionMode.init(rawValue:)),
+      origin: ConnectionOrigin(rawValue: originRawValue) ?? .manual,
+      alternateRoutes: alternateRoutes.map {
+        ConnectionRoute(
+          relayURL: $0.relayURL,
+          secret: $0.secret,
+          tlsFingerprint: $0.tlsFingerprint,
+          mode: $0.modeRawValue.flatMap(ConnectionMode.init(rawValue:))
+        )
+      }
+    )
+  }
+}
+
+extension SharedSessionSnapshot {
+  init(session: SessionInfo) {
+    sessionID = session.sessionID
+    command = session.command
+    cols = session.cols
+    rows = session.rows
+    createdAtMilliseconds = session.createdAtMilliseconds
+    viewers = session.viewers
+    source = session.source
+    name = session.name
+    workspace = session.workspace
+    paneID = session.paneID
+    agent = session.agent
+    status = session.status
+    statusKind = session.statusKind
+    progress = session.progress
+    statusTitle = session.statusTitle
+    statusApp = session.statusApp
+    cwd = session.cwd
+    completedAtMilliseconds = session.completedAtMilliseconds
+    preview = session.preview
+  }
+
+  var sessionInfo: SessionInfo {
+    SessionInfo(
+      sessionID: sessionID,
+      command: command,
+      cols: cols,
+      rows: rows,
+      createdAtMilliseconds: createdAtMilliseconds,
+      viewers: viewers,
+      source: source,
+      name: name,
+      workspace: workspace,
+      paneID: paneID,
+      agent: agent,
+      status: status,
+      statusKind: statusKind,
+      progress: progress,
+      statusTitle: statusTitle,
+      statusApp: statusApp,
+      cwd: cwd,
+      completedAtMilliseconds: completedAtMilliseconds,
+      preview: preview
+    )
   }
 }

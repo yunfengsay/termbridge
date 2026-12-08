@@ -29,6 +29,20 @@ struct TerminalScreen: View {
               .background(Color.black.opacity(0.68), in: Capsule())
               .padding(.top, 10)
               .transition(.opacity)
+          } else if model.isAttached && !model.hasReceivedOutput {
+            HStack(spacing: 8) {
+              ProgressView()
+                .controlSize(.small)
+                .tint(Color.white.opacity(0.8))
+              Text("已连接 · 正在等待 Agent 输出…")
+                .font(.caption.weight(.medium))
+                .foregroundStyle(Color.white.opacity(0.78))
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 7)
+            .background(Color.black.opacity(0.68), in: Capsule())
+            .padding(.top, 10)
+            .transition(.opacity)
           }
         }
         .background(Color(red: 0.051, green: 0.063, blue: 0.055))

@@ -1,6 +1,9 @@
 import Combine
 import Foundation
 import UIKit
+#if canImport(WidgetKit)
+import WidgetKit
+#endif
 
 @MainActor
 final class SessionListViewModel: ObservableObject {
@@ -60,6 +63,10 @@ final class SessionListViewModel: ObservableObject {
   func start() {
     guard !started else { return }
     started = true
+    SharedExtensionContextStore.sync(settings: activeProfile, sessions: sessions)
+    #if canImport(WidgetKit)
+    WidgetCenter.shared.reloadAllTimelines()
+    #endif
     connectNow()
   }
 
@@ -214,6 +221,10 @@ extension SessionListViewModel: TermbridgeClientListener {
         profiles = SettingsStore.profiles()
         if let selected, let resolved = profiles.first(where: { $0.hostID == selected }) {
           activeProfile = resolved
+          SharedExtensionContextStore.sync(settings: resolved, sessions: sessions)
+          #if canImport(WidgetKit)
+          WidgetCenter.shared.reloadAllTimelines()
+          #endif
           let nextCenter = IOSPhoneActionCenter.scoped(to: resolved)
           if nextCenter !== phoneActions {
             phoneActions.disconnect()
@@ -233,6 +244,10 @@ extension SessionListViewModel: TermbridgeClientListener {
           NotificationCoordinator.shared.notifyCompletion(completed, profile: activeProfile)
         }
         sessions = SessionInfo.prioritized(next)
+        SharedExtensionContextStore.sync(settings: activeProfile, sessions: sessions)
+    #if canImport(WidgetKit)
+    WidgetCenter.shared.reloadAllTimelines()
+    #endif
         schedulePoll()
       case "agents_result": agents = Array(Set(message.strings("names"))).sorted()
       case "error":

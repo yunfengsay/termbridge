@@ -9,18 +9,29 @@ const viewport = $('viewport'), screen = $('screen'), touch = $('touch');
 let viewportTimer, resizeTimer, geometry;
 let active, serial = 0, width = 1280, height = 720, zoom = 1, panX = 0, panY = 0;
 let attention, backend = 'native', preferredBackend = 'auto', lastPoint = { x: 0, y: 0 };
-let frameRate = 60;
+let frameRate = 60, qualityMode = 'smooth';
 let dragMode = false, scrollMode = true, mouseMask = 0, videoButtons = 0;
 let videoMoveRaf = 0, pendingVideoMove = null;
 let connected = false, retry = false, displays = [], nativeControls = false, uiQueued = false, lastState;
 
 function desiredMaxWidth() {
   const vw = viewport.clientWidth || 1280, vh = viewport.clientHeight || 720;
-  const isPhone = Math.min(vw, vh) < 600;
-  const cap = frameRate <= 15 ? 1280 : (isPhone ? 1440 : 1920);
-  const dpr = Math.min(2, window.devicePixelRatio || 1);
-  const target = Math.round(Math.max(vw, vh) * dpr);
-  return Math.max(960, Math.min(cap, target & ~1));
+  const dpr = Math.min(3, window.devicePixelRatio || 1);
+  // Scale requested capture width cleanly when the user pinches in so 4K/5K text stays razor-sharp.
+  const effectiveZoom = Math.max(1, Math.min(3.5, zoom));
+  if (qualityMode === 'saver' || frameRate <= 15) {
+    return effectiveZoom >= 1.6 ? 1600 : 1280;
+  }
+  if (qualityMode === 'sharp') {
+    if (effectiveZoom >= 2.2) return 3840;
+    if (effectiveZoom >= 1.35) return 3200;
+    return 2560;
+  }
+  // Balanced (30fps) & Smooth (60fps): crisp 1920p at 1x, stepping up to 2560p / 3200p when zoomed.
+  const baseTarget = Math.round(Math.max(vw, vh) * Math.min(2, dpr));
+  if (effectiveZoom >= 2.6) return 3200;
+  if (effectiveZoom >= 1.45) return 2560;
+  return Math.max(1440, Math.min(1920, (baseTarget & ~1) || 1920));
 }
 
 function publish() {
@@ -30,7 +41,7 @@ function publish() {
   uiQueued = true;
   Promise.resolve().then(() => { uiQueued = false; const state = { t: 'desktop_state', connected: connected && active?.frameReady === true, retry,
     status: $('status').textContent, backend: preferredBackend, displays, displayId: active?.displayId ?? displays[0]?.id ?? 0,
-    fps: frameRate, zoom: Math.round(zoom * 100), drag: dragMode, scroll: scrollMode, video: active?.videoMode === true, codec: active?.videoCodec || '' };
+    fps: frameRate, quality: qualityMode, width, height, zoom: Math.round(zoom * 100), drag: dragMode, scroll: scrollMode, video: active?.videoMode === true, codec: active?.videoCodec || '' };
     const serialized = JSON.stringify(state); if (serialized !== lastState) { lastState = serialized; native(state); }
   });
 }
@@ -336,7 +347,11 @@ function focusRegion(message) {
 }
 window.Desktop = {
   configure(options) {
-    if ([10, 15, 20, 30, 60].includes(options.fps)) setFrameRate(options.fps);
+    if (['saver', 'balanced', 'smooth', 'sharp'].includes(options.quality)) {
+      applyQualityMode(options.quality);
+    } else if ([10, 15, 20, 30, 60].includes(options.fps)) {
+      setFrameRate(options.fps);
+    }
     nativeControls = options.nativeControls === true;
     document.body.classList.toggle('native-controls', nativeControls);
     for (const key of ['background', 'foreground', 'muted', 'accent']) {
@@ -346,7 +361,20 @@ window.Desktop = {
     layout(); publish();
   },
   ui(message) {
+    if (message.action === 'quality') { applyQualityMode(message.value); return; }
     if (message.action === 'fps') { setFrameRate(message.value); return; }
+    if (message.action === 'codec' && (message.value === 'hevc' || message.value === 'h264')) {
+      if (connected && active?.videoMode) {
+        active.videoCodec = message.value;
+        command('codec', { codec: message.value });
+        publish();
+      }
+      return;
+    }
+    if (message.action === 'keyframe') {
+      if (connected && active?.videoMode) command('keyframe');
+      return;
+    }
     if (message.action === 'cancelLogin') { command('close'); stop('已取消登录'); return; }
     if (message.action === 'credentials') {
       const requestId = message.requestId;
@@ -456,9 +484,19 @@ window.Desktop = {
   disconnected(reason = 'Host 已断开连接') { stop(reason); },
 };
 
-function setFrameRate(value) {
+function applyQualityMode(mode) {
+  if (!['saver', 'balanced', 'smooth', 'sharp'].includes(mode)) return;
+  qualityMode = mode;
+  const targetFps = mode === 'saver' ? 15 : (mode === 'smooth' ? 60 : 30);
+  setFrameRate(targetFps, true);
+}
+
+function setFrameRate(value, keepQualityMode = false) {
   if (![10, 15, 20, 30, 60].includes(value)) return;
   frameRate = value;
+  if (!keepQualityMode) {
+    qualityMode = value <= 15 ? 'saver' : (value <= 30 ? (qualityMode === 'sharp' ? 'sharp' : 'balanced') : 'smooth');
+  }
   active?.requests?.setFrameRate(Math.min(30, value));
   if (connected && active?.videoMode) {
     command('fps', { fps: value });

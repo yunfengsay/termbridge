@@ -39,26 +39,28 @@ function clampInt(value: unknown, fallback: number, min: number, max: number): n
   return Math.max(min, Math.min(max, n));
 }
 
-function videoBitrateBounds(codec: 'hevc' | 'h264', fps: number): { initial: number; min: number; max: number } {
+function videoBitrateBounds(codec: 'hevc' | 'h264', fps: number, maxWidth = 1920): { initial: number; min: number; max: number } {
   const h264Factor = codec === 'hevc' ? 1 : 1.3;
+  const pixelFactor = Math.max(0.75, Math.min(2.1, maxWidth / 1920));
+  const cap = (value: number) => Math.min(14_000_000, Math.round(value * h264Factor * pixelFactor));
   if (fps <= 15) {
     return {
-      initial: Math.round(900_000 * h264Factor),
+      initial: cap(900_000),
       min: 400_000,
-      max: Math.round(1_800_000 * h264Factor),
+      max: cap(2_000_000),
     };
   }
   if (fps <= 30) {
     return {
-      initial: Math.round(1_800_000 * h264Factor),
-      min: 650_000,
-      max: Math.round(3_600_000 * h264Factor),
+      initial: cap(2_200_000),
+      min: 700_000,
+      max: cap(5_200_000),
     };
   }
   return {
-    initial: Math.round(2_800_000 * h264Factor),
-    min: 900_000,
-    max: Math.round(6_500_000 * h264Factor),
+    initial: cap(3_200_000),
+    min: 950_000,
+    max: cap(7_500_000),
   };
 }
 
@@ -418,7 +420,7 @@ export class RemoteDesktopService {
         const pendingDisplay = this.attentionFor(session)?.displayId;
         const maxWidth = clampInt(command.maxWidth, session.videoMaxWidth ?? this.activeVideo?.maxWidth ?? 1920, 320, 4096);
         const targetFps = clampInt(command.fps, session.videoFps ?? this.activeVideo?.fps ?? (useVideo ? 60 : 30), 1, 60);
-        const bounds = videoBitrateBounds(chosenVideoCodec ?? 'hevc', targetFps);
+        const bounds = videoBitrateBounds(chosenVideoCodec ?? 'hevc', targetFps, maxWidth);
         const startBitrate = clampInt(command.bitrate, session.videoBitrate ?? this.activeVideo?.bitrate ?? bounds.initial, bounds.min, bounds.max);
 
         const startArgs: Record<string, unknown> = {
@@ -588,7 +590,7 @@ export class RemoteDesktopService {
         if (!this.isActive(session)) return;
         if (switched.ok) {
           session.videoCodec = nextCodec;
-          const bounds = videoBitrateBounds(nextCodec, session.videoFps ?? 60);
+          const bounds = videoBitrateBounds(nextCodec, session.videoFps ?? 60, session.videoMaxWidth ?? 1920);
           session.videoBitrate = bounds.initial;
           if (this.activeVideo) {
             this.activeVideo.codec = nextCodec;
@@ -602,7 +604,7 @@ export class RemoteDesktopService {
       if (command.op === 'fps') {
         const fps = clampInt(command.fps, 60, 1, 60);
         session.videoFps = fps;
-        const bounds = videoBitrateBounds(session.videoCodec ?? 'hevc', fps);
+        const bounds = videoBitrateBounds(session.videoCodec ?? 'hevc', fps, session.videoMaxWidth ?? 1920);
         session.videoBitrate = bounds.initial;
         if (this.activeVideo) {
           this.activeVideo.fps = fps;
@@ -615,8 +617,14 @@ export class RemoteDesktopService {
       if (command.op === 'resize') {
         const maxWidth = clampInt(command.maxWidth, 1920, 320, 4096);
         session.videoMaxWidth = maxWidth;
-        if (this.activeVideo) this.activeVideo.maxWidth = maxWidth;
+        const bounds = videoBitrateBounds(session.videoCodec ?? 'hevc', session.videoFps ?? 60, maxWidth);
+        session.videoBitrate = bounds.initial;
+        if (this.activeVideo) {
+          this.activeVideo.maxWidth = maxWidth;
+          this.activeVideo.bitrate = bounds.initial;
+        }
         void this.native.request('resize', { maxWidth });
+        void this.native.request('bitrate', { bitrate: bounds.initial });
         return;
       }
       if (command.op === 'pointer') {
@@ -737,7 +745,7 @@ export class RemoteDesktopService {
     const now = Date.now();
     if (now - session.lastAbrAt < 1200 || !session.videoBitrate) return;
     session.lastAbrAt = now;
-    const bounds = videoBitrateBounds(session.videoCodec ?? 'hevc', session.videoFps ?? 60);
+    const bounds = videoBitrateBounds(session.videoCodec ?? 'hevc', session.videoFps ?? 60, session.videoMaxWidth ?? 1920);
     let next = session.videoBitrate;
     if (session.videoDrops > 0 || session.smoothedRttMs > 180) {
       next = Math.max(bounds.min, Math.round(session.videoBitrate * 0.72));

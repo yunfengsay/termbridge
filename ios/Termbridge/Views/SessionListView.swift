@@ -204,6 +204,12 @@ struct SessionListView: View {
 
   private func handleURL(_ url: URL) {
     if url.scheme == "termbridge", url.host == "desktop" { showDesktop = true; return }
+    if url.scheme == "termbridge", url.host == "global",
+      url.path.isEmpty || url.path == "/"
+    {
+      sidebarItem = .global
+      return
+    }
     if url.scheme == "termbridge", url.host == "browser" {
       let queryURL = URLComponents(url: url, resolvingAgainstBaseURL: false)?
         .queryItems?.first(where: { $0.name == "url" })?.value
@@ -272,6 +278,23 @@ struct SessionListView: View {
     showDesktop = false
     showRemoteBrowser = false
     showPhoneActions = false
+    if let destination = payload.destination {
+      switch destination {
+      case .global:
+        routeShareToGlobal(payload)
+      case .session(let id, let displayName, let source):
+        if let existing = model.sessions.first(where: { $0.sessionID == id }) {
+          routeShare(payload, to: existing)
+        } else {
+          ShareHandoffStore.shared.stage(payload, forSession: id)
+          let macItem = SidebarItem.mac(model.activeProfile.profileID)
+          if !(sidebarItem == macItem && ShareHandoffStore.shared.activeSessionID == id) {
+            push(TerminalRoute.attach(sessionID: id, displayName: displayName, source: source))
+          }
+        }
+      }
+      return
+    }
     incomingShare = payload
     if !model.isConnected {
       model.refresh()

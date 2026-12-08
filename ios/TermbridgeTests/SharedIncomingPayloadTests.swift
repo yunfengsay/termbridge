@@ -127,4 +127,58 @@ final class SharedIncomingPayloadTests: XCTestCase {
     )
     XCTAssertEqual(globalImageOnly, "请帮我看看附上的图片。")
   }
+
+  func testSharedExtensionContextRoundTripsSettingsSessionsAndDestination() throws {
+    let tempFile = FileManager.default.temporaryDirectory
+      .appendingPathComponent("SharedContextTest-\(UUID().uuidString).json")
+    defer { try? FileManager.default.removeItem(at: tempFile) }
+
+    let settings = ConnectionSettings(
+      profileID: UUID(),
+      relayURL: "wss://relay.example.com/r/room",
+      hostID: "mac-mini-home",
+      secret: "0123456789abcdef",
+      tlsFingerprint: "",
+      hostName: "Mac mini",
+      mode: .relay,
+      origin: .manual,
+      alternateRoutes: []
+    )
+    let session = SessionInfo(
+      sessionID: "herdr:w1:p2",
+      command: "codex",
+      cols: 120,
+      rows: 40,
+      createdAtMilliseconds: 1_700_000_000_000,
+      viewers: 1,
+      source: "herdr",
+      name: "termbridge",
+      workspace: "termbridge",
+      paneID: "w1:p2",
+      agent: "codex",
+      status: "working",
+      statusKind: nil,
+      progress: 45,
+      statusTitle: nil,
+      statusApp: "codex",
+      cwd: "/Users/dev/code/termbridge",
+      completedAtMilliseconds: nil,
+      preview: "running tests"
+    )
+
+    SharedExtensionContextStore.sync(settings: settings, sessions: [session], fileURL: tempFile)
+    SharedExtensionContextStore.updateLastDestination(
+      .session(id: "herdr:w1:p2", displayName: "termbridge", source: "herdr"),
+      fileURL: tempFile
+    )
+
+    let loaded = try XCTUnwrap(SharedExtensionContextStore.load(fileURL: tempFile))
+    XCTAssertEqual(loaded.activeSettings?.connectionSettings, settings)
+    XCTAssertEqual(loaded.sessions.count, 1)
+    XCTAssertEqual(loaded.sessions.first?.sessionInfo, session)
+    XCTAssertEqual(
+      loaded.lastDestination,
+      .session(id: "herdr:w1:p2", displayName: "termbridge", source: "herdr")
+    )
+  }
 }

@@ -1,11 +1,12 @@
 import Foundation
 import ImageIO
+import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
 
-/// Lightweight iOS Share Extension entry point.
-/// Captures shared links, text, images, and files into the shared Keychain handoff box
-/// and jumps directly to the main Termbridge app via `termbridge://share`.
+/// Native iOS Share Extension floating directly over the source app (X, Safari, Photos, Files, etc.).
+/// Hosts `ShareExtensionView` so the user can choose Global or any Mac Agent session and send
+/// immediately without leaving the source app.
 @objc(ShareViewController)
 final class ShareViewController: UIViewController {
   private static let maxFileCount = 6
@@ -13,19 +14,38 @@ final class ShareViewController: UIViewController {
   private static let maxTotalBlobBytes = 12 * 1024 * 1024
   private static let maxImageDimension = 1920
 
-  private let cardView = UIView()
-  private let spinner = UIActivityIndicatorView(style: .medium)
-  private let titleLabel = UILabel()
-  private let detailLabel = UILabel()
-  private let openButton = UIButton(type: .system)
-  private let closeButton = UIButton(type: .system)
-
-  private var pendingHandoffURL: URL?
+  private let model = ShareExtensionModel()
   private var hasStarted = false
 
   override func viewDidLoad() {
     super.viewDidLoad()
-    buildUI()
+    view.backgroundColor = .systemGroupedBackground
+
+    model.onDismiss = { [weak self] in
+      self?.extensionContext?.completeRequest(returningItems: nil)
+    }
+    model.onOpenMainApp = { [weak self] url in
+      self?.openHostApp(url: url)
+    }
+
+    let root = ShareExtensionView(model: model) { [weak self] in
+      self?.model.stop()
+      self?.extensionContext?.cancelRequest(
+        withError: NSError(domain: NSCocoaErrorDomain, code: NSUserCancelledError)
+      )
+    }
+    let hosting = UIHostingController(rootView: root)
+    addChild(hosting)
+    hosting.view.translatesAutoresizingMaskIntoConstraints = false
+    hosting.view.backgroundColor = .clear
+    view.addSubview(hosting.view)
+    NSLayoutConstraint.activate([
+      hosting.view.topAnchor.constraint(equalTo: view.topAnchor),
+      hosting.view.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+      hosting.view.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+      hosting.view.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+    ])
+    hosting.didMove(toParent: self)
   }
 
   override func viewDidAppear(_ animated: Bool) {
@@ -33,69 +53,17 @@ final class ShareViewController: UIViewController {
     guard !hasStarted else { return }
     hasStarted = true
     Task { @MainActor [weak self] in
-      await self?.processSharedItems()
+      await self?.extractSharedItems()
     }
   }
 
-  private func buildUI() {
-    view.backgroundColor = UIColor.black.withAlphaComponent(0.32)
-
-    cardView.backgroundColor = .secondarySystemBackground
-    cardView.layer.cornerRadius = 18
-    cardView.layer.cornerCurve = .continuous
-    cardView.translatesAutoresizingMaskIntoConstraints = false
-    view.addSubview(cardView)
-
-    spinner.startAnimating()
-    spinner.hidesWhenStopped = true
-
-    titleLabel.text = "正在传给 Termbridge…"
-    titleLabel.font = .preferredFont(forTextStyle: .headline)
-    titleLabel.textColor = .label
-    titleLabel.textAlignment = .center
-    titleLabel.numberOfLines = 2
-
-    detailLabel.font = .preferredFont(forTextStyle: .footnote)
-    detailLabel.textColor = .secondaryLabel
-    detailLabel.textAlignment = .center
-    detailLabel.numberOfLines = 3
-    detailLabel.isHidden = true
-
-    var openConfig = UIButton.Configuration.filled()
-    openConfig.title = "打开 Termbridge"
-    openConfig.cornerStyle = .medium
-    openButton.configuration = openConfig
-    openButton.isHidden = true
-    openButton.addTarget(self, action: #selector(handleOpenTap), for: .touchUpInside)
-
-    var closeConfig = UIButton.Configuration.plain()
-    closeConfig.title = "完成"
-    closeButton.configuration = closeConfig
-    closeButton.isHidden = true
-    closeButton.addTarget(self, action: #selector(handleCloseTap), for: .touchUpInside)
-
-    let stack = UIStackView(arrangedSubviews: [spinner, titleLabel, detailLabel, openButton, closeButton])
-    stack.axis = .vertical
-    stack.alignment = .center
-    stack.spacing = 10
-    stack.translatesAutoresizingMaskIntoConstraints = false
-    cardView.addSubview(stack)
-
-    NSLayoutConstraint.activate([
-      cardView.centerXAnchor.constraint(equalTo: view.centerXAnchor),
-      cardView.centerYAnchor.constraint(equalTo: view.centerYAnchor),
-      cardView.widthAnchor.constraint(lessThanOrEqualTo: view.widthAnchor, multiplier: 0.84),
-      cardView.widthAnchor.constraint(greaterThanOrEqualToConstant: 240),
-
-      stack.topAnchor.constraint(equalTo: cardView.topAnchor, constant: 22),
-      stack.bottomAnchor.constraint(equalTo: cardView.bottomAnchor, constant: -18),
-      stack.leadingAnchor.constraint(equalTo: cardView.leadingAnchor, constant: 20),
-      stack.trailingAnchor.constraint(equalTo: cardView.trailingAnchor, constant: -20),
-    ])
+  override func viewWillDisappear(_ animated: Bool) {
+    super.viewWillDisappear(animated)
+    model.stop()
   }
 
   @MainActor
-  private func processSharedItems() async {
+  private func extractSharedItems() async {
     SharedInboxStore.purgeExpired()
     let items = (extensionContext?.inputItems as? [NSExtensionItem]) ?? []
     let payloadID = UUID()
@@ -196,82 +164,11 @@ final class ShareViewController: UIViewController {
       links: merged.links,
       files: files
     )
-
-    guard !payload.isEmpty else {
-      showFallback(
-        title: "没有可分享的内容",
-        detail: "暂不支持当前数据类型。",
-        allowOpen: false
-      )
-      return
-    }
-
-    var savedToInbox = false
-    do {
-      try SharedInboxStore.save(payload, fileBlobs: fileBlobs)
-      savedToInbox = true
-    } catch {
-      savedToInbox = false
-    }
-
-    // Pass both inbox ID and inline link/text fallback (when no files) so handoff is rock-solid.
-    let handoffURL = ShareDeepLink.buildURL(
-      id: savedToInbox ? payload.id : nil,
-      fallbackPayload: payload
-    )
-    pendingHandoffURL = handoffURL
-
-    guard let handoffURL else {
-      showFallback(
-        title: "无法传递内容",
-        detail: "暂存文件失败，请重试。",
-        allowOpen: false
-      )
-      return
-    }
-
-    openHostApp(url: handoffURL) { [weak self] opened in
-      guard let self else { return }
-      if opened {
-        self.extensionContext?.completeRequest(returningItems: nil)
-      } else {
-        let summary = payload.links.first?.displayTitle
-          ?? payload.files.first?.fileName
-          ?? "内容已暂存"
-        self.showFallback(
-          title: "已暂存到 Termbridge",
-          detail: "\(summary)\n请切换到 Termbridge 选择目标会话。",
-          allowOpen: true
-        )
-      }
-    }
+    model.finishExtraction(payload: payload.isEmpty ? nil : payload, fileBlobs: fileBlobs)
   }
 
-  @MainActor
-  private func showFallback(title: String, detail: String, allowOpen: Bool) {
-    spinner.stopAnimating()
-    titleLabel.text = title
-    detailLabel.text = detail
-    detailLabel.isHidden = false
-    openButton.isHidden = !allowOpen
-    closeButton.isHidden = false
-  }
-
-  @objc private func handleOpenTap() {
-    guard let url = pendingHandoffURL else { return }
-    openHostApp(url: url) { [weak self] opened in
-      if opened {
-        self?.extensionContext?.completeRequest(returningItems: nil)
-      }
-    }
-  }
-
-  @objc private func handleCloseTap() {
-    extensionContext?.completeRequest(returningItems: nil)
-  }
-
-  /// Opens the containing app cleanly on iOS 17–27 without invoking unavailable `UIApplication.shared`.
-  private func openHostApp(url: URL, completion: @escaping @MainActor (Bool) -> Void) {
+  /// Best-effort handoff to containing app when staging requires editing in main app.
+  private func openHostApp(url: URL) {
     typealias OpenURLMethod = @convention(c) (
       AnyObject, Selector, NSURL, NSDictionary, (@convention(block) (Bool) -> Void)?
     ) -> Void
@@ -279,18 +176,13 @@ final class ShareViewController: UIViewController {
     let selector = Selector(("openURL:options:completionHandler:"))
     var responder: UIResponder? = self
     while let current = responder {
-      if current.responds(to: selector),
-        let method = current.method(for: selector)
-      {
+      if current.responds(to: selector), let method = current.method(for: selector) {
         let function = unsafeBitCast(method, to: OpenURLMethod.self)
-        function(current, selector, url as NSURL, [:] as NSDictionary) { success in
-          Task { @MainActor in completion(success) }
-        }
+        function(current, selector, url as NSURL, [:] as NSDictionary, nil)
         return
       }
       responder = current.next
     }
-    Task { @MainActor in completion(false) }
   }
 
   private static func cleanTitle(_ raw: String?) -> String? {
@@ -390,21 +282,22 @@ final class ShareViewController: UIViewController {
         let utType = UTType(filenameExtension: ext) ?? UTType(typeIdentifier)
         let detectedImage = hintIsImage || (utType?.conforms(to: .image) == true)
 
-        if detectedImage {
-          if let jpeg = downsampleImageToJPEG(url: sourceURL) {
-            let base = sourceURL.deletingPathExtension().lastPathComponent
-            let safeBase = sanitizeFileName(base.isEmpty ? "shared-image-\(index + 1)" : base, fallbackExtension: "jpg")
-            let name = safeBase.lowercased().hasSuffix(".jpg") ? safeBase : "\(safeBase).jpg"
-            let item = SharedFileItem(
-              fileName: name,
-              relativePath: "files/\(index + 1)-\(name)",
-              mimeType: "image/jpeg",
-              isImage: true,
-              byteCount: Int64(jpeg.count)
-            )
-            continuation.resume(returning: ExtractedBlob(item: item, data: jpeg))
-            return
-          }
+        if detectedImage, let jpeg = downsampleImageToJPEG(url: sourceURL) {
+          let base = sourceURL.deletingPathExtension().lastPathComponent
+          let safeBase = sanitizeFileName(
+            base.isEmpty ? "shared-image-\(index + 1)" : base,
+            fallbackExtension: "jpg"
+          )
+          let name = safeBase.lowercased().hasSuffix(".jpg") ? safeBase : "\(safeBase).jpg"
+          let item = SharedFileItem(
+            fileName: name,
+            relativePath: "files/\(index + 1)-\(name)",
+            mimeType: "image/jpeg",
+            isImage: true,
+            byteCount: Int64(jpeg.count)
+          )
+          continuation.resume(returning: ExtractedBlob(item: item, data: jpeg))
+          return
         }
 
         let mime = utType?.preferredMIMEType ?? (detectedImage ? "image/jpeg" : "application/octet-stream")
@@ -471,7 +364,6 @@ final class ShareViewController: UIViewController {
     }
   }
 
-  /// Low-memory ImageIO thumbnail downsample so 48MP photos stay well within the Share Extension RAM cap.
   private static func downsampleImageToJPEG(url: URL) -> Data? {
     guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
     return renderDownsampledJPEG(source: source)

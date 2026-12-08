@@ -1,6 +1,7 @@
 import { readFileSync, writeFileSync, mkdirSync, existsSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, join, dirname } from 'node:path';
+import { AGY_STREAM_FORMATTER_SCRIPT } from './brain/agyStream.js';
 import {
   AgentRegistry,
   type AgentCapability,
@@ -194,13 +195,21 @@ export function resolveBrainAgent(
   const shell = cfg.shell || process.env.SHELL || 'zsh';
   const command = cfg.agents[name];
   if (!command || (name !== 'codex' && name !== 'claude' && name !== 'agy')) return null;
-  const scrubKey = basename(shell) === 'fish' ? 'set -e DASHSCOPE_API_KEY; ' : 'unset DASHSCOPE_API_KEY; ';
-  const invocation = name === 'codex'
-    ? `${command} exec --skip-git-repo-check --color never --output-last-message "$TB_BRAIN_RESULT" "$TB_BRAIN_PROMPT"`
-    : `${basename(shell) === 'fish' ? '' : 'set -o pipefail; '}${command} -p "$TB_BRAIN_PROMPT" | tee "$TB_BRAIN_RESULT"`;
+  const isFish = basename(shell) === 'fish';
+  const scrubKey = isFish ? 'set -e DASHSCOPE_API_KEY; ' : 'unset DASHSCOPE_API_KEY; ';
+  const env: Record<string, string> = { TB_BRAIN_PROMPT: prompt, TB_BRAIN_RESULT: resultPath };
+  let invocation: string;
+  if (name === 'codex') {
+    invocation = `${command} exec --skip-git-repo-check --color never --output-last-message "$TB_BRAIN_RESULT" "$TB_BRAIN_PROMPT"`;
+  } else if (name === 'agy') {
+    env.TB_BRAIN_AGY_FORMATTER = AGY_STREAM_FORMATTER_SCRIPT;
+    invocation = `${isFish ? '' : 'set -o pipefail; '}${command} --output-format stream-json -p "$TB_BRAIN_PROMPT" | node -e "$TB_BRAIN_AGY_FORMATTER"`;
+  } else {
+    invocation = `${isFish ? '' : 'set -o pipefail; '}printf '\\033[1;36m[claude]\\033[0m 任务已启动，正在后台执行…\\n' >&2; ${command} -p "$TB_BRAIN_PROMPT" | tee "$TB_BRAIN_RESULT"`;
+  }
   return {
     command: shell,
-    args: ['-ic', scrubKey + invocation],
-    env: { TB_BRAIN_PROMPT: prompt, TB_BRAIN_RESULT: resultPath },
+    args: ['-lic', scrubKey + invocation],
+    env,
   };
 }

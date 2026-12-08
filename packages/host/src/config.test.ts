@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createAgentRegistry, resolveAgent, resolveAgentShellCommand, resolveBrainAgent, type Config } from './config.js';
+import { createAgyStreamState, finalizeAgyStreamResult, formatAgyStreamLine } from './brain/agyStream.js';
 
 test('coding agents unset the Brain API key after interactive shell startup', () => {
   const zsh: Config = {
@@ -49,6 +50,31 @@ test('Brain launches coding agents in one-shot mode and records their final repl
   assert.deepEqual(codex?.env, { TB_BRAIN_PROMPT: 'Fix it', TB_BRAIN_RESULT: '/tmp/result.md' });
   assert.match(resolveBrainAgent(config, 'claude', 'Review it', '/tmp/claude.md')?.args[1] ?? '', /claude .* -p .*tee/);
   assert.equal(resolveBrainAgent(config, 'other', 'Do it', '/tmp/other.md'), null);
+});
+
+test('formatAgyStreamLine streams tool steps and text deltas and preserves final response', () => {
+  const state = createAgyStreamState();
+  const initOut = formatAgyStreamLine(
+    JSON.stringify({ event: 'init', init: { model: 'Gemini 4', cwd: '/tmp/repo' } }),
+    state,
+  );
+  assert.match(initOut, /Gemini 4/);
+  const toolActive = formatAgyStreamLine(
+    JSON.stringify({ event: 'step_update', step_update: { step_index: 1, state: 'ACTIVE', step_type: 'search_web' } }),
+    state,
+  );
+  assert.match(toolActive, /▶ search_web/);
+  const delta = formatAgyStreamLine(
+    JSON.stringify({ event: 'step_update', step_update: { step_index: 2, state: 'ACTIVE', step_type: 'agent_response', text_delta: '选题一' } }),
+    state,
+  );
+  assert.equal(delta, '选题一');
+  const resOut = formatAgyStreamLine(
+    JSON.stringify({ event: 'result', result: { status: 'SUCCESS', response: '选题一：完整方案', duration_seconds: 3.4 } }),
+    state,
+  );
+  assert.match(resOut, /已完成 \(3\.4s\)/);
+  assert.equal(finalizeAgyStreamResult(state), '选题一：完整方案');
 });
 
 test('Agent Registry exposes routing metadata without leaking commands', () => {

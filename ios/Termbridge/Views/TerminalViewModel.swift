@@ -23,6 +23,7 @@ final class TerminalViewModel: ObservableObject {
   /// The composer's gate must be published state; `sid` alone would leave the
   /// send button stale until some other change happened to redraw the view.
   @Published private(set) var isAttached = false
+  @Published private(set) var hasReceivedOutput = false
   /// The Host answers `review_probe` only when this Session's cwd is inside a Git
   /// repository, so the entry point never offers a review that cannot open.
   @Published private(set) var reviewAvailable = false
@@ -191,6 +192,7 @@ final class TerminalViewModel: ObservableObject {
     client = nil
     sid = nil
     isAttached = false
+    hasReceivedOutput = false
     reviewAvailable = false
     reviewProbeRequestID = nil
     let settings = pinnedSettings
@@ -526,17 +528,24 @@ extension TerminalViewModel: TermbridgeClientListener {
     case "terminal_mobile_snapshot":
       guard message.int("sid") == sid, let revision = message.int("revision"),
         let payload = message.data("payload") else { return }
+      hasReceivedOutput = true
       terminal.applyMobileSnapshot(revision: revision, payload: payload)
     case "terminal_mobile_patch":
       guard message.int("sid") == sid, let baseRevision = message.int("baseRevision"),
         let revision = message.int("revision"), let payload = message.data("payload") else { return }
+      hasReceivedOutput = true
       terminal.applyMobilePatch(baseRevision: baseRevision, revision: revision, payload: payload)
     case "error":
       let detail = message.string("message") ?? "Host rejected the request"
+      let missingSession = detail.localizedCaseInsensitiveContains("no session")
       fatal =
-        detail.localizedCaseInsensitiveContains("no session")
+        missingSession
         || detail.localizedCaseInsensitiveContains("unknown agent")
-      showStatus(detail, persistent: true)
+      if missingSession, sessionID?.hasPrefix("sess-") == true {
+        showStatus("该后台任务已结束，完整结果请返回 Global 查看", persistent: true)
+      } else {
+        showStatus(detail, persistent: true)
+      }
       if fatal { client.disconnect() }
     case "tool_request":
       rejectToolRequest(message)
@@ -547,6 +556,9 @@ extension TerminalViewModel: TermbridgeClientListener {
 
   func client(_ client: TermbridgeClient, receivedPTYOutput data: Data, sid: Int) {
     guard self.client === client, self.sid == sid else { return }
+    if !data.isEmpty && !hasReceivedOutput {
+      hasReceivedOutput = true
+    }
     terminal.write(data)
   }
 }

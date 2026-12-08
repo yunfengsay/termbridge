@@ -74,12 +74,25 @@ final class PhaseP2Tests: XCTestCase {
     let telemetry = RemoteDesktopTelemetry.parse(
       status: "已连接 · HEVC · 60 FPS · 320 KB/s",
       codec: "hevc",
-      isVideo: true
+      isVideo: true,
+      width: 2560,
+      height: 1440
     )
     XCTAssertEqual(telemetry.codecLabel, "HEVC")
+    XCTAssertEqual(telemetry.resolutionText, "2560×1440")
     XCTAssertEqual(telemetry.fpsText, "60 FPS")
     XCTAssertEqual(telemetry.throughputText, "320 KB/s")
-    XCTAssertEqual(telemetry.compactReadout, "HEVC · 60 FPS · 320 KB/s")
+    XCTAssertEqual(telemetry.compactReadout, "HEVC 硬解 · 2560×1440 · 60 FPS · 320 KB/s")
+
+    XCTAssertEqual(RemoteDesktopQualityPreset.resolve(rawPreset: "sharp"), .sharp)
+    XCTAssertEqual(RemoteDesktopQualityPreset.resolve(rawPreset: nil, fallbackFPS: 15), .saver)
+    XCTAssertEqual(RemoteDesktopQualityPreset.sharp.fps, 30)
+
+    XCTAssertTrue(RemoteDesktopReconnectPolicy.shouldAutoReconnect(reason: "Desktop capture stopped", attempt: 0))
+    XCTAssertFalse(RemoteDesktopReconnectPolicy.shouldAutoReconnect(reason: "Desktop capture stopped", attempt: 5))
+    XCTAssertFalse(RemoteDesktopReconnectPolicy.shouldAutoReconnect(reason: "Screen Recording permission required", attempt: 0))
+    XCTAssertEqual(RemoteDesktopReconnectPolicy.delaySeconds(forAttempt: 0), 1.0)
+    XCTAssertEqual(RemoteDesktopReconnectPolicy.delaySeconds(forAttempt: 3), 8.0)
   }
 
   func testPhoneActionRequestStrictAllowlistAndDurableLedger() throws {
