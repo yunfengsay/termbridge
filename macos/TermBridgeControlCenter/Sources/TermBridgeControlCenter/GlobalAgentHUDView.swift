@@ -8,12 +8,43 @@ enum GlobalAgentHUDTab: String, CaseIterable {
     case terminal
 }
 
-/// Borderless floating panel supporting IME key focus, Spaces overlay, Esc, and Cmd+W dismissal.
+/// Motion timing & amplitude policy respecting macOS Reduce Motion accessibility settings.
+struct HUDMotionPolicy: Equatable {
+    let reduceMotion: Bool
+
+    static var system: HUDMotionPolicy {
+        HUDMotionPolicy(reduceMotion: NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)
+    }
+
+    var appearDuration: TimeInterval { reduceMotion ? 0.12 : 0.22 }
+    var dismissDuration: TimeInterval { reduceMotion ? 0.10 : 0.15 }
+    var expandDuration: TimeInterval { reduceMotion ? 0.12 : 0.22 }
+    var collapseDuration: TimeInterval { reduceMotion ? 0.10 : 0.16 }
+
+    var appearOffsetY: CGFloat { reduceMotion ? 0 : -10 }
+    var appearScale: CGFloat { reduceMotion ? 1.0 : 0.975 }
+    var dismissOffsetY: CGFloat { reduceMotion ? 0 : -6 }
+    var dismissScale: CGFloat { reduceMotion ? 1.0 : 0.985 }
+
+    var drawerOffsetY: CGFloat { reduceMotion ? 0 : 12 }
+    var drawerScale: CGFloat { reduceMotion ? 1.0 : 0.98 }
+}
+
+/// Borderless floating panel supporting IME key focus, Spaces overlay, Esc/Cmd+W dismissal,
+/// and click-through on transparent shadow margins.
 final class FloatingOrchestratorPanel: NSPanel {
     var onEscape: (() -> Void)?
+    var isPointInInteractiveSurface: ((NSPoint) -> Bool)?
 
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
+
+    override func sendEvent(_ event: NSEvent) {
+        if event.type == .leftMouseDown {
+            isMovableByWindowBackground = isPointInInteractiveSurface?(event.locationInWindow) ?? true
+        }
+        super.sendEvent(event)
+    }
 
     override func cancelOperation(_ sender: Any?) {
         onEscape?()
@@ -35,6 +66,46 @@ final class FloatingOrchestratorPanel: NSPanel {
     }
 }
 
+/// Transparent root container that passes clicks outside the visible cards (and their 9pt resize handles)
+/// straight through to underlying apps instead of swallowing them in the shadow margin.
+final class HUDPassthroughContainerView: NSView {
+    weak var hostingView: NSView?
+    weak var resizeOverlay: NSView?
+    var visibleCardRectsProvider: (() -> [NSRect])?
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        layer?.masksToBounds = false
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        let local = convert(point, from: superview)
+        guard bounds.contains(local) else { return nil }
+        if let overlayHit = resizeOverlay?.hitTest(local) {
+            return overlayHit
+        }
+        let rects = visibleCardRectsProvider?() ?? []
+        guard rects.contains(where: { $0.contains(local) }) else {
+            return nil
+        }
+        return hostingView?.hitTest(local)
+    }
+
+    func isPointInInteractiveSurface(_ windowPoint: NSPoint) -> Bool {
+        let local = convert(windowPoint, from: nil)
+        guard bounds.contains(local) else { return false }
+        if resizeOverlay?.hitTest(local) != nil {
+            return true
+        }
+        let rects = visibleCardRectsProvider?() ?? []
+        return rects.contains(where: { $0.contains(local) })
+    }
+}
+
 /// Isolated draft observable so composer keystrokes & attachments never trigger Chat/Model re-renders.
 @MainActor
 final class GlobalAgentDraftState: ObservableObject {
@@ -51,9 +122,21 @@ struct GlobalAgentHUDMetrics: Equatable {
     static let defaultScale: CGFloat = 0.80
     static let scaleDefaultsKey = "globalAgent.hudScale"
     static let baseCardWidth: CGFloat = 548
-    static let horizontalShadowMargin: CGFloat = 28
-    static let topShadowMargin: CGFloat = 16
-    static let bottomShadowMargin: CGFloat = 20
+    // Generous 3.5σ-safe transparent shadow padding around the glass cards so drop shadows
+    // decay completely to 0 alpha well before all four NSPanel boundaries.
+    static let horizontalShadowMargin: CGFloat = 56
+    static let topShadowMargin: CGFloat = 44
+    static let bottomShadowMargin: CGFloat = 64
+
+    static let contactShadowRadiusLight: CGFloat = 2.5
+    static let contactShadowOffsetYLight: CGFloat = 1
+    static let ambientShadowRadiusLight: CGFloat = 14
+    static let ambientShadowOffsetYLight: CGFloat = 7
+
+    static let contactShadowRadiusDark: CGFloat = 3
+    static let contactShadowOffsetYDark: CGFloat = 1.5
+    static let ambientShadowRadiusDark: CGFloat = 15
+    static let ambientShadowOffsetYDark: CGFloat = 8
 
     let scale: CGFloat
 
@@ -141,6 +224,11 @@ final class HUDChatScrollSignal: ObservableObject {
 final class GlobalAgentHUDUIState: ObservableObject {
     @Published var tab: GlobalAgentHUDTab = .chat
     @Published var isDrawerExpanded = true
+    /// Keeps the drawer mounted in the VStack (and `HUDDrawerPageContainer` visible) during
+    /// collapse fade-out so chat content fades smoothly with the glass card before shrinking the NSPanel.
+    @Published var drawerSlotMounted = false
+    /// Drives pure GPU compositor animation (opacity / subtle scale / Y offset) on `HUDDrawerCard`.
+    @Published var drawerVisualExpanded = false
     @Published var hasMountedTerminal = false
     @Published var scale: CGFloat {
         didSet {
@@ -174,15 +262,22 @@ final class GlobalAgentPanelController: NSObject, NSWindowDelegate {
     private let model: ControlCenterModel
     private let runtime: GlobalAgentRuntime
     private var panel: FloatingOrchestratorPanel?
+    private var contentContainer: HUDPassthroughContainerView?
     private var hostingView: NSHostingView<GlobalAgentHUDRootView>?
     private var resizeOverlay: HUDResizeBorderView?
     private var isCurrentlyExpanded = false
+    private var isDismissing = false
+    private var visibilityGeneration: UInt64 = 0
+    private var drawerTransitionGeneration: UInt64 = 0
+    private var accessoryShrinkGeneration: UInt64 = 0
     private var hasDraftAttachments = false
     private var queuedItemCount = 0
     private var hasLiveEventBanner = false
+    private var composerExtraHeight: CGFloat = 0
     private let uiState = GlobalAgentHUDUIState()
     private let draftState: GlobalAgentDraftState
     private let drawerPageContainer = HUDDrawerPageContainer()
+    var motionPolicyOverride: HUDMotionPolicy?
 
     init(
         model: ControlCenterModel,
@@ -195,7 +290,11 @@ final class GlobalAgentPanelController: NSObject, NSWindowDelegate {
         super.init()
     }
 
-    var isVisible: Bool { panel?.isVisible == true }
+    var motionPolicy: HUDMotionPolicy {
+        motionPolicyOverride ?? .system
+    }
+
+    var isVisible: Bool { panel?.isVisible == true && !isDismissing }
 
     func toggle() {
         if isVisible {
@@ -205,8 +304,15 @@ final class GlobalAgentPanelController: NSObject, NSWindowDelegate {
         }
     }
 
-    func show(tab: GlobalAgentHUDTab? = nil, expand: Bool = false) {
+    func show(tab: GlobalAgentHUDTab? = nil, expand: Bool = false, animated: Bool = true) {
         let panel = ensurePanel()
+        let wasVisiblyOpen = (panel.isVisible && !isDismissing)
+        let wasMidDismiss = isDismissing
+        visibilityGeneration &+= 1
+        let generation = visibilityGeneration
+        isDismissing = false
+        panel.ignoresMouseEvents = false
+
         if let tab {
             if tab == .terminal {
                 uiState.hasMountedTerminal = true
@@ -222,9 +328,75 @@ final class GlobalAgentPanelController: NSObject, NSWindowDelegate {
             hasError: runtime.lastError != nil,
             hasGate: runtime.interactiveGatePrompt != nil
         )
-        resizePanel(expanded: wantExpanded, scale: uiState.scale)
+        if wasVisiblyOpen {
+            handleExpandChange(wantExpanded, animated: animated)
+        } else {
+            syncDrawerImmediately(expanded: wantExpanded, scale: uiState.scale)
+        }
         positionInitiallyIfNeeded(panel)
-        panel.makeKeyAndOrderFront(nil)
+
+        let motion = motionPolicy
+        let contentLayer = contentContainer?.layer
+        if !animated || wasVisiblyOpen {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            contentLayer?.removeAnimation(forKey: "hudPresenceTransform")
+            contentLayer?.transform = CATransform3DIdentity
+            CATransaction.commit()
+            panel.alphaValue = 1.0
+            panel.makeKeyAndOrderFront(nil)
+        } else {
+            let bounds = contentContainer?.bounds ?? panel.contentRect(forFrameRect: panel.frame)
+            let startTransform: CATransform3D
+            if wasMidDismiss, let presentation = contentLayer?.presentation() {
+                startTransform = presentation.transform
+            } else {
+                startTransform = Self.centeredTransform(
+                    for: bounds,
+                    scale: motion.appearScale,
+                    translateY: motion.appearOffsetY
+                )
+            }
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            contentLayer?.removeAnimation(forKey: "hudPresenceTransform")
+            if !wasMidDismiss {
+                panel.alphaValue = 0
+            }
+            contentLayer?.transform = startTransform
+            CATransaction.commit()
+
+            panel.makeKeyAndOrderFront(nil)
+
+            let timing = CAMediaTimingFunction(controlPoints: 0.16, 1.0, 0.3, 1.0)
+            if let contentLayer, !motion.reduceMotion {
+                let anim = CABasicAnimation(keyPath: "transform")
+                anim.fromValue = NSValue(caTransform3D: startTransform)
+                anim.toValue = NSValue(caTransform3D: CATransform3DIdentity)
+                anim.duration = motion.appearDuration
+                anim.timingFunction = timing
+                contentLayer.transform = CATransform3DIdentity
+                contentLayer.add(anim, forKey: "hudPresenceTransform")
+            } else {
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                contentLayer?.transform = CATransform3DIdentity
+                CATransaction.commit()
+            }
+
+            NSAnimationContext.runAnimationGroup({ context in
+                context.duration = motion.appearDuration
+                context.timingFunction = timing
+                context.allowsImplicitAnimation = true
+                panel.animator().alphaValue = 1.0
+            }, completionHandler: { [weak self] in
+                Task { @MainActor [weak self] in
+                    guard let self, self.visibilityGeneration == generation else { return }
+                    panel.alphaValue = 1.0
+                }
+            })
+        }
+
         NSApp.activate(ignoringOtherApps: true)
         runtime.markRepliesRead()
         if uiState.tab == .chat && wantExpanded {
@@ -237,11 +409,85 @@ final class GlobalAgentPanelController: NSObject, NSWindowDelegate {
         }
     }
 
-    func hide() {
-        panel?.orderOut(nil)
+    func hide(animated: Bool = true) {
+        guard let panel, panel.isVisible || isDismissing else { return }
+        visibilityGeneration &+= 1
+        let generation = visibilityGeneration
+        isDismissing = true
+        panel.ignoresMouseEvents = true
+
+        let contentLayer = contentContainer?.layer
+        if !animated {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            contentLayer?.removeAnimation(forKey: "hudPresenceTransform")
+            contentLayer?.transform = CATransform3DIdentity
+            CATransaction.commit()
+            panel.orderOut(nil)
+            panel.alphaValue = 1.0
+            panel.ignoresMouseEvents = false
+            isDismissing = false
+            return
+        }
+
+        let motion = motionPolicy
+        let bounds = contentContainer?.bounds ?? panel.contentRect(forFrameRect: panel.frame)
+        let currentTransform = contentLayer?.presentation()?.transform ?? contentLayer?.transform ?? CATransform3DIdentity
+        let endTransform = Self.centeredTransform(
+            for: bounds,
+            scale: motion.dismissScale,
+            translateY: motion.dismissOffsetY
+        )
+        let timing = CAMediaTimingFunction(controlPoints: 0.4, 0.0, 0.2, 1.0)
+
+        if let contentLayer, !motion.reduceMotion {
+            contentLayer.removeAnimation(forKey: "hudPresenceTransform")
+            let anim = CABasicAnimation(keyPath: "transform")
+            anim.fromValue = NSValue(caTransform3D: currentTransform)
+            anim.toValue = NSValue(caTransform3D: endTransform)
+            anim.duration = motion.dismissDuration
+            anim.timingFunction = timing
+            contentLayer.transform = endTransform
+            contentLayer.add(anim, forKey: "hudPresenceTransform")
+        }
+
+        NSAnimationContext.runAnimationGroup({ context in
+            context.duration = motion.dismissDuration
+            context.timingFunction = timing
+            context.allowsImplicitAnimation = true
+            panel.animator().alphaValue = 0.0
+        }, completionHandler: { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self, self.visibilityGeneration == generation else { return }
+                panel.orderOut(nil)
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                self.contentContainer?.layer?.removeAnimation(forKey: "hudPresenceTransform")
+                self.contentContainer?.layer?.transform = CATransform3DIdentity
+                CATransaction.commit()
+                panel.alphaValue = 1.0
+                panel.ignoresMouseEvents = false
+                self.isDismissing = false
+            }
+        })
     }
 
-    // Internal test hooks for native latency benchmarking.
+    /// Anchor-safe 3D transform around lower-center so layer-backed AppKit views scale cleanly
+    /// without mutating `layer.anchorPoint` during window frame updates.
+    static func centeredTransform(for bounds: CGRect, scale: CGFloat, translateY: CGFloat) -> CATransform3D {
+        guard abs(scale - 1.0) > 0.0001 || abs(translateY) > 0.0001 else {
+            return CATransform3DIdentity
+        }
+        let cx = bounds.midX
+        let cy = bounds.minY + bounds.height * 0.25
+        var t = CATransform3DIdentity
+        t = CATransform3DTranslate(t, cx, cy + translateY, 0)
+        t = CATransform3DScale(t, scale, scale, 1)
+        t = CATransform3DTranslate(t, -cx, -cy, 0)
+        return t
+    }
+
+    // Internal test hooks for native latency benchmarking and presentation verification.
     func debugFlushLayout() {
         guard let panel, let hostingView else { return }
         RunLoop.current.run(until: Date().addingTimeInterval(0.001))
@@ -258,7 +504,11 @@ final class GlobalAgentPanelController: NSObject, NSWindowDelegate {
         uiState.scale = clamped
         resizePanel(expanded: isCurrentlyExpanded, scale: clamped)
     }
+    var debugPanel: NSPanel? { panel }
     var debugContentView: NSView? { panel?.contentView }
+    var debugVisibleCardRects: [NSRect] { visibleCardRectsInPanel() }
+    var debugIsDrawerMounted: Bool { uiState.drawerSlotMounted }
+    var debugIsDrawerVisuallyExpanded: Bool { uiState.drawerVisualExpanded }
     func debugPopupButtonCount() -> Int {
         guard let root = panel?.contentView else { return 0 }
         func count(_ v: NSView) -> Int {
@@ -288,8 +538,11 @@ final class GlobalAgentPanelController: NSObject, NSWindowDelegate {
         panel.delegate = self
         panel.onEscape = { [weak self] in self?.hide() }
 
-        let container = NSView(frame: NSRect(origin: .zero, size: frame.size))
+        let container = HUDPassthroughContainerView(frame: NSRect(origin: .zero, size: frame.size))
         container.autoresizingMask = [.width, .height]
+        container.visibleCardRectsProvider = { [weak self] in
+            self?.visibleCardRectsInPanel() ?? []
+        }
 
         let root = GlobalAgentHUDRootView(
             model: model,
@@ -297,32 +550,43 @@ final class GlobalAgentPanelController: NSObject, NSWindowDelegate {
             uiState: uiState,
             draftState: draftState,
             drawerPageContainer: drawerPageContainer,
+            usesExternalDrawerTransition: true,
+            motionPolicyProvider: { [weak self] in self?.motionPolicy ?? .system },
             onRequestExpandChange: { [weak self] expanded in
                 guard let self else { return }
-                self.resizePanel(expanded: expanded, scale: self.uiState.scale)
+                self.handleExpandChange(expanded, animated: true)
             },
             onAttachmentPresenceChange: { [weak self] hasAttachments in
-                guard let self else { return }
+                guard let self, hasAttachments != self.hasDraftAttachments else { return }
                 self.hasDraftAttachments = hasAttachments
-                self.resizePanel(expanded: self.isCurrentlyExpanded, scale: self.uiState.scale)
+                self.handleAccessoryHeightChange(growing: hasAttachments)
             },
             onQueueCountChange: { [weak self] count in
                 guard let self else { return }
                 let clamped = min(2, max(0, count))
                 guard clamped != self.queuedItemCount else { return }
+                let growing = clamped > self.queuedItemCount
                 self.queuedItemCount = clamped
-                self.resizePanel(expanded: self.isCurrentlyExpanded, scale: self.uiState.scale)
+                self.handleAccessoryHeightChange(growing: growing)
             },
             onLiveEventBannerChange: { [weak self] visible in
                 guard let self, visible != self.hasLiveEventBanner else { return }
                 self.hasLiveEventBanner = visible
-                self.resizePanel(expanded: self.isCurrentlyExpanded, scale: self.uiState.scale)
+                self.handleAccessoryHeightChange(growing: visible)
+            },
+            onComposerExtraHeightChange: { [weak self] extra in
+                guard let self, abs(extra - self.composerExtraHeight) > 0.5 else { return }
+                let growing = extra > self.composerExtraHeight
+                self.composerExtraHeight = extra
+                self.handleAccessoryHeightChange(growing: growing)
             },
             onResetScale: { [weak self] in
                 guard let self else { return }
                 let target = GlobalAgentHUDMetrics.defaultScale
                 self.uiState.scale = target
                 GlobalAgentHUDMetrics.persistScale(target)
+                self.drawerTransitionGeneration &+= 1
+                self.accessoryShrinkGeneration &+= 1
                 self.resizePanel(expanded: self.isCurrentlyExpanded, scale: target)
             },
             onDismiss: { [weak self] in
@@ -330,6 +594,8 @@ final class GlobalAgentPanelController: NSObject, NSWindowDelegate {
             }
         )
         let hosting = NSHostingView(rootView: root)
+        hosting.wantsLayer = true
+        hosting.layer?.masksToBounds = false
         hosting.frame = container.bounds
         hosting.autoresizingMask = [.width, .height]
         container.addSubview(hosting)
@@ -351,30 +617,65 @@ final class GlobalAgentPanelController: NSObject, NSWindowDelegate {
         }
         container.addSubview(overlay)
 
+        container.hostingView = hosting
+        container.resizeOverlay = overlay
+        panel.isPointInInteractiveSurface = { [weak container] windowPoint in
+            container?.isPointInInteractiveSurface(windowPoint) ?? true
+        }
+
         panel.contentView = container
         self.panel = panel
+        self.contentContainer = container
         self.hostingView = hosting
         self.resizeOverlay = overlay
         return panel
     }
 
-    private func extraAccessoryHeight(for m: GlobalAgentHUDMetrics) -> CGFloat {
+    private func inputAccessoryExtraHeight(for m: GlobalAgentHUDMetrics, drawerExpanded: Bool) -> CGFloat {
         (hasDraftAttachments ? m.attachmentStripExtraHeight : 0)
             + m.queueStripExtraHeight(itemCount: queuedItemCount)
-            + (hasLiveEventBanner ? m.eventBannerHeight : 0)
+            + composerExtraHeight
+            + (!drawerExpanded && hasLiveEventBanner ? m.eventBannerHeight : 0)
     }
 
-    private func visibleContentRectInPanel() -> NSRect {
-        guard let panel else { return .zero }
+    private func drawerAccessoryExtraHeight(for m: GlobalAgentHUDMetrics, drawerExpanded: Bool) -> CGFloat {
+        (drawerExpanded && hasLiveEventBanner) ? m.eventBannerHeight : 0
+    }
+
+    private func extraAccessoryHeight(for m: GlobalAgentHUDMetrics, drawerExpanded: Bool? = nil) -> CGFloat {
+        let expanded = drawerExpanded ?? isCurrentlyExpanded
+        return inputAccessoryExtraHeight(for: m, drawerExpanded: expanded)
+            + drawerAccessoryExtraHeight(for: m, drawerExpanded: expanded)
+    }
+
+    /// Exact visible card bounds (excluding transparent shadow margins and inter-card gap)
+    /// in panel contentView coordinates (`y = 0` at bottom).
+    private func visibleCardRectsInPanel() -> [NSRect] {
+        guard let panel else { return [] }
         let m = uiState.metrics
         let x = GlobalAgentHUDMetrics.horizontalShadowMargin
         let y = GlobalAgentHUDMetrics.bottomShadowMargin
         let width = m.cardWidth
-        let extra = extraAccessoryHeight(for: m)
-        let height: CGFloat = (isCurrentlyExpanded
-            ? (m.drawerHeaderHeight + m.drawerContentHeight + m.drawerGap + m.compactCardHeight)
-            : m.compactCardHeight) + extra
-        return NSRect(x: x, y: y, width: width, height: min(height, panel.frame.height - y))
+        let inputHeight = m.compactCardHeight + inputAccessoryExtraHeight(for: m, drawerExpanded: isCurrentlyExpanded)
+        let clampedInputHeight = max(0, min(inputHeight, panel.frame.height - y))
+        let inputRect = NSRect(x: x, y: y, width: width, height: clampedInputHeight)
+
+        guard isCurrentlyExpanded else {
+            return [inputRect]
+        }
+        let drawerY = inputRect.maxY + m.drawerGap
+        let drawerHeight = m.drawerHeaderHeight
+            + m.drawerContentHeight
+            + drawerAccessoryExtraHeight(for: m, drawerExpanded: true)
+        let availableDrawerHeight = max(0, panel.frame.height - drawerY)
+        let drawerRect = NSRect(x: x, y: drawerY, width: width, height: min(drawerHeight, availableDrawerHeight))
+        return [inputRect, drawerRect]
+    }
+
+    private func visibleContentRectInPanel() -> NSRect {
+        let rects = visibleCardRectsInPanel()
+        guard let first = rects.first else { return .zero }
+        return rects.dropFirst().reduce(first) { $0.union($1) }
     }
 
     private func positionInitiallyIfNeeded(_ panel: NSPanel) {
@@ -382,7 +683,9 @@ final class GlobalAgentPanelController: NSObject, NSWindowDelegate {
         let screen = NSScreen.main ?? NSScreen.screens.first
         let visible = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
         let x = visible.midX - panel.frame.width / 2
-        let y = max(visible.minY + 80, visible.minY + visible.height * 0.16)
+        // Anchor visible card bottom at the same comfortable vertical height despite larger transparent shadow margin.
+        let desiredCardBottom = max(visible.minY + 100, visible.minY + visible.height * 0.16 + 20)
+        let y = max(visible.minY + 4, desiredCardBottom - GlobalAgentHUDMetrics.bottomShadowMargin)
         panel.setFrameOrigin(NSPoint(x: round(x), y: round(y)))
     }
 
@@ -390,10 +693,12 @@ final class GlobalAgentPanelController: NSObject, NSWindowDelegate {
         guard let panel else { return }
         let clamped = min(GlobalAgentHUDMetrics.maxScale, max(GlobalAgentHUDMetrics.minScale, newScale))
         guard abs(clamped - uiState.scale) > 0.002 else { return }
+        drawerTransitionGeneration &+= 1
+        accessoryShrinkGeneration &+= 1
 
         let oldFrame = panel.frame
         let m = GlobalAgentHUDMetrics(scale: clamped)
-        let extra = extraAccessoryHeight(for: m)
+        let extra = extraAccessoryHeight(for: m, drawerExpanded: isCurrentlyExpanded)
         let targetWidth = m.panelWidth
         let targetHeight = (isCurrentlyExpanded ? m.expandedPanelHeight : m.compactPanelHeight) + extra
 
@@ -409,25 +714,118 @@ final class GlobalAgentPanelController: NSObject, NSWindowDelegate {
 
         if let screen = panel.screen ?? NSScreen.main {
             let visible = screen.visibleFrame
-            nextFrame.origin.x = min(max(visible.minX - 12, nextFrame.origin.x), visible.maxX - targetWidth + 12)
-            nextFrame.origin.y = min(max(visible.minY - 8, nextFrame.origin.y), visible.maxY - targetHeight + 8)
+            let hOverhang = GlobalAgentHUDMetrics.horizontalShadowMargin - 12
+            let bOverhang = GlobalAgentHUDMetrics.bottomShadowMargin - 8
+            let tOverhang = GlobalAgentHUDMetrics.topShadowMargin - 8
+            nextFrame.origin.x = min(max(visible.minX - hOverhang, nextFrame.origin.x), visible.maxX - targetWidth + hOverhang)
+            nextFrame.origin.y = min(max(visible.minY - bOverhang, nextFrame.origin.y), visible.maxY - targetHeight + tOverhang)
         }
 
         uiState.scale = clamped
         panel.setFrame(nextFrame, display: false, animate: false)
     }
 
-    /// Non-blocking instant resize keeping center-X and bottom-Y anchored steady.
-    private func resizePanel(expanded: Bool, scale: CGFloat) {
+    private func syncDrawerImmediately(expanded: Bool, scale: CGFloat) {
+        drawerTransitionGeneration &+= 1
+        accessoryShrinkGeneration &+= 1
+        uiState.drawerSlotMounted = expanded
+        uiState.drawerVisualExpanded = expanded
+        resizePanel(expanded: expanded, scale: scale)
+    }
+
+    /// Synchronized two-phase expand/collapse:
+    /// - Expanding grows the transparent NSPanel first (bottom-anchored, zero shadow clipping) and
+    ///   smoothly glides/fades `HUDDrawerCard` in on the GPU compositor.
+    /// - Collapsing fades/slides `HUDDrawerCard` out while keeping the NSPanel tall (so shadows never
+    ///   clip mid-fade and inner `HUDDrawerPageContainer` fades with the card), then collapses the
+    ///   invisible panel top once settled. Fully interruptible via `drawerTransitionGeneration`.
+    private func handleExpandChange(_ expanded: Bool, animated: Bool) {
+        drawerTransitionGeneration &+= 1
+        accessoryShrinkGeneration &+= 1
+        let generation = drawerTransitionGeneration
+        let motion = motionPolicy
+
+        if !animated {
+            syncDrawerImmediately(expanded: expanded, scale: uiState.scale)
+            return
+        }
+
+        if expanded {
+            let needsFreshMount = !uiState.drawerSlotMounted
+            resizePanel(expanded: true, scale: uiState.scale)
+            if needsFreshMount {
+                var tx = Transaction()
+                tx.disablesAnimations = true
+                withTransaction(tx) {
+                    uiState.drawerVisualExpanded = false
+                    uiState.drawerSlotMounted = true
+                }
+                hostingView?.layoutSubtreeIfNeeded()
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.drawerTransitionGeneration == generation else { return }
+                    withAnimation(.timingCurve(0.16, 1.0, 0.3, 1.0, duration: motion.expandDuration)) {
+                        self.uiState.drawerVisualExpanded = true
+                    }
+                }
+            } else {
+                withAnimation(.timingCurve(0.16, 1.0, 0.3, 1.0, duration: motion.expandDuration)) {
+                    uiState.drawerVisualExpanded = true
+                }
+            }
+        } else {
+            isCurrentlyExpanded = false
+            withAnimation(.timingCurve(0.4, 0.0, 0.2, 1.0, duration: motion.collapseDuration)) {
+                uiState.drawerVisualExpanded = false
+            }
+            let delay = motion.collapseDuration + 0.02
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+                guard let self, self.drawerTransitionGeneration == generation else { return }
+                var tx = Transaction()
+                tx.disablesAnimations = true
+                withTransaction(tx) {
+                    self.uiState.drawerSlotMounted = false
+                }
+                self.resizePanel(expanded: false, scale: self.uiState.scale, force: true)
+            }
+        }
+    }
+
+    private func handleAccessoryHeightChange(growing: Bool) {
+        let layoutExpanded = isCurrentlyExpanded || uiState.drawerSlotMounted
+        if growing {
+            accessoryShrinkGeneration &+= 1
+            resizePanel(expanded: layoutExpanded, scale: uiState.scale, updateLogicalState: false, force: true)
+        } else {
+            accessoryShrinkGeneration &+= 1
+            let generation = accessoryShrinkGeneration
+            let delay = motionPolicy.collapseDuration + 0.02
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+                guard let self, self.accessoryShrinkGeneration == generation else { return }
+                let stillExpanded = self.isCurrentlyExpanded || self.uiState.drawerSlotMounted
+                self.resizePanel(expanded: stillExpanded, scale: self.uiState.scale, updateLogicalState: false, force: true)
+            }
+        }
+    }
+
+    /// Non-blocking resize keeping center-X and bottom-Y anchored steady.
+    private func resizePanel(
+        expanded: Bool,
+        scale: CGFloat,
+        updateLogicalState: Bool = true,
+        force: Bool = false
+    ) {
         guard let panel else { return }
         let m = GlobalAgentHUDMetrics(scale: scale)
-        let extra = extraAccessoryHeight(for: m)
+        let extra = extraAccessoryHeight(for: m, drawerExpanded: expanded)
         let targetWidth = m.panelWidth
         let targetHeight = (expanded ? m.expandedPanelHeight : m.compactPanelHeight) + extra
-        guard abs(panel.frame.width - targetWidth) > 1
+        guard force
+                || abs(panel.frame.width - targetWidth) > 1
                 || abs(panel.frame.height - targetHeight) > 1
-                || isCurrentlyExpanded != expanded else { return }
-        isCurrentlyExpanded = expanded
+                || (updateLogicalState && isCurrentlyExpanded != expanded) else { return }
+        if updateLogicalState {
+            isCurrentlyExpanded = expanded
+        }
 
         let oldFrame = panel.frame
         var nextFrame = oldFrame
@@ -438,8 +836,10 @@ final class GlobalAgentPanelController: NSObject, NSWindowDelegate {
         }
         if let screen = panel.screen ?? NSScreen.main {
             let visible = screen.visibleFrame
-            if nextFrame.maxY > visible.maxY - 16 {
-                nextFrame.origin.y = max(visible.minY + 16, visible.maxY - 16 - nextFrame.height)
+            let maxAllowedMaxY = visible.maxY + GlobalAgentHUDMetrics.topShadowMargin - 12
+            let minAllowedMinY = visible.minY - GlobalAgentHUDMetrics.bottomShadowMargin + 12
+            if nextFrame.maxY > maxAllowedMaxY {
+                nextFrame.origin.y = max(minAllowedMinY, maxAllowedMaxY - nextFrame.height)
             }
         }
         panel.setFrame(nextFrame, display: false, animate: false)
@@ -708,11 +1108,14 @@ struct GlobalAgentHUDRootView: View {
     @ObservedObject var uiState: GlobalAgentHUDUIState
     let draftState: GlobalAgentDraftState
     fileprivate let drawerPageContainer: HUDDrawerPageContainer?
+    let usesExternalDrawerTransition: Bool
+    var motionPolicyProvider: () -> HUDMotionPolicy = { .system }
     @Environment(\.colorScheme) private var colorScheme
     var onRequestExpandChange: (Bool) -> Void = { _ in }
     var onAttachmentPresenceChange: (Bool) -> Void = { _ in }
     var onQueueCountChange: (Int) -> Void = { _ in }
     var onLiveEventBannerChange: (Bool) -> Void = { _ in }
+    var onComposerExtraHeightChange: (CGFloat) -> Void = { _ in }
     var onResetScale: () -> Void = {}
     var onDismiss: () -> Void = {}
 
@@ -723,10 +1126,13 @@ struct GlobalAgentHUDRootView: View {
         uiState: GlobalAgentHUDUIState,
         draftState: GlobalAgentDraftState? = nil,
         drawerPageContainer: HUDDrawerPageContainer? = nil,
+        usesExternalDrawerTransition: Bool = false,
+        motionPolicyProvider: @escaping () -> HUDMotionPolicy = { .system },
         onRequestExpandChange: @escaping (Bool) -> Void = { _ in },
         onAttachmentPresenceChange: @escaping (Bool) -> Void = { _ in },
         onQueueCountChange: @escaping (Int) -> Void = { _ in },
         onLiveEventBannerChange: @escaping (Bool) -> Void = { _ in },
+        onComposerExtraHeightChange: @escaping (CGFloat) -> Void = { _ in },
         onResetScale: @escaping () -> Void = {},
         onDismiss: @escaping () -> Void = {}
     ) {
@@ -736,10 +1142,13 @@ struct GlobalAgentHUDRootView: View {
         self.uiState = uiState
         self.draftState = draftState ?? GlobalAgentDraftState()
         self.drawerPageContainer = drawerPageContainer
+        self.usesExternalDrawerTransition = usesExternalDrawerTransition
+        self.motionPolicyProvider = motionPolicyProvider
         self.onRequestExpandChange = onRequestExpandChange
         self.onAttachmentPresenceChange = onAttachmentPresenceChange
         self.onQueueCountChange = onQueueCountChange
         self.onLiveEventBannerChange = onLiveEventBannerChange
+        self.onComposerExtraHeightChange = onComposerExtraHeightChange
         self.onResetScale = onResetScale
         self.onDismiss = onDismiss
     }
@@ -760,17 +1169,29 @@ struct GlobalAgentHUDRootView: View {
         )
     }
 
+    private var effectiveDrawerMounted: Bool {
+        usesExternalDrawerTransition ? uiState.drawerSlotMounted : showDrawer
+    }
+
+    private var effectiveDrawerVisualExpanded: Bool {
+        usesExternalDrawerTransition ? uiState.drawerVisualExpanded : showDrawer
+    }
+
     var body: some View {
+        let motion = motionPolicyProvider()
+        let drawerMounted = effectiveDrawerMounted
+        let drawerExpanded = effectiveDrawerVisualExpanded
+
         VStack(spacing: 0) {
             Spacer(minLength: 0)
 
-            if drawerSignal.hasContent || uiState.tab != .chat {
+            if drawerSignal.hasContent || uiState.tab != .chat || (usesExternalDrawerTransition && drawerMounted) {
                 HUDDrawerCard(
                     model: model,
                     runtime: runtime,
                     uiState: uiState,
                     drawerPageContainer: drawerPageContainer,
-                    isVisible: showDrawer,
+                    isVisible: drawerMounted,
                     theme: theme,
                     metrics: metrics,
                     onAskAgent: askAbout,
@@ -780,10 +1201,12 @@ struct GlobalAgentHUDRootView: View {
                     onLiveEventBannerChange: onLiveEventBannerChange,
                     onDismiss: onDismiss
                 )
-                .frame(height: showDrawer ? nil : 0, alignment: .top)
-                .opacity(showDrawer ? 1 : 0)
-                .allowsHitTesting(showDrawer)
-                .padding(.bottom, showDrawer ? metrics.drawerGap : 0)
+                .frame(height: drawerMounted ? nil : 0, alignment: .top)
+                .opacity(drawerExpanded ? 1 : 0)
+                .scaleEffect(drawerExpanded ? 1.0 : motion.drawerScale, anchor: .bottom)
+                .offset(y: drawerExpanded ? 0 : motion.drawerOffsetY)
+                .allowsHitTesting(showDrawer && drawerExpanded)
+                .padding(.bottom, drawerMounted ? metrics.drawerGap : 0)
             }
 
             HUDInputCard(
@@ -805,6 +1228,7 @@ struct GlobalAgentHUDRootView: View {
                 onAttachmentPresenceChange: onAttachmentPresenceChange,
                 onQueueCountChange: onQueueCountChange,
                 onLiveEventBannerChange: onLiveEventBannerChange,
+                onComposerExtraHeightChange: onComposerExtraHeightChange,
                 onResetScale: onResetScale,
                 onDismiss: onDismiss
             )
@@ -952,14 +1376,13 @@ private struct HUDDrawerCard: View {
                 makePage: { tab in
                     switch tab {
                     case .chat:
-                        return AnyView(HUDChatPane(runtime: runtime, chatSignal: uiState.chatSignal, uiState: uiState, theme: theme))
+                        return AnyView(HUDChatPane(runtime: runtime, chatSignal: uiState.chatSignal, uiState: uiState))
                     case .tasks:
                         return AnyView(HUDTasksPane(
                             model: model,
                             fleetEvents: model.fleetEvents,
                             runtime: runtime,
                             chatSignal: uiState.chatSignal,
-                            theme: theme,
                             onAsk: onAskAgent,
                             onOpen: { agent, profileID in
                                 if let profileID {
@@ -977,12 +1400,11 @@ private struct HUDDrawerCard: View {
                         return AnyView(HUDEventsPane(
                             fleetEvents: model.fleetEvents,
                             chatSignal: uiState.chatSignal,
-                            theme: theme,
                             onAskEvent: onAskEvent,
                             onOpenEvent: onOpenEvent
                         ))
                     case .terminal:
-                        return AnyView(HUDTerminalPane(runtime: runtime, theme: theme))
+                        return AnyView(HUDTerminalPane(runtime: runtime))
                     }
                 }
             )
@@ -1028,6 +1450,14 @@ private struct HUDDrawerPageHost: NSViewRepresentable {
 final class HUDDrawerPageContainer: NSView {
     private var pages: [GlobalAgentHUDTab: NSHostingView<AnyView>] = [:]
     private var selected: GlobalAgentHUDTab?
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError() }
 
     override func layout() {
         super.layout()
@@ -1203,8 +1633,9 @@ private struct HUDChatPane: View {
     @ObservedObject var runtime: GlobalAgentRuntime
     @ObservedObject var chatSignal: HUDChatScrollSignal
     let uiState: GlobalAgentHUDUIState
-    let theme: GlobalAgentHUDTheme
+    @Environment(\.colorScheme) private var colorScheme
 
+    private var theme: GlobalAgentHUDTheme { GlobalAgentHUDTheme(isDark: colorScheme == .dark) }
     private var metrics: GlobalAgentHUDMetrics { GlobalAgentHUDMetrics(scale: chatSignal.scale) }
 
     var body: some View {
@@ -1503,11 +1934,12 @@ private struct HUDLiveEventBanner: View {
 private struct HUDEventsPane: View {
     @ObservedObject var fleetEvents: FleetEventStore
     @ObservedObject var chatSignal: HUDChatScrollSignal
-    let theme: GlobalAgentHUDTheme
     let onAskEvent: (FleetEvent) -> Void
     let onOpenEvent: (FleetEvent) -> Void
+    @Environment(\.colorScheme) private var colorScheme
     @State private var showActionableOnly = false
 
+    private var theme: GlobalAgentHUDTheme { GlobalAgentHUDTheme(isDark: colorScheme == .dark) }
     private var metrics: GlobalAgentHUDMetrics { GlobalAgentHUDMetrics(scale: chatSignal.scale) }
 
     private var filteredEvents: [FleetEvent] {
@@ -1689,11 +2121,12 @@ private struct HUDTasksPane: View {
     @ObservedObject var fleetEvents: FleetEventStore
     @ObservedObject var runtime: GlobalAgentRuntime
     @ObservedObject var chatSignal: HUDChatScrollSignal
-    let theme: GlobalAgentHUDTheme
     let onAsk: (AgentRecord, String?) -> Void
     let onOpen: (AgentRecord, UUID?) -> Void
     let onSubmitPrompt: (String) -> Void
+    @Environment(\.colorScheme) private var colorScheme
 
+    private var theme: GlobalAgentHUDTheme { GlobalAgentHUDTheme(isDark: colorScheme == .dark) }
     private var metrics: GlobalAgentHUDMetrics { GlobalAgentHUDMetrics(scale: chatSignal.scale) }
 
     var body: some View {
@@ -1823,7 +2256,9 @@ private struct HUDTasksPane: View {
 
 private struct HUDTerminalPane: View {
     @ObservedObject var runtime: GlobalAgentRuntime
-    let theme: GlobalAgentHUDTheme
+    @Environment(\.colorScheme) private var colorScheme
+
+    private var theme: GlobalAgentHUDTheme { GlobalAgentHUDTheme(isDark: colorScheme == .dark) }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -1891,6 +2326,7 @@ private struct HUDInputCard: View {
     let onAttachmentPresenceChange: (Bool) -> Void
     let onQueueCountChange: (Int) -> Void
     let onLiveEventBannerChange: (Bool) -> Void
+    let onComposerExtraHeightChange: (CGFloat) -> Void
     let onResetScale: () -> Void
     let onDismiss: () -> Void
 
@@ -1940,7 +2376,8 @@ private struct HUDInputCard: View {
                     onSend: onSendCurrentDraft,
                     onSteerSend: onSteerCurrentDraft,
                     onStop: { runtime.stop() },
-                    onEscape: onDismiss
+                    onEscape: onDismiss,
+                    onExtraHeightChange: onComposerExtraHeightChange
                 )
                 .padding(.horizontal, metrics.inputHorizontalPadding)
 
@@ -2331,6 +2768,7 @@ private struct HUDComposerArea: View {
     let onSteerSend: () -> Void
     let onStop: () -> Void
     let onEscape: () -> Void
+    let onExtraHeightChange: (CGFloat) -> Void
 
     private var composerHeight: CGFloat {
         let newlineCount = draftState.text.filter { $0 == "\n" }.count
@@ -2348,6 +2786,8 @@ private struct HUDComposerArea: View {
     }
 
     var body: some View {
+        let currentHeight = composerHeight
+        let extraHeight = max(0, currentHeight - metrics.composerMinHeight)
         GlobalAgentComposerView(
             text: $draftState.text,
             focusNonce: draftState.focusNonce,
@@ -2362,8 +2802,16 @@ private struct HUDComposerArea: View {
                 stageAttachmentsIntoDraft(sources, draftState: draftState, workspaceURL: workspaceURL)
             }
         )
-        .frame(height: composerHeight)
+        .frame(height: currentHeight)
         .padding(.top, draftState.attachments.isEmpty ? metrics.inputTopPadding : round(max(4, 6 * metrics.scale)))
+        .onAppear {
+            if extraHeight > 0 {
+                onExtraHeightChange(extraHeight)
+            }
+        }
+        .onChange(of: extraHeight) { updated in
+            onExtraHeightChange(updated)
+        }
     }
 }
 
@@ -3993,7 +4441,9 @@ struct MacVibrancyBackdrop: NSViewRepresentable {
 }
 
 /// Applies genuine macOS 26 Tahoe Liquid Glass (`.glassEffect`) with a native `NSVisualEffectView`
-/// + specular Fresnel rim highlight fallback on macOS 13–15.
+/// + specular Fresnel rim highlight fallback on macOS 13–15, paired with restrained two-layer
+/// native elevation (tight contact shadow + airy ambient halo) that stays well inside the
+/// transparent NSPanel shadow margins.
 struct MacGlassCardModifier: ViewModifier {
     let cornerRadius: CGFloat
     let isDark: Bool
@@ -4002,17 +4452,43 @@ struct MacGlassCardModifier: ViewModifier {
 
     func body(content: Content) -> some View {
         let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+        let contactColor = Color.black.opacity(isDark ? 0.24 : 0.05)
+        let contactRadius = isDark
+            ? GlobalAgentHUDMetrics.contactShadowRadiusDark
+            : GlobalAgentHUDMetrics.contactShadowRadiusLight
+        let contactY = isDark
+            ? GlobalAgentHUDMetrics.contactShadowOffsetYDark
+            : GlobalAgentHUDMetrics.contactShadowOffsetYLight
+        let ambientColor = Color.black.opacity(isDark ? 0.24 : 0.065)
+        let ambientRadius = isDark
+            ? GlobalAgentHUDMetrics.ambientShadowRadiusDark
+            : GlobalAgentHUDMetrics.ambientShadowRadiusLight
+        let ambientY = isDark
+            ? GlobalAgentHUDMetrics.ambientShadowOffsetYDark
+            : GlobalAgentHUDMetrics.ambientShadowOffsetYLight
+        let rimGradient = LinearGradient(
+            colors: isDark
+                ? [Color.white.opacity(0.18), Color.white.opacity(0.05)]
+                : [Color.white.opacity(0.86), Color.black.opacity(0.07)],
+            startPoint: .top,
+            endPoint: .bottom
+        )
+
         if #available(macOS 26.0, *) {
             if !isDark, blendingMode == .behindWindow, let tint {
                 content
                     .background(shape.fill(tint))
                     .glassEffect(.regular, in: shape)
-                    .shadow(color: Color.black.opacity(0.12), radius: 14, x: 0, y: 6)
+                    .overlay(shape.strokeBorder(rimGradient, lineWidth: 0.5))
+                    .shadow(color: contactColor, radius: contactRadius, x: 0, y: contactY)
+                    .shadow(color: ambientColor, radius: ambientRadius, x: 0, y: ambientY)
             } else {
                 let glass: Glass = tint.map { Glass.regular.tint($0) } ?? .regular
                 content
                     .glassEffect(glass, in: shape)
-                    .shadow(color: Color.black.opacity(isDark ? 0.34 : 0.12), radius: 14, x: 0, y: 6)
+                    .overlay(shape.strokeBorder(rimGradient, lineWidth: 0.5))
+                    .shadow(color: contactColor, radius: contactRadius, x: 0, y: contactY)
+                    .shadow(color: ambientColor, radius: ambientRadius, x: 0, y: ambientY)
             }
         } else {
             content
@@ -4026,7 +4502,8 @@ struct MacGlassCardModifier: ViewModifier {
                         }
                     }
                     .clipShape(shape)
-                    .shadow(color: Color.black.opacity(isDark ? 0.36 : 0.14), radius: 14, x: 0, y: 6)
+                    .shadow(color: contactColor, radius: contactRadius, x: 0, y: contactY)
+                    .shadow(color: ambientColor, radius: ambientRadius, x: 0, y: ambientY)
                 )
                 .overlay(
                     shape.strokeBorder(
