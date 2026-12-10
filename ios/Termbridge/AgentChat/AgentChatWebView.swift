@@ -67,14 +67,23 @@ final class AgentChatWebController: NSObject, WKScriptMessageHandler, WKNavigati
 
 struct AgentChatWebView: UIViewRepresentable {
   let controller: AgentChatWebController
+  var isDark: Bool = true
+
+  private var surfaceUIColor: UIColor {
+    isDark
+      ? UIColor(red: 0x16 / 255.0, green: 0x16 / 255.0, blue: 0x18 / 255.0, alpha: 1)
+      : UIColor(red: 0xfb / 255.0, green: 0xfb / 255.0, blue: 0xfd / 255.0, alpha: 1)
+  }
+
   func makeUIView(context: Context) -> WKWebView {
     let configuration = WKWebViewConfiguration()
     configuration.websiteDataStore = .nonPersistent()
     configuration.userContentController.add(controller, name: "agentChat")
     let view = WKWebView(frame: .zero, configuration: configuration)
     view.isOpaque = false
-    view.backgroundColor = .systemBackground
-    view.scrollView.backgroundColor = .systemBackground
+    view.backgroundColor = surfaceUIColor
+    view.scrollView.backgroundColor = surfaceUIColor
+    view.scrollView.showsHorizontalScrollIndicator = false
     view.scrollView.keyboardDismissMode = .interactive
     view.navigationDelegate = controller
     controller.attach(view)
@@ -83,7 +92,13 @@ struct AgentChatWebView: UIViewRepresentable {
     } else { controller.onFailure?("安装包缺少对话资源，请更新 App") }
     return view
   }
-  func updateUIView(_ uiView: WKWebView, context: Context) {}
+  func updateUIView(_ uiView: WKWebView, context: Context) {
+    let bg = surfaceUIColor
+    if uiView.backgroundColor != bg {
+      uiView.backgroundColor = bg
+      uiView.scrollView.backgroundColor = bg
+    }
+  }
   static func dismantleUIView(_ uiView: WKWebView, coordinator: Void) {
     (uiView.navigationDelegate as? AgentChatWebController)?.detach()
     uiView.configuration.userContentController.removeScriptMessageHandler(forName: "agentChat")

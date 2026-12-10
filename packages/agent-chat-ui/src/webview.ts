@@ -111,6 +111,19 @@ export function startChatSurface(host: WebViewHost, root: HTMLElement, scope: Ch
       case 'theme':
         document.documentElement.dataset.theme = message.theme;
         break;
+      case 'inset': {
+        const style = (document.documentElement as unknown as { style?: { setProperty(k: string, v: string): void } }).style;
+        if (style) {
+          if (typeof message.bottom === 'number' && Number.isFinite(message.bottom)) {
+            style.setProperty('--tb-bottom-inset', `${Math.max(0, Math.round(message.bottom))}px`);
+          }
+          if (typeof message.top === 'number' && Number.isFinite(message.top)) {
+            style.setProperty('--tb-top-inset', `${Math.max(0, Math.round(message.top))}px`);
+          }
+        }
+        reflow();
+        break;
+      }
       case 'clear':
         generation = -1;
         view.clear();

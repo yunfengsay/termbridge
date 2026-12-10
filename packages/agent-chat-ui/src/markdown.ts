@@ -129,8 +129,28 @@ export function isOpenableHref(href: string): boolean {
 const lexer = (source: string): Token[] =>
   marked.lexer(source, { gfm: true, breaks: false });
 
+const MARKDOWN_CACHE_LIMIT = 128;
+const MARKDOWN_CACHE_MAX_LEN = 32_768;
+const markdownCache = new Map<string, MarkdownBlock[]>();
+
 export function parseMarkdown(source: string): MarkdownBlock[] {
-  return blocksFrom(lexer(stripMetadataElements(source)));
+  if (source.length <= MARKDOWN_CACHE_MAX_LEN) {
+    const hit = markdownCache.get(source);
+    if (hit) {
+      markdownCache.delete(source);
+      markdownCache.set(source, hit);
+      return hit;
+    }
+  }
+  const blocks = blocksFrom(lexer(stripMetadataElements(source)));
+  if (source.length <= MARKDOWN_CACHE_MAX_LEN) {
+    markdownCache.set(source, blocks);
+    if (markdownCache.size > MARKDOWN_CACHE_LIMIT) {
+      const oldest = markdownCache.keys().next().value;
+      if (oldest !== undefined) markdownCache.delete(oldest);
+    }
+  }
+  return blocks;
 }
 
 function blocksFrom(tokens: readonly Token[]): MarkdownBlock[] {

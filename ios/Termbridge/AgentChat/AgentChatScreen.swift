@@ -83,67 +83,71 @@ struct AgentChatScreen: View {
   let title: String
   let openTerminal: () -> Void
   @Environment(\.scenePhase) private var scenePhase
+  @Environment(\.colorScheme) private var colorScheme
   @State private var focusTrigger = 0
 
+  private var isDark: Bool { colorScheme == .dark }
+
+  private var surfaceColor: Color {
+    isDark
+      ? Color(red: 0x16 / 255.0, green: 0x16 / 255.0, blue: 0x18 / 255.0)
+      : Color(red: 0xfb / 255.0, green: 0xfb / 255.0, blue: 0xfd / 255.0)
+  }
+
+  private var statusPillText: String? {
+    if let label = model.receiptLabel { return label }
+    if model.outgoingText.utf16.count > 16_000 { return "消息不能超过 16,000 个字符" }
+    if let degraded = model.capabilities.degraded, !degraded.isEmpty { return degraded }
+    return model.liveBannerStatus
+  }
+
+  private var statusPillIsWarning: Bool {
+    model.composer.state == .uncertain
+      || model.composer.state == .failed
+      || model.outgoingText.utf16.count > 16_000
+  }
+
   var body: some View {
-    VStack(spacing: 0) {
-      if let reason = model.unavailable {
-        ContentUnavailableView {
-          Label("暂时无法使用对话视图", systemImage: "bubble.left.and.exclamationmark.bubble.right")
-        } description: { Text(reason) } actions: {
-          Button("打开终端", action: openTerminal).buttonStyle(.borderedProminent)
-          Button("重新连接", action: model.reconnect)
-        }
-      } else {
-        AgentChatWebView(controller: model.web)
-      }
-      VStack(alignment: .leading, spacing: 6) {
-        if let label = model.receiptLabel {
-          Text(label).font(.caption).foregroundStyle(model.composer.state == .uncertain ? .orange : .secondary)
-            .accessibilityIdentifier("agent-chat-receipt")
+    GeometryReader { rootProxy in
+      ZStack(alignment: .bottom) {
+        surfaceColor.ignoresSafeArea()
+
+        if let reason = model.unavailable {
+          ContentUnavailableView {
+            Label("暂时无法使用对话视图", systemImage: "bubble.left.and.exclamationmark.bubble.right")
+          } description: { Text(reason) } actions: {
+            Button("打开终端", action: openTerminal).buttonStyle(.borderedProminent)
+            Button("重新连接", action: model.reconnect)
+          }
+          .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
-          Text(model.capabilities.degraded ?? model.status).font(.caption).foregroundStyle(.secondary)
+          AgentChatWebView(controller: model.web, isDark: isDark)
+            .ignoresSafeArea(.container, edges: .bottom)
         }
-        if let detail = model.composer.detail, model.composer.state == .failed || model.composer.state == .uncertain {
-          Text(detail).font(.caption2).foregroundStyle(.secondary).lineLimit(3)
-        }
-        if model.outgoingText.utf16.count > 16_000 {
-          Text("消息不能超过 16,000 个字符").font(.caption).foregroundStyle(.orange)
-        }
-        if !model.sharedLinks.isEmpty {
-          ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 8) {
-              ForEach(model.sharedLinks) { card in
-                SharedLinkCardChip(card: card, style: .adaptive) {
-                  model.removeSharedLink(card.id)
-                }
-              }
+
+        // Soft bottom edge scrim so scrolled transcript lines fade cleanly beneath the floating glass capsule.
+        LinearGradient(
+          colors: [surfaceColor.opacity(0), surfaceColor.opacity(isDark ? 0.68 : 0.72), surfaceColor.opacity(isDark ? 0.92 : 0.94)],
+          startPoint: .top,
+          endPoint: .bottom
+        )
+        .frame(height: 92)
+        .allowsHitTesting(false)
+        .ignoresSafeArea(.container, edges: .bottom)
+
+        floatingComposer
+          .background(
+            GeometryReader { proxy in
+              Color.clear.preference(
+                key: AgentChatComposerHeightKey.self,
+                value: proxy.size.height + rootProxy.safeAreaInsets.bottom
+              )
             }
-          }
-        }
-        HStack(alignment: .bottom, spacing: 8) {
-          MultiLineComposerField(
-            text: $model.composer.draft,
-            placeholder: "给这个 Agent 发消息",
-            focusTrigger: focusTrigger,
-            autocapitalization: .none,
-            autocorrection: .no
           )
-          .padding(.horizontal, 12).padding(.vertical, 9)
-          .background(.quaternary, in: RoundedRectangle(cornerRadius: 12))
-          .accessibilityIdentifier("agent-chat-composer")
-          Button {
-            model.send()
-          } label: {
-            Image(systemName: "arrow.up.circle.fill").font(.system(size: 30))
-          }
-          .accessibilityLabel(model.composer.canRetry ? "重试发送" : "发送")
-          .accessibilityIdentifier("agent-chat-send")
-          .disabled(!model.canSend)
-        }
       }
-      .padding(.horizontal, 10).padding(.vertical, 8)
-      .background(.bar)
+    }
+    .onPreferenceChange(AgentChatComposerHeightKey.self) { occupiedBottom in
+      model.updateBottomInset(Double(occupiedBottom + 8))
     }
     .navigationTitle(title)
     .navigationBarTitleDisplayMode(.inline)
@@ -164,8 +168,12 @@ struct AgentChatScreen: View {
       }
     }
     .onAppear {
+      model.setTheme(isDark: isDark)
       model.start()
       model.consumeStagedShares()
+    }
+    .onChange(of: colorScheme) { _, next in
+      model.setTheme(isDark: next == .dark)
     }
     .onReceive(ShareHandoffStore.shared.$revision) { _ in
       model.consumeStagedShares()
@@ -174,6 +182,132 @@ struct AgentChatScreen: View {
     .onChange(of: scenePhase) { _, phase in
       if phase == .active { model.start() }
       else if phase == .background { model.stop() }
+    }
+  }
+
+  private var floatingComposer: some View {
+    VStack(alignment: .leading, spacing: 8) {
+      if let pill = statusPillText {
+        HStack(spacing: 6) {
+          if model.isWorking && model.receiptLabel == nil {
+            ProgressView()
+              .controlSize(.mini)
+              .tint(Color.accentColor)
+          }
+          Text(pill)
+            .font(.caption.weight(.medium))
+            .foregroundStyle(statusPillIsWarning ? Color.orange : Color.secondary)
+            .lineLimit(2)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
+        .modifier(AgentChatGlassSurfaceModifier(cornerRadius: 14, isDark: isDark))
+        .accessibilityIdentifier("agent-chat-receipt")
+        .transition(.opacity.combined(with: .move(edge: .bottom)))
+      }
+
+      if let detail = model.composer.detail, model.composer.state == .failed || model.composer.state == .uncertain {
+        Text(detail)
+          .font(.caption2)
+          .foregroundStyle(.secondary)
+          .lineLimit(3)
+          .padding(.horizontal, 12)
+          .padding(.vertical, 5)
+          .modifier(AgentChatGlassSurfaceModifier(cornerRadius: 12, isDark: isDark))
+      }
+
+      if !model.sharedLinks.isEmpty {
+        ScrollView(.horizontal, showsIndicators: false) {
+          HStack(spacing: 8) {
+            ForEach(model.sharedLinks) { card in
+              SharedLinkCardChip(card: card, style: .adaptive) {
+                model.removeSharedLink(card.id)
+              }
+            }
+          }
+          .padding(.horizontal, 2)
+        }
+      }
+
+      HStack(alignment: .bottom, spacing: 8) {
+        MultiLineComposerField(
+          text: $model.composer.draft,
+          placeholder: "给这个 Agent 发消息",
+          focusTrigger: focusTrigger,
+          autocapitalization: .none,
+          autocorrection: .no
+        )
+        .padding(.leading, 14)
+        .padding(.trailing, 4)
+        .padding(.vertical, 10)
+        .accessibilityIdentifier("agent-chat-composer")
+
+        Button {
+          model.send()
+        } label: {
+          Image(systemName: "arrow.up")
+            .font(.system(size: 15, weight: .semibold))
+            .foregroundStyle(model.canSend ? Color.white : Color.secondary.opacity(0.65))
+            .frame(width: 34, height: 34)
+            .background(
+              Circle().fill(
+                model.canSend
+                  ? Color.accentColor
+                  : Color.primary.opacity(isDark ? 0.12 : 0.08)
+              )
+            )
+            .scaleEffect(model.canSend ? 1.0 : 0.94)
+            .animation(.easeOut(duration: 0.16), value: model.canSend)
+        }
+        .padding(.trailing, 6)
+        .padding(.bottom, 5)
+        .accessibilityLabel(model.composer.canRetry ? "重试发送" : "发送")
+        .accessibilityIdentifier("agent-chat-send")
+        .disabled(!model.canSend)
+      }
+      .modifier(AgentChatGlassSurfaceModifier(cornerRadius: 24, isDark: isDark))
+    }
+    .padding(.horizontal, 12)
+    .padding(.top, 4)
+    .padding(.bottom, 8)
+    .animation(.easeOut(duration: 0.18), value: statusPillText != nil)
+  }
+}
+
+private struct AgentChatComposerHeightKey: PreferenceKey {
+  static var defaultValue: CGFloat = 0
+  static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+    value = max(value, nextValue())
+  }
+}
+
+/// Native iOS 26+ Liquid Glass surface with restrained specular rim and layered depth,
+/// falling back cleanly to `.ultraThinMaterial` on iOS 17–25.
+private struct AgentChatGlassSurfaceModifier: ViewModifier {
+  let cornerRadius: CGFloat
+  let isDark: Bool
+
+  func body(content: Content) -> some View {
+    let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+    let rim = LinearGradient(
+      colors: isDark
+        ? [Color.white.opacity(0.22), Color.white.opacity(0.06)]
+        : [Color.white.opacity(0.92), Color.black.opacity(0.08)],
+      startPoint: .top,
+      endPoint: .bottom
+    )
+    if #available(iOS 26.0, *) {
+      content
+        .glassEffect(.regular, in: shape)
+        .overlay(shape.strokeBorder(rim, lineWidth: 0.5))
+        .shadow(color: Color.black.opacity(isDark ? 0.28 : 0.06), radius: 3, x: 0, y: 1.5)
+        .shadow(color: Color.black.opacity(isDark ? 0.30 : 0.08), radius: 14, x: 0, y: 6)
+    } else {
+      content
+        .background(.ultraThinMaterial, in: shape)
+        .overlay(shape.strokeBorder(rim, lineWidth: 0.5))
+        .shadow(color: Color.black.opacity(isDark ? 0.28 : 0.06), radius: 3, x: 0, y: 1.5)
+        .shadow(color: Color.black.opacity(isDark ? 0.30 : 0.08), radius: 14, x: 0, y: 6)
     }
   }
 }

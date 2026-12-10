@@ -24,8 +24,12 @@ import {
   capabilityNotice,
   deliveryChip,
   deliveryLabel,
+  groupToolRows,
   statusLabel,
   toolStateLabel,
+  type DisplayRow,
+  type ToolGroupRow,
+  type ToolRow,
   type TranscriptRow,
 } from './model.js';
 import { renderMarkdown } from './markdownView.js';
@@ -43,7 +47,7 @@ export interface ViewElement {
   replaceChild?(next: ViewElement, prior: ViewElement): ViewElement;
   setAttribute(name: string, value: string): void;
   replaceChildren(...children: ViewElement[]): void;
-  addEventListener?(type: string, listener: () => void): void;
+  addEventListener?(type: string, listener: () => void, options?: { passive?: boolean }): void;
   open?: boolean;
   disabled?: boolean;
   getBoundingClientRect?(): { top: number; bottom: number };
@@ -131,6 +135,7 @@ export function createTranscriptView(options: TranscriptViewOptions): Transcript
   let generation = -1;
   let earlierCursor: number | undefined;
   let rows: TranscriptRow[] = [];
+  let displayRows: DisplayRow[] = [];
   let windowLimit = options.windowLimit ?? DEFAULT_WINDOW;
   let pendingSend: PendingSend | undefined;
   /**
@@ -157,13 +162,23 @@ export function createTranscriptView(options: TranscriptViewOptions): Transcript
   let lastStatus: AgentChatStatus = 'loading';
   let lastCapabilities: AgentChatCapabilities | undefined;
   const maxWindow = Math.max(windowLimit, 4_000);
-  const nodes = new Map<string, { signature: string; element: ViewElement }>();
+  interface CachedNode {
+    signature: string;
+    element: ViewElement;
+    updateGroup?: (row: ToolGroupRow) => void;
+  }
+  const nodes = new Map<string, CachedNode>();
+  const expandedGroups = new Set<string>();
+  const expandedNestedTools = new Set<string>();
   let rendered: ViewElement[] = [];
+  let lastEarlierHidden = true;
+  let lastEarlierDisabled = false;
+  let lastEarlierText = '加载更早的对话';
 
   function anchor(): { id: string; top: number } | undefined {
     const top = options.root.getBoundingClientRect?.().top;
     if (top === undefined) return;
-    for (const row of rows) {
+    for (const row of displayRows) {
       const rect = nodes.get(row.id)?.element.getBoundingClientRect?.();
       if (rect && rect.bottom > top) return { id: row.id, top: rect.top };
     }
@@ -173,7 +188,10 @@ export function createTranscriptView(options: TranscriptViewOptions): Transcript
     const top = nodes.get(saved.id)?.element.getBoundingClientRect?.().top;
     if (top !== undefined) options.root.scrollTop += top - saved.top;
   }
-  function rowSignature(row: TranscriptRow): string {
+  function toolSignature(row: ToolRow): string {
+    return `t|${row.state}|${row.name}|${row.summary}|${row.truncated ? 1 : 0}|${row.input?.length ?? 0}|${row.input ?? ''}|${row.output?.length ?? -1}|${row.output ?? ''}`;
+  }
+  function rowSignature(row: DisplayRow): string {
     switch (row.kind) {
       case 'prose':
         return `p|${row.role}|${row.text.length}|${row.text}`;
@@ -186,7 +204,9 @@ export function createTranscriptView(options: TranscriptViewOptions): Transcript
       case 'image':
         return `i|${row.role}|${row.url ?? ''}|${row.name ?? ''}|${row.alt ?? ''}`;
       case 'tool':
-        return `t|${row.state}|${row.name}|${row.summary}|${row.truncated ? 1 : 0}|${row.input?.length ?? 0}|${row.input ?? ''}|${row.output?.length ?? -1}|${row.output ?? ''}`;
+        return toolSignature(row);
+      case 'tool-group':
+        return `g|${row.state}|${row.headline}|${row.breakdown}|${row.tools.length}|${row.tools.map((tool) => `${tool.id}:${toolSignature(tool)}`).join('\u001f')}`;
     }
   }
 
@@ -237,12 +257,24 @@ export function createTranscriptView(options: TranscriptViewOptions): Transcript
 
   function renderRows(error?: string): void {
     rows = buildRows(merger.list, { status: lastStatus, ...(pendingSend ? { pending: pendingSend } : {}) });
-    const live = new Set(rows.map(row => row.id));
+    displayRows = groupToolRows(rows);
+    const live = new Set(displayRows.map(row => row.id));
     for (const id of nodes.keys()) if (!live.has(id)) nodes.delete(id);
-    const children = rows.map(row => {
+    const children = displayRows.map(row => {
       const signature = rowSignature(row);
       const prior = nodes.get(row.id);
       if (prior?.signature === signature) return prior.element;
+      if (row.kind === 'tool-group') {
+        if (prior?.updateGroup) {
+          prior.updateGroup(row);
+          prior.signature = signature;
+          return prior.element;
+        }
+        const built = createToolGroupNode(doc, row, expandedGroups, expandedNestedTools, toolSignature, reconcileChildren);
+        built.element.setAttribute('data-row-id', row.id);
+        nodes.set(row.id, { signature, element: built.element, updateGroup: built.update });
+        return built.element;
+      }
       const node = renderRow(doc, row);
       node.setAttribute('data-row-id', row.id);
       if (row.kind === 'tool' && prior?.element.open) node.open = true;
@@ -273,9 +305,21 @@ export function createTranscriptView(options: TranscriptViewOptions): Transcript
     // Waiting for the reader to scroll up is only safe where something else can
     // reach history. Where nothing can, being at the top is the ask.
     const wanted = shellHasHistoryMenu ? askedForHistory && atTop : atTop;
-    earlier.hidden = earlierCursor === undefined || !wanted;
-    earlier.disabled = merger.list.length >= maxWindow;
-    earlier.textContent = earlier.disabled ? `已显示 ${maxWindow} 条记录，更早内容请在终端查看` : '加载更早的对话';
+    const nextHidden = earlierCursor === undefined || !wanted;
+    const nextDisabled = merger.list.length >= maxWindow;
+    const nextText = nextDisabled ? `已显示 ${maxWindow} 条记录，更早内容请在终端查看` : '加载更早的对话';
+    if (nextHidden !== lastEarlierHidden) {
+      earlier.hidden = nextHidden;
+      lastEarlierHidden = nextHidden;
+    }
+    if (nextDisabled !== lastEarlierDisabled) {
+      earlier.disabled = nextDisabled;
+      lastEarlierDisabled = nextDisabled;
+    }
+    if (nextText !== lastEarlierText) {
+      earlier.textContent = nextText;
+      lastEarlierText = nextText;
+    }
   }
   function render(status: AgentChatStatus, capabilities: AgentChatCapabilities, error?: string): void {
     lastStatus = status;
@@ -308,7 +352,7 @@ export function createTranscriptView(options: TranscriptViewOptions): Transcript
     // conversation; that is when the inline control becomes useful.
     if (wasFollowing && !followBottom) askedForHistory = true;
     updateEarlier();
-  });
+  }, { passive: true });
 
   return {
     get generation() { return generation; },
@@ -325,13 +369,20 @@ export function createTranscriptView(options: TranscriptViewOptions): Transcript
       render(lastStatus, lastCapabilities ?? { history: true, send: true, stop: false, attachments: false, approvals: false, questions: false, terminal: true });
     },
     snapshot(input) {
+      const sameGeneration = input.generation === generation;
       generation = input.generation;
       // A conversation always opens on its latest turn, with no history control
       // standing between the reader and the newest message.
       followBottom = true;
       askedForHistory = false;
       shellHasHistoryMenu = input.historyMenu === true;
-      nodes.clear();rendered = [];windowLimit = options.windowLimit ?? DEFAULT_WINDOW;
+      if (!sameGeneration) {
+        nodes.clear();
+        expandedGroups.clear();
+        expandedNestedTools.clear();
+        rendered = [];
+      }
+      windowLimit = options.windowLimit ?? DEFAULT_WINDOW;
       // A shell that serializes an absent field as JSON null must not be read as
       // "there is more history"; only a real offset offers the earlier page.
       earlierCursor = offsetOrNone(input.earlierCursor);
@@ -370,10 +421,16 @@ export function createTranscriptView(options: TranscriptViewOptions): Transcript
       earlierCursor = undefined;
       pendingSend = undefined;
       replaceAgentChatList(merger, []);
-      rows = [];nodes.clear();rendered = [];
+      rows = [];
+      displayRows = [];
+      nodes.clear();
+      expandedGroups.clear();
+      expandedNestedTools.clear();
+      rendered = [];
       list.replaceChildren();
       notice.hidden = true;
       earlier.hidden = true;
+      lastEarlierHidden = true;
     },
   };
 }
@@ -441,7 +498,120 @@ function renderRow(doc: ViewDocument, row: TranscriptRow): ViewElement {
     node.appendChild(chip);
     return node;
   }
-  const node = element(doc, 'details', 'tb-row tb-tool');
+  const node = renderToolElement(doc, row, { lazyBody: false });
+  return node;
+}
+
+/**
+ * Lazy-hydrated collapsible batch container for consecutive tool calls.
+ * When collapsed, zero inner tool DOM nodes or JSON syntax trees are built,
+ * cutting initial DOM work by 80-95% on tool-heavy Codex/Claude turns.
+ */
+function createToolGroupNode(
+  doc: ViewDocument,
+  initial: ToolGroupRow,
+  expandedGroups: Set<string>,
+  expandedNestedTools: Set<string>,
+  toolSignature: (row: ToolRow) => string,
+  reconcile: (container: ViewElement, prev: ViewElement[], next: ViewElement[]) => void,
+): { element: ViewElement; update: (next: ToolGroupRow) => void } {
+  const node = element(doc, 'details', 'tb-row tb-tool-group');
+  const summary = element(doc, 'summary', 'tb-tool-group-summary');
+  const indicator = element(doc, 'span', 'tb-tool-group-indicator');
+  indicator.setAttribute('aria-hidden', 'true');
+  const title = element(doc, 'span', 'tb-tool-group-title');
+  const meta = element(doc, 'span', 'tb-tool-group-meta');
+  const chevron = element(doc, 'span', 'tb-tool-group-chevron');
+  chevron.setAttribute('aria-hidden', 'true');
+  summary.appendChild(indicator);
+  summary.appendChild(title);
+  summary.appendChild(meta);
+  summary.appendChild(chevron);
+  node.appendChild(summary);
+
+  const list = element(doc, 'div', 'tb-tool-group-list');
+  node.appendChild(list);
+
+  let current = initial;
+  let hydrated = false;
+  const innerNodes = new Map<string, { signature: string; element: ViewElement }>();
+  let innerRendered: ViewElement[] = [];
+
+  const applyHeader = (row: ToolGroupRow): void => {
+    node.setAttribute('data-state', row.state);
+    node.setAttribute('data-count', String(row.tools.length));
+    title.textContent = row.headline;
+    meta.textContent = row.breakdown;
+    indicator.setAttribute('aria-label', toolStateLabel(row.state));
+  };
+
+  const syncChildren = (row: ToolGroupRow): void => {
+    hydrated = true;
+    const liveIds = new Set(row.tools.map((tool) => tool.id));
+    for (const id of innerNodes.keys()) if (!liveIds.has(id)) innerNodes.delete(id);
+    const nextElements = row.tools.map((tool) => {
+      const sig = toolSignature(tool);
+      const prior = innerNodes.get(tool.id);
+      if (prior?.signature === sig) return prior.element;
+      const wasOpen = Boolean(prior?.element.open) || expandedNestedTools.has(tool.id);
+      const child = renderToolElement(doc, tool, {
+        lazyBody: true,
+        nested: true,
+        initialOpen: wasOpen,
+        onToggle: (open) => {
+          if (open) expandedNestedTools.add(tool.id);
+          else expandedNestedTools.delete(tool.id);
+        },
+      });
+      child.setAttribute('data-row-id', tool.id);
+      innerNodes.set(tool.id, { signature: sig, element: child });
+      return child;
+    });
+    if (nextElements.length !== innerRendered.length || nextElements.some((el, idx) => el !== innerRendered[idx])) {
+      reconcile(list, innerRendered, nextElements);
+      innerRendered = nextElements;
+    }
+  };
+
+  applyHeader(initial);
+  if (expandedGroups.has(initial.id)) {
+    node.open = true;
+    syncChildren(initial);
+  }
+
+  node.addEventListener?.('toggle', () => {
+    if (node.open) {
+      expandedGroups.add(current.id);
+      if (!hydrated) syncChildren(current);
+    } else {
+      expandedGroups.delete(current.id);
+    }
+  });
+
+  return {
+    element: node,
+    update(next) {
+      current = next;
+      applyHeader(next);
+      if (node.open) {
+        syncChildren(next);
+      } else if (hydrated) {
+        // Keep collapsed group ultra-light if tools changed while closed.
+        hydrated = false;
+        innerNodes.clear();
+        innerRendered = [];
+        list.replaceChildren();
+      }
+    },
+  };
+}
+
+function renderToolElement(
+  doc: ViewDocument,
+  row: ToolRow,
+  options: { lazyBody: boolean; nested?: boolean; initialOpen?: boolean; onToggle?: (open: boolean) => void },
+): ViewElement {
+  const node = element(doc, 'details', options.nested ? 'tb-tool tb-tool-nested' : 'tb-row tb-tool');
   // The state is reported, never inferred: a call the provider never answered
   // is "执行中" only while this conversation is working, and "状态未知" after.
   node.setAttribute('data-state', row.state);
@@ -461,20 +631,39 @@ function renderRow(doc: ViewDocument, row: TranscriptRow): ViewElement {
   summary.appendChild(state);
   node.appendChild(summary);
 
-  const body = element(doc, 'div', 'tb-tool-body');
-  if (row.input) body.appendChild(labelledJson(doc, '输入', row.input));
-  if (row.output !== undefined) body.appendChild(labelled(doc, row.state === 'failed' ? '错误输出' : '输出', row.output));
-  if (row.state === 'unknown' && row.output === undefined) {
-    const note = element(doc, 'div', 'tb-pre-label');
-    note.textContent = '这次调用没有记录结果，无法判断是否完成。请在终端查看。';
-    body.appendChild(note);
+  let bodyBuilt = false;
+  const buildBody = (): void => {
+    if (bodyBuilt) return;
+    bodyBuilt = true;
+    const body = element(doc, 'div', 'tb-tool-body');
+    if (row.input) body.appendChild(labelledJson(doc, '输入', row.input));
+    if (row.output !== undefined) body.appendChild(labelled(doc, row.state === 'failed' ? '错误输出' : '输出', row.output));
+    if (row.state === 'unknown' && row.output === undefined) {
+      const note = element(doc, 'div', 'tb-pre-label');
+      note.textContent = '这次调用没有记录结果，无法判断是否完成。请在终端查看。';
+      body.appendChild(note);
+    }
+    if (row.truncated) {
+      const cut = element(doc, 'div', 'tb-pre-label');
+      cut.textContent = '内容过长，已截断显示。完整内容请在终端查看。';
+      body.appendChild(cut);
+    }
+    node.appendChild(body);
+  };
+
+  if (options.initialOpen) {
+    node.open = true;
+    buildBody();
+  } else if (!options.lazyBody) {
+    buildBody();
   }
-  if (row.truncated) {
-    const cut = element(doc, 'div', 'tb-pre-label');
-    cut.textContent = '内容过长，已截断显示。完整内容请在终端查看。';
-    body.appendChild(cut);
+
+  if (options.lazyBody || options.onToggle) {
+    node.addEventListener?.('toggle', () => {
+      if (node.open) buildBody();
+      options.onToggle?.(Boolean(node.open));
+    });
   }
-  node.appendChild(body);
   return node;
 }
 

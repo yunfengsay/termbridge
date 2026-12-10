@@ -33,6 +33,8 @@ final class AgentChatViewModel: ObservableObject {
   private var pendingSurface: [ControlMessage] = []
   @Published private var surfaceReady = false
   private var surfaceHasLoaded = false
+  private var themeName = "dark"
+  private var bottomInsetPx = 0
 
   init(sessionID: String, settings: ConnectionSettings) {
     conversationID = sessionID
@@ -60,14 +62,41 @@ final class AgentChatViewModel: ObservableObject {
       && !outgoingText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
       && outgoingText.utf16.count <= 16_000
   }
+  var liveBannerStatus: String? {
+    if status.isEmpty || status == "可以继续对话" { return nil }
+    return status
+  }
+
+  var isWorking: Bool {
+    status == "Agent 正在处理"
+  }
+
   var receiptLabel: String? {
     switch composer.state {
     case .accepted: return "正在发送…"
     case .delivered: return "已送达，等待 Agent 确认"
-    case .observed: return "Agent 已收到"
+    case .observed: return nil
     case .uncertain: return "结果未知，请在终端确认后再决定是否发送"
     case .failed: return "发送失败，可以重试"
     case nil: return nil
+    }
+  }
+
+  func setTheme(isDark: Bool) {
+    let next = isDark ? "dark" : "light"
+    guard next != themeName else { return }
+    themeName = next
+    if surfaceReady {
+      web.receive(["op": "theme", "theme": themeName])
+    }
+  }
+
+  func updateBottomInset(_ height: Double) {
+    let rounded = max(0, Int(ceil(height)))
+    guard abs(rounded - bottomInsetPx) >= 1 else { return }
+    bottomInsetPx = rounded
+    if surfaceReady {
+      web.receive(["op": "inset", "bottom": bottomInsetPx])
     }
   }
 
@@ -237,7 +266,10 @@ final class AgentChatViewModel: ObservableObject {
     let reloaded = surfaceHasLoaded
     surfaceHasLoaded = true
     surfaceReady = true
-    web.receive(["op": "theme", "theme": "dark"])
+    web.receive(["op": "theme", "theme": themeName])
+    if bottomInsetPx > 0 {
+      web.receive(["op": "inset", "bottom": bottomInsetPx])
+    }
     if reloaded {
       // A reloaded page has no transcript and the old one cannot be replayed
       // faithfully, so the Host sends a fresh bounded snapshot instead.

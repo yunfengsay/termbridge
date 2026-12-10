@@ -43,6 +43,8 @@ export type ShellMessage =
   }
   | { op: 'earlier'; generation: number; messages: AgentChatMessage[]; cursor?: number; atHead: boolean }
   | { op: 'theme'; theme: 'light' | 'dark' | 'system' }
+  /** Native shell safe/floating chrome insets so content scrolls behind frosted bars cleanly. */
+  | { op: 'inset'; bottom?: number; top?: number }
   /**
    * The send the native composer is waiting on, so its receipt is drawn next to
    * the words it belongs to. Omitting `state` removes the row, which is what a
@@ -66,8 +68,8 @@ export type SurfaceMessage =
 export function readShellMessage(value: unknown): ShellMessage | undefined {
   if (typeof value !== 'object' || value === null) return undefined;
   const op = (value as { op?: unknown }).op;
-  if (op === 'snapshot' || op === 'append' || op === 'earlier' || op === 'theme' || op === 'pending'
-    || op === 'load-earlier' || op === 'clear') {
+  if (op === 'snapshot' || op === 'append' || op === 'earlier' || op === 'theme' || op === 'inset'
+    || op === 'pending' || op === 'load-earlier' || op === 'clear') {
     return value as ShellMessage;
   }
   return undefined;

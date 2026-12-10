@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import type { AgentChatCapabilities, AgentChatMessage, AgentChatBlock } from '@termbridge/agent-chat';
-import { buildRows, canRetry, deliveryLabel, toolSummary } from './model.js';
+import { buildRows, canRetry, deliveryLabel, groupToolRows, toolSummary } from './model.js';
 import { createTranscriptView, type ViewDocument, type ViewElement } from './transcriptView.js';
 import { readShellMessage } from './bridge.js';
 
@@ -629,4 +629,92 @@ test('paged history survives status changes and a live append', () => {
   assert.equal(view.rows.filter((row) => row.kind !== 'working').length, 5);
   assert.equal(view.rows[0]!.id, '1:0');
   assert.equal(root.children[1]!.hidden, true);
+});
+
+test('consecutive tool calls fold into one lazy-hydrated batch group while keeping isolated tools direct', () => {
+  const doc = stubDocument(), root = doc.create('div');
+  const view = createTranscriptView({ document: doc, root });
+  const messages: AgentChatMessage[] = [
+    message('p0', 'assistant', [{ type: 'text', text: '准备清理缓存' }], 1),
+  ];
+  for (let i = 1; i <= 5; i += 1) {
+    messages.push(
+      message(`c${i}`, 'assistant', [{ type: 'tool-call', name: i <= 3 ? 'exec' : 'Read', input: `{"command":"step ${i}"}`, callId: `call-${i}` }], i * 2),
+      message(`r${i}`, 'tool', [{ type: 'tool-result', output: `out-${i}`, callId: `call-${i}` }], i * 2 + 1),
+    );
+  }
+  messages.push(
+    message('p1', 'assistant', [{ type: 'text', text: '清理完成' }], 20),
+    message('solo-c', 'assistant', [{ type: 'tool-call', name: 'Bash', input: '{"command":"df -h"}', callId: 'solo' }], 21),
+    message('solo-r', 'tool', [{ type: 'tool-result', output: '45 GiB', callId: 'solo' }], 22),
+  );
+
+  const grouped = groupToolRows(buildRows(messages, { status: 'ready' }));
+  assert.equal(grouped.length, 4);
+  assert.equal(grouped[1]!.kind, 'tool-group');
+  if (grouped[1]!.kind === 'tool-group') {
+    assert.equal(grouped[1]!.tools.length, 5);
+    assert.equal(grouped[1]!.headline, '已执行 5 个工具');
+    assert.equal(grouped[1]!.breakdown, 'exec ×3 · Read ×2');
+  }
+  assert.equal(grouped[3]!.kind, 'tool');
+
+  view.snapshot({ generation: 1, status: 'ready', capabilities, messages });
+  const list = root.children[2] as StubElement;
+  assert.equal(list.children.length, 4);
+
+  const groupEl = list.children[1]!;
+  assert.ok(groupEl.className.includes('tb-tool-group'));
+  assert.equal(groupEl.attributes['data-state'], 'done');
+  assert.equal(groupEl.attributes['data-count'], '5');
+  assert.ok(text(groupEl).includes('已执行 5 个工具'));
+  assert.ok(text(groupEl).includes('exec ×3 · Read ×2'));
+
+  // Collapsed group stays lazy: zero nested tool cards or JSON spans built upfront.
+  const nestedList = groupEl.children[1]!;
+  assert.equal(nestedList.children.length, 0);
+
+  // Expanding the group lazily mounts the 5 nested tool rows; their own JSON bodies stay lazy until opened.
+  groupEl.open = true;
+  groupEl.emit('toggle');
+  assert.equal(nestedList.children.length, 5);
+  const firstNested = nestedList.children[0]!;
+  assert.equal(firstNested.children.length, 1, 'nested tool body waits until individually opened');
+
+  firstNested.open = true;
+  firstNested.emit('toggle');
+  assert.equal(firstNested.children.length, 2, 'opening nested tool hydrates its JSON input and output');
+  assert.ok(text(firstNested).includes('out-1'));
+
+  // Live append adds tool #6 to the same open group in place without losing open state.
+  view.append({
+    generation: 1, status: 'working', capabilities,
+    messages: [
+      message('c6', 'assistant', [{ type: 'tool-call', name: 'exec', input: '{"command":"verify"}', callId: 'call-6' }], 23),
+    ],
+  });
+  // Group 1 stays intact and expanded; tool #6 merged with solo tool #2 into a running group!
+  assert.equal(list.children[1], groupEl);
+  assert.equal(groupEl.open, true);
+  const secondGroup = list.children[3]!;
+  assert.ok(secondGroup.className.includes('tb-tool-group'));
+  assert.equal(secondGroup.attributes['data-state'], 'running');
+  assert.ok(text(secondGroup).includes('执行中 (2/2)'));
+  assert.ok(text(secondGroup).includes('verify'));
+});
+
+test('batch tool group surfaces failed and unknown states accurately without hiding errors', () => {
+  const rows = buildRows([
+    message('c1', 'assistant', [{ type: 'tool-call', name: 'exec', input: '{"command":"ok"}', callId: '1' }], 1),
+    message('r1', 'tool', [{ type: 'tool-result', output: 'done', callId: '1' }], 2),
+    message('c2', 'assistant', [{ type: 'tool-call', name: 'exec', input: '{"command":"bad"}', callId: '2' }], 3),
+    message('r2', 'tool', [{ type: 'tool-result', output: 'boom', isError: true, callId: '2' }], 4),
+  ], { status: 'ready' });
+  const grouped = groupToolRows(rows);
+  assert.equal(grouped.length, 1);
+  assert.equal(grouped[0]!.kind, 'tool-group');
+  if (grouped[0]!.kind === 'tool-group') {
+    assert.equal(grouped[0]!.state, 'failed');
+    assert.equal(grouped[0]!.headline, '已执行 2 个工具 · 1 项失败');
+  }
 });

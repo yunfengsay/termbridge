@@ -52,6 +52,118 @@ export type TranscriptRow =
    */
   | { kind: 'pending'; id: string; text: string; state: AgentChatDeliveryState; error?: string };
 
+export type ToolRow = Extract<TranscriptRow, { kind: 'tool' }>;
+
+/**
+ * Consecutive tool calls folded into one compact expandable group so tool-heavy
+ * turns never bury the Agent's prose under a wall of repetitive cards.
+ */
+export interface ToolGroupRow {
+  kind: 'tool-group';
+  /** Anchored on the first tool's id so appending tools keeps the DOM card stable. */
+  id: string;
+  tools: ToolRow[];
+  state: ToolState;
+  headline: string;
+  breakdown: string;
+}
+
+export type DisplayRow = TranscriptRow | ToolGroupRow;
+
+/**
+ * Fold consecutive tool calls (2+) into a single expandable `tool-group` while
+ * keeping isolated single tool calls direct.
+ */
+export function groupToolRows(rows: readonly TranscriptRow[]): DisplayRow[] {
+  const out: DisplayRow[] = [];
+  let run: ToolRow[] = [];
+
+  const flush = (): void => {
+    if (run.length === 0) return;
+    if (run.length === 1) {
+      out.push(run[0]!);
+    } else {
+      out.push(buildToolGroup(run));
+    }
+    run = [];
+  };
+
+  for (const row of rows) {
+    if (row.kind === 'tool') {
+      run.push(row);
+    } else {
+      flush();
+      out.push(row);
+    }
+  }
+  flush();
+  return out;
+}
+
+function buildToolGroup(tools: ToolRow[]): ToolGroupRow {
+  let runningCount = 0;
+  let failedCount = 0;
+  let unknownCount = 0;
+  let doneCount = 0;
+  let activeRunning: ToolRow | undefined;
+
+  const counts = new Map<string, number>();
+  for (const tool of tools) {
+    counts.set(tool.name, (counts.get(tool.name) ?? 0) + 1);
+    if (tool.state === 'running') {
+      runningCount += 1;
+      activeRunning = tool;
+    } else if (tool.state === 'failed') {
+      failedCount += 1;
+    } else if (tool.state === 'unknown') {
+      unknownCount += 1;
+    } else {
+      doneCount += 1;
+    }
+  }
+
+  const state: ToolState = runningCount > 0
+    ? 'running'
+    : failedCount > 0
+      ? 'failed'
+      : unknownCount > 0
+        ? 'unknown'
+        : 'done';
+
+  const total = tools.length;
+  let headline: string;
+  let breakdown: string;
+  if (state === 'running' && activeRunning) {
+    const settled = doneCount + failedCount;
+    headline = runningCount > 1
+      ? `正在执行 ${runningCount} 个工具 (${settled}/${total})`
+      : `执行中 (${Math.min(total, settled + 1)}/${total})`;
+    breakdown = activeRunning.summary && activeRunning.summary !== activeRunning.name
+      ? `${activeRunning.name} · ${activeRunning.summary}`
+      : activeRunning.name;
+  } else {
+    if (state === 'failed') {
+      headline = `已执行 ${total} 个工具 · ${failedCount} 项失败`;
+    } else if (state === 'unknown') {
+      headline = `${total} 个工具调用 · ${unknownCount} 项状态未知`;
+    } else {
+      headline = `已执行 ${total} 个工具`;
+    }
+    const ranked = [...counts.entries()].sort((a, b) => b[1] - a[1]);
+    const top = ranked.slice(0, 3).map(([name, count]) => (count > 1 ? `${name} ×${count}` : name));
+    breakdown = ranked.length > 3 ? `${top.join(' · ')} 等` : top.join(' · ');
+  }
+
+  return {
+    kind: 'tool-group',
+    id: `group:${tools[0]!.id}`,
+    tools,
+    state,
+    headline,
+    breakdown,
+  };
+}
+
 /** One preview line for a tool card's collapsed state. */
 export function toolSummary(name: string, input: string): string {
   const compact = input.replace(/\s+/g, ' ').trim();

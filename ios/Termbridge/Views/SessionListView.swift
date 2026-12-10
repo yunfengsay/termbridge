@@ -39,6 +39,7 @@ struct SessionListView: View {
             SessionsPane(
               model: model,
               open: { terminalPath.append(TerminalRoute.attach($0)) },
+              showGlobal: { terminalPath.append(GlobalChatRoute(profileID: model.activeProfile.profileID)) },
               showSettings: { showSettings = true },
               showNew: { showNewSession = true },
               showDesktop: { showDesktop = true },
@@ -50,6 +51,16 @@ struct SessionListView: View {
               kill: { killCandidate = $0 }
             )
           }
+        }
+        .navigationDestination(for: GlobalChatRoute.self) { route in
+          GlobalConversationView(
+            callPresentationID: nil,
+            phoneActions: model.phoneActions
+          ) { sessionID, displayName, source in
+            terminalPath.append(
+              TerminalRoute.attach(sessionID: sessionID, displayName: displayName, source: source))
+          }
+          .id(route.profileID)
         }
         .navigationDestination(for: TerminalRoute.self) { SessionScreen(route: $0).id($0.id) }
         .navigationDestination(for: ReviewRoute.self) { ReviewScreen(route: $0).id($0.id) }
@@ -437,10 +448,15 @@ struct SessionListView: View {
   }
 }
 
+private struct GlobalChatRoute: Hashable {
+  let profileID: UUID
+}
+
 private struct SessionsPane: View {
   @ObservedObject var model: SessionListViewModel
   @AppStorage("sessions.activeOnlyFilter") private var activeOnly = false
   let open: (SessionInfo) -> Void
+  let showGlobal: () -> Void
   let showSettings: () -> Void
   let showNew: () -> Void
   let showDesktop: () -> Void
@@ -526,6 +542,14 @@ private struct SessionsPane: View {
         .accessibilityIdentifier("sessions-connection-header")
       }
       ToolbarItemGroup(placement: .topBarTrailing) {
+        Button {
+          showGlobal()
+        } label: {
+          Image(systemName: "sparkles")
+        }
+        .accessibilityLabel("全局对话")
+        .accessibilityIdentifier("sessions-global-chat")
+
         Button {
           activeOnly.toggle()
         } label: {
