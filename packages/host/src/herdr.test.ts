@@ -77,6 +77,7 @@ import {
   decodeTerminalInput,
   detectPaneWorkingStatus,
   extractPanePreview,
+  extractAgentSessionFromProcesses,
   HerdrBridge,
   HerdrCreateUnavailableError,
   pasteAndSubmit,
@@ -920,5 +921,235 @@ describe('HerdrBridge.createSession', () => {
     assert.equal(shouldUseNativeHerdrOnCreate('android'), false);
     assert.equal(shouldUseNativeHerdrOnCreate('ios'), false);
     assert.equal(shouldUseNativeHerdrOnCreate('iOS'), false);
+  });
+});
+
+describe('HerdrBridge pane.process_info session identity fallback', () => {
+  const CODEX_UUID = '01a1feec-413f-79b2-8b4b-f1bb95372ebd';
+  const CLAUDE_UUID = '11111111-2222-4333-8444-555555555555';
+  const AGY_UUID = 'b65f80e2-6203-4df1-b12e-a87d526d3abb';
+
+  it('extracts explicit resumed session ids for codex, claude, and agy without guessing flags or prompts', () => {
+    assert.deepEqual(
+      extractAgentSessionFromProcesses('codex', [
+        { name: 'codex', argv: ['codex', '--yolo', 'resume', CODEX_UUID] },
+      ]),
+      { agent: 'codex', kind: 'id', source: 'herdr:process_info', value: CODEX_UUID },
+    );
+
+    assert.deepEqual(
+      extractAgentSessionFromProcesses('codex', [
+        { name: 'codex', argv: ['/opt/homebrew/bin/codex', 'resume', '--all', '-m', 'gpt-5', CODEX_UUID] },
+      ]),
+      { agent: 'codex', kind: 'id', source: 'herdr:process_info', value: CODEX_UUID },
+    );
+
+    assert.equal(
+      extractAgentSessionFromProcesses('codex', [
+        { name: 'codex', argv: ['codex', '--yolo', 'resume', '--last'] },
+      ]),
+      undefined,
+    );
+
+    assert.deepEqual(
+      extractAgentSessionFromProcesses('claude', [
+        { name: 'claude', argv: ['claude', '--resume', CLAUDE_UUID] },
+      ]),
+      { agent: 'claude', kind: 'id', source: 'herdr:process_info', value: CLAUDE_UUID },
+    );
+
+    assert.deepEqual(
+      extractAgentSessionFromProcesses('claude', [
+        { name: 'claude', argv: ['claude', `-r`, CLAUDE_UUID] },
+      ]),
+      { agent: 'claude', kind: 'id', source: 'herdr:process_info', value: CLAUDE_UUID },
+    );
+
+    assert.deepEqual(
+      extractAgentSessionFromProcesses('claude', [
+        { name: 'claude', argv: ['claude', `--session-id=${CLAUDE_UUID}`] },
+      ]),
+      { agent: 'claude', kind: 'id', source: 'herdr:process_info', value: CLAUDE_UUID },
+    );
+
+    assert.equal(
+      extractAgentSessionFromProcesses('claude', [
+        { name: 'claude', argv: ['claude', '--continue'] },
+      ]),
+      undefined,
+    );
+
+    assert.deepEqual(
+      extractAgentSessionFromProcesses('agy', [
+        { name: 'agy', argv: ['agy', '--dangerously-skip-permissions', '--conversation', AGY_UUID] },
+      ]),
+      { agent: 'agy', kind: 'id', source: 'herdr:process_info', value: AGY_UUID },
+    );
+
+    // Rejects mismatched process binaries and non-UUID tokens.
+    assert.equal(
+      extractAgentSessionFromProcesses('codex', [
+        { name: 'node', argv: ['node', '/tmp/other.js', 'resume', CODEX_UUID] },
+      ]),
+      undefined,
+    );
+    assert.equal(
+      extractAgentSessionFromProcesses('codex', [
+        { name: 'codex', argv: ['codex', 'resume', '../etc/passwd'] },
+      ]),
+      undefined,
+    );
+  });
+
+  it('probes pane.process_info when snapshot omits agent_session and yields to hook agent_session once reported', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'termbridge-herdr-procinfo-'));
+    const socketPath = join(dir, 'herdr.sock');
+    let hookSession: { agent: string; kind: string; source: string; value: string } | undefined;
+    let processInfoCalls = 0;
+
+    const server = net.createServer((connection) => {
+      let input = '';
+      connection.on('data', (chunk) => {
+        input += chunk.toString('utf8');
+        const newline = input.indexOf('\n');
+        if (newline === -1) return;
+        const req = JSON.parse(input.slice(0, newline)) as { id: string; method: string; params: Record<string, unknown> };
+        if (req.method === 'session.snapshot') {
+          connection.end(JSON.stringify({
+            id: req.id,
+            result: {
+              type: 'session_snapshot',
+              snapshot: {
+                version: '0.9.3',
+                protocol: 22,
+                workspaces: [{ workspace_id: 'w2Q', label: '清理磁盘' }],
+                tabs: [],
+                layouts: [{ panes: [{ pane_id: 'w2Q:p1', rect: { width: 120, height: 40 } }] }],
+                panes: [{
+                  pane_id: 'w2Q:p1', workspace_id: 'w2Q', tab_id: 'w2Q:t1',
+                  agent: 'codex', agent_status: 'done', revision: 4, cwd: '/code/app',
+                }],
+                agents: [{
+                  pane_id: 'w2Q:p1', agent: 'codex', agent_status: 'done',
+                  ...(hookSession ? { agent_session: hookSession } : {}),
+                }],
+              },
+            },
+          }) + '\n');
+          return;
+        }
+        if (req.method === 'pane.process_info') {
+          processInfoCalls += 1;
+          connection.end(JSON.stringify({
+            id: req.id,
+            result: {
+              type: 'pane_process_info',
+              process_info: {
+                pane_id: 'w2Q:p1',
+                foreground_processes: [
+                  { pid: 20117, name: 'codex', argv: ['codex', '--yolo', 'resume', CODEX_UUID] },
+                ],
+              },
+            },
+          }) + '\n');
+          return;
+        }
+        connection.end(JSON.stringify({ id: req.id, result: { type: 'ok' } }) + '\n');
+      });
+    });
+
+    await new Promise<void>((resolve, reject) => {
+      server.once('error', reject);
+      server.listen(socketPath, resolve);
+    });
+
+    try {
+      const bridge = new HerdrBridge({ socketPath, onOutput() {}, onExit() {} });
+      const first = await bridge.refresh();
+      assert.equal(processInfoCalls, 1);
+      assert.equal(first[0]?.agentSessionId, CODEX_UUID);
+      assert.deepEqual(first[0]?.agentSessionRef, {
+        agent: 'codex',
+        kind: 'id',
+        source: 'herdr:process_info',
+        value: CODEX_UUID,
+      });
+
+      // Second refresh within TTL reuses cached process_info without extra RPC.
+      const second = await bridge.refresh();
+      assert.equal(processInfoCalls, 1);
+      assert.equal(second[0]?.agentSessionId, CODEX_UUID);
+
+      // Once Herdr's own hook reports agent_session, it takes authority immediately.
+      hookSession = { agent: 'codex', kind: 'path', source: 'herdr:codex', value: '/tmp/rollout.jsonl' };
+      const third = await bridge.refresh();
+      assert.equal(processInfoCalls, 1);
+      assert.equal(third[0]?.agentSessionId, '/tmp/rollout.jsonl');
+      assert.deepEqual(third[0]?.agentSessionRef, hookSession);
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('disables pane.process_info probing gracefully on older Herdr servers without the RPC', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'termbridge-herdr-no-procinfo-'));
+    const socketPath = join(dir, 'herdr.sock');
+    let processInfoCalls = 0;
+
+    const server = net.createServer((connection) => {
+      let input = '';
+      connection.on('data', (chunk) => {
+        input += chunk.toString('utf8');
+        const newline = input.indexOf('\n');
+        if (newline === -1) return;
+        const req = JSON.parse(input.slice(0, newline)) as { id: string; method: string };
+        if (req.method === 'session.snapshot') {
+          connection.end(JSON.stringify({
+            id: req.id,
+            result: {
+              type: 'session_snapshot',
+              snapshot: {
+                version: '0.8.0',
+                protocol: 19,
+                workspaces: [{ workspace_id: 'w1', label: 'old' }],
+                tabs: [],
+                layouts: [{ panes: [{ pane_id: 'w1:p1', rect: { width: 80, height: 24 } }] }],
+                panes: [{ pane_id: 'w1:p1', workspace_id: 'w1', tab_id: 'w1:t1', agent: 'codex', agent_status: 'idle', revision: 1 }],
+                agents: [{ pane_id: 'w1:p1', agent: 'codex', agent_status: 'idle' }],
+              },
+            },
+          }) + '\n');
+          return;
+        }
+        if (req.method === 'pane.process_info') {
+          processInfoCalls += 1;
+          connection.end(JSON.stringify({
+            id: req.id,
+            error: { code: 'method_not_found', message: 'unknown method pane.process_info' },
+          }) + '\n');
+          return;
+        }
+        connection.end(JSON.stringify({ id: req.id, result: { type: 'ok' } }) + '\n');
+      });
+    });
+
+    await new Promise<void>((resolve, reject) => {
+      server.once('error', reject);
+      server.listen(socketPath, resolve);
+    });
+
+    try {
+      const bridge = new HerdrBridge({ socketPath, onOutput() {}, onExit() {} });
+      const first = await bridge.refresh();
+      assert.equal(first[0]?.agentSessionId, undefined);
+      assert.equal(processInfoCalls, 1);
+
+      await bridge.refresh();
+      assert.equal(processInfoCalls, 1, 'must stop probing after method_not_found');
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
