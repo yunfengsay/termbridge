@@ -309,27 +309,26 @@ final class AgentChatViewModel: ObservableObject {
 
   private func flushAttachments() {
     guard started, connected, subscription.active, snapshot != nil, capabilities.attachments,
-      let client,
-      let item = attachmentQueue.next(session: conversationID),
-      let prepared = item.prepared,
-      case .uploading(let request, _) = item.state
+      let chunk = attachmentQueue.nextChunk(session: conversationID)
     else { return }
-    guard client.sendControl([
-      "t": .string("session_upload"),
-      "id": .string(request),
-      "sessionId": .string(conversationID),
-      "mime": .string(prepared.mime),
-      "fileName": .string(prepared.name),
-      "data": .binary(prepared.data),
-    ]) else {
-      attachmentQueue.finish(request: request, session: conversationID, path: nil, error: "连接未就绪，请重试")
+    sendUploadChunk(chunk)
+  }
+
+  private func sendUploadChunk(_ chunk: ComposerAttachmentQueue.UploadChunk) {
+    guard let client else {
+      attachmentQueue.finish(request: chunk.request, session: chunk.session, path: nil, error: "连接未就绪，请重试")
       return
     }
+    guard client.sendControl(chunk.controlFields) else {
+      attachmentQueue.finish(request: chunk.request, session: chunk.session, path: nil, error: "连接未就绪，请重试")
+      return
+    }
+    uploadTimeout?.cancel()
     let work = DispatchWorkItem { [weak self, weak client] in
       guard let self, self.client === client else { return }
       self.attachmentQueue.finish(
-        request: request,
-        session: self.conversationID,
+        request: chunk.request,
+        session: chunk.session,
         path: nil,
         error: "上传超时，结果未确认；可重新上传"
       )
@@ -337,19 +336,29 @@ final class AgentChatViewModel: ObservableObject {
       self.flushAttachments()
     }
     uploadTimeout = work
-    let timeoutSeconds: TimeInterval = prepared.isVideo ? 90 : 45
+    let timeoutSeconds: TimeInterval = chunk.totalChunks > 1 ? 25 : 45
     DispatchQueue.main.asyncAfter(deadline: .now() + timeoutSeconds, execute: work)
   }
 
   private func handleUploadResult(_ message: ControlMessage) {
     guard message.string("sessionId") == conversationID,
-      let request = message.string("id"),
-      attachmentQueue.finish(
+      let request = message.string("id") else { return }
+    if let ackIndex = message.int("ackChunkIndex"), message.string("error") == nil, message.string("path") == nil {
+      if let nextChunk = attachmentQueue.acknowledgeChunk(
         request: request,
         session: conversationID,
-        path: message.string("path"),
-        error: message.string("error")
-      )
+        chunkIndex: ackIndex
+      ) {
+        sendUploadChunk(nextChunk)
+      }
+      return
+    }
+    guard attachmentQueue.finish(
+      request: request,
+      session: conversationID,
+      path: message.string("path"),
+      error: message.string("error")
+    )
     else { return }
     uploadTimeout?.cancel()
     uploadTimeout = nil

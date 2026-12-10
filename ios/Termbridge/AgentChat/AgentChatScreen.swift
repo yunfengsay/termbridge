@@ -386,7 +386,7 @@ struct AgentChatScreen: View {
               .font(.caption2.monospacedDigit())
               .foregroundStyle(.secondary)
           }
-          Text(item.state.label)
+          Text(item.statusLabel)
             .font(.caption2)
             .foregroundStyle(.secondary)
             .lineLimit(1)

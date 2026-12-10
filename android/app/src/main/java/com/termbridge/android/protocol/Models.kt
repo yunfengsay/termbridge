@@ -37,9 +37,10 @@ object CompletionReviewProtocol {
 }
 
 // session_upload additionally accepts video/mp4, video/quicktime, video/webm (<=24 MiB),
-// application/octet-stream (<=4 MiB), and optional fileName (<=255 chars). Generic control
-// maps preserve these fields; Android image uploads are unchanged. Host validates media
-// container signatures and retains only a safe extension.
+// application/octet-stream (<=4 MiB), optional fileName (<=255 chars), and optional sequential
+// chunk fields (chunkIndex, totalChunks, totalBytes; acknowledged via ackChunkIndex on
+// session_upload_result). Generic control maps preserve these fields; Android image uploads are
+// unchanged. Host validates media container signatures and retains only a safe extension.
 // BrainImageAsset.mime also permits video/* for phone-selected screen recordings/videos.
 // AgentChat capabilities.fileAttachments is optional (missing means false).
 

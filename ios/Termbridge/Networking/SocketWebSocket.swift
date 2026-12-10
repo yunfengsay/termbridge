@@ -584,9 +584,30 @@ final class SocketWebSocket: DirectRelayWebSocket, @unchecked Sendable {
     var mask = [UInt8](repeating: 0, count: 4)
     _ = SecRandomCopyBytes(kSecRandomDefault, mask.count, &mask)
     frame.append(contentsOf: mask)
-    var masked = [UInt8](payload)
-    for index in masked.indices { masked[index] ^= mask[index & 3] }
-    frame.append(contentsOf: masked)
+    if !payload.isEmpty {
+      let start = frame.count
+      frame.append(payload)
+      let m0 = mask[0], m1 = mask[1], m2 = mask[2], m3 = mask[3]
+      let mask32 = UInt32(m0) | (UInt32(m1) << 8) | (UInt32(m2) << 16) | (UInt32(m3) << 24)
+      let mask64 = UInt64(mask32) | (UInt64(mask32) << 32)
+      frame.withUnsafeMutableBytes { raw in
+        guard let base = raw.baseAddress?.advanced(by: start) else { return }
+        var offset = 0
+        let wordLimit = count & ~7
+        while offset < wordLimit {
+          let ptr = base.advanced(by: offset)
+          var word = ptr.loadUnaligned(as: UInt64.self)
+          word ^= mask64
+          ptr.storeBytes(of: word, as: UInt64.self)
+          offset += 8
+        }
+        let bytes = base.assumingMemoryBound(to: UInt8.self)
+        while offset < count {
+          bytes[offset] ^= mask[offset & 3]
+          offset += 1
+        }
+      }
+    }
     return frame
   }
 }

@@ -103,7 +103,7 @@ import {
   createMobileTranscriptPatch,
   type MobileTranscriptSnapshot,
 } from './mobileTranscript.js';
-import { saveSessionUpload } from './uploads.js';
+import { ChunkedUploadAssembler, saveSessionUpload } from './uploads.js';
 import { createAgentChatRouter } from './agentChat/routes.js';
 import { AgentContextIndex } from './contextIndex.js';
 import { IntentHints, createJevEvaluator, intentHintMode, type IntentContext } from './intentHints.js';
@@ -287,6 +287,7 @@ interface ClientState {
   peer?: Omit<AppPeerConnection, 'clientId'>;
 }
 const clients = new Map<number, ClientState>();
+const chunkedUploads = new ChunkedUploadAssembler();
 const peerRequests = new PeerRequests();
 const inFlightBrainRequests = new Set<string>();
 const brainRequestWaiters = new Map<string, Set<number>>();
@@ -2076,19 +2077,49 @@ async function handleClientControl(clientId: number, msg: ControlMessage): Promi
         break;
       }
       try {
-        const path = saveSessionUpload({
-          sessionId: msg.sessionId,
-          mime: msg.mime,
-          fileName: msg.fileName,
-          data: msg.data,
-        });
-        sendToClient(clientId, encodeControl({
-          t: 'session_upload_result',
-          id: msg.id,
-          sessionId: msg.sessionId,
-          path,
-        }));
+        if (msg.totalChunks !== undefined && msg.totalChunks > 1) {
+          const assembled = chunkedUploads.receive({
+            clientId,
+            id: msg.id,
+            sessionId: msg.sessionId,
+            mime: msg.mime,
+            fileName: msg.fileName,
+            data: msg.data,
+            chunkIndex: msg.chunkIndex ?? -1,
+            totalChunks: msg.totalChunks,
+            totalBytes: msg.totalBytes,
+          });
+          if (!assembled.done) {
+            sendToClient(clientId, encodeControl({
+              t: 'session_upload_result',
+              id: msg.id,
+              sessionId: msg.sessionId,
+              ackChunkIndex: assembled.ackChunkIndex,
+            }));
+          } else {
+            sendToClient(clientId, encodeControl({
+              t: 'session_upload_result',
+              id: msg.id,
+              sessionId: msg.sessionId,
+              path: assembled.path,
+            }));
+          }
+        } else {
+          const path = saveSessionUpload({
+            sessionId: msg.sessionId,
+            mime: msg.mime,
+            fileName: msg.fileName,
+            data: msg.data,
+          });
+          sendToClient(clientId, encodeControl({
+            t: 'session_upload_result',
+            id: msg.id,
+            sessionId: msg.sessionId,
+            path,
+          }));
+        }
       } catch (error) {
+        console.warn(`[host] session_upload failed (${msg.mime}): ${(error as Error).message}`);
         sendToClient(clientId, encodeControl({
           t: 'session_upload_result',
           id: msg.id,
@@ -2920,6 +2951,7 @@ function connect(): void {
         mgr.removeViewersForClient(clientId);
         herdr.removeViewersForClient(clientId);
         agentChat.dropClient(clientId);
+        chunkedUploads.dropClient(clientId);
         closeRealtimeVoiceForClient(clientId);
         clients.delete(clientId);
         brainSnapshotDelivery.close(clientId);
@@ -2951,7 +2983,7 @@ function connect(): void {
     }
   });
 
-  relay.on('close', (code) => {
+  relay.on('close', (code, reason) => {
     relaySender.clear();
     latestRelayTopology = undefined;
     if (process.env.TB_LAN_PARENT === '1') process.send?.({ event: 'relay_disconnected' });
@@ -2970,6 +3002,7 @@ function connect(): void {
       mgr.removeViewersForClient(clientId);
       herdr.removeViewersForClient(clientId);
       agentChat.dropClient(clientId);
+      chunkedUploads.dropClient(clientId);
     }
     clients.clear();
     if (process.env.TB_LAN_PARENT === '1' && code === 4007) {
@@ -2977,7 +3010,8 @@ function connect(): void {
       process.kill(process.pid, 'SIGTERM');
       return;
     }
-    console.log('[host] relay connection closed; reconnecting in 3s');
+    const reasonText = reason?.length ? ` (${reason.toString('utf8')})` : '';
+    console.log(`[host] relay connection closed code=${code}${reasonText}; reconnecting in 3s`);
     setTimeout(connect, 3000);
   });
   relay.on('error', (e) => console.error('[host] relay error:', (e as Error).message));

@@ -31,7 +31,7 @@ struct PreparedAttachment: Sendable {
 enum AttachmentPreparation {
   static let maximumBytes = 4 * 1024 * 1024
   static let maximumVideoBytes = 24 * 1024 * 1024
-  static let directVideoPassthroughBytes = 6 * 1024 * 1024
+  static let directVideoPassthroughBytes = 3 * 1024 * 1024
 
   enum Failure: String, Error, LocalizedError {
     case tooLarge = "文件超过 4 MB，请选择较小的文件"
@@ -152,7 +152,7 @@ enum AttachmentPreparation {
     let headerData = readPrefix(url: workingURL, maxBytes: 16)
     let detectedDirect = detectVideoFormat(header: headerData, ext: rawExt)
 
-    // Fast path: already a compact MP4/MOV/WebM under 6 MiB — upload immediately with zero transcode wait.
+    // Fast path: already a compact MP4/MOV/WebM under 3 MiB — upload immediately with zero transcode wait.
     if fileSize <= directVideoPassthroughBytes, let detectedDirect {
       let data = try Data(contentsOf: workingURL, options: .mappedIfSafe)
       if !data.isEmpty, data.count <= maximumVideoBytes {
@@ -166,14 +166,40 @@ enum AttachmentPreparation {
       }
     }
 
-    // Adaptive H.264 MP4 transcoding: keeps iPhone screen recording text legible while shrinking size.
-    let presets = [
-      AVAssetExportPreset1280x720,
-      AVAssetExportPreset960x540,
-      AVAssetExportPresetMediumQuality,
-    ]
+    // Fast single-pass hardware H.264 transcode (720p max, 30fps cap, adaptive ~1.5 Mbps).
+    // Typically shrinks a 15-30s iPhone screen recording from 15-30 MB down to ~2-4 MB in ~1-2s.
+    try Task.checkCancellation()
+    let hwOutputURL = tempDir.appendingPathComponent("hw-export.mp4")
+    if let transcoded = await transcodeHardwareMP4(
+      asset: asset,
+      durationSeconds: durationSeconds,
+      outputURL: hwOutputURL
+    ), !transcoded.isEmpty, transcoded.count <= maximumVideoBytes {
+      if fileSize <= maximumVideoBytes, fileSize < transcoded.count, let detectedDirect,
+        let original = try? Data(contentsOf: workingURL, options: .mappedIfSafe),
+        !original.isEmpty
+      {
+        return PreparedAttachment(
+          name: "\(cleanBase).\(detectedDirect.ext)",
+          mime: detectedDirect.mime,
+          data: original,
+          thumbnailData: thumbnailData,
+          durationSeconds: durationSeconds
+        )
+      }
+      return PreparedAttachment(
+        name: "\(cleanBase).mp4",
+        mime: "video/mp4",
+        data: transcoded,
+        thumbnailData: thumbnailData,
+        durationSeconds: durationSeconds
+      )
+    }
+
+    // Fallback export for exotic containers/codecs where AVAssetReader cannot read tracks directly.
+    let fallbackPresets = [AVAssetExportPresetMediumQuality, AVAssetExportPresetLowQuality]
     var smallestExport: Data?
-    for (index, preset) in presets.enumerated() {
+    for (index, preset) in fallbackPresets.enumerated() {
       try Task.checkCancellation()
       guard await AVAssetExportSession.compatibility(
         ofExportPreset: preset,
@@ -185,7 +211,6 @@ enum AttachmentPreparation {
         continue
       }
       if exported.count <= maximumVideoBytes {
-        // If original valid MP4/MOV was already smaller than the transcoded file, keep the smaller one.
         if fileSize <= maximumVideoBytes, fileSize < exported.count, let detectedDirect,
           let original = try? Data(contentsOf: workingURL, options: .mappedIfSafe),
           !original.isEmpty
@@ -262,6 +287,216 @@ enum AttachmentPreparation {
   private final class ExportSessionBox: @unchecked Sendable {
     let session: AVAssetExportSession
     init(_ session: AVAssetExportSession) { self.session = session }
+  }
+
+  private final class HardwareTranscodeBox: @unchecked Sendable {
+    let reader: AVAssetReader
+    let writer: AVAssetWriter
+    let videoOutput: AVAssetReaderTrackOutput
+    let videoInput: AVAssetWriterInput
+    let audioOutput: AVAssetReaderTrackOutput?
+    let audioInput: AVAssetWriterInput?
+    init(
+      reader: AVAssetReader,
+      writer: AVAssetWriter,
+      videoOutput: AVAssetReaderTrackOutput,
+      videoInput: AVAssetWriterInput,
+      audioOutput: AVAssetReaderTrackOutput?,
+      audioInput: AVAssetWriterInput?
+    ) {
+      self.reader = reader
+      self.writer = writer
+      self.videoOutput = videoOutput
+      self.videoInput = videoInput
+      self.audioOutput = audioOutput
+      self.audioInput = audioInput
+    }
+  }
+
+  private static func evenDimension(_ value: CGFloat) -> Int {
+    max(16, (Int(value.rounded()) / 2) * 2)
+  }
+
+  private static func transcodeHardwareMP4(
+    asset: AVAsset,
+    durationSeconds: Double?,
+    outputURL: URL
+  ) async -> Data? {
+    try? FileManager.default.removeItem(at: outputURL)
+    guard let videoTrack = try? await asset.loadTracks(withMediaType: .video).first,
+      let naturalSize = try? await videoTrack.load(.naturalSize),
+      let preferredTransform = try? await videoTrack.load(.preferredTransform),
+      naturalSize.width > 0, naturalSize.height > 0
+    else { return nil }
+
+    let duration = max(durationSeconds ?? 10.0, 1.0)
+    let maxLongEdge: CGFloat = duration > 120 ? 720 : (duration > 45 ? 960 : 1280)
+    let displaySize = naturalSize.applying(preferredTransform)
+    let displayLong = max(abs(displaySize.width), abs(displaySize.height))
+    let scale = displayLong > maxLongEdge ? (maxLongEdge / displayLong) : 1.0
+    let encodedWidth = evenDimension(naturalSize.width * scale)
+    let encodedHeight = evenDimension(naturalSize.height * scale)
+
+    // Target ~1.5 Mbps for crisp 720p UI text; taper smoothly for long clips so output fits comfortably in <= 14 MiB.
+    let budgetBitrate = Int((14.0 * 1024.0 * 1024.0 * 8.0) / duration)
+    let videoBitrate = min(1_500_000, max(500_000, budgetBitrate))
+
+    guard let reader = try? AVAssetReader(asset: asset),
+      let writer = try? AVAssetWriter(outputURL: outputURL, fileType: .mp4)
+    else { return nil }
+    writer.shouldOptimizeForNetworkUse = true
+
+    let readerVideoSettings: [String: Any] = [
+      kCVPixelBufferPixelFormatTypeKey as String: Int(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange),
+    ]
+    let videoOutput = AVAssetReaderTrackOutput(track: videoTrack, outputSettings: readerVideoSettings)
+    videoOutput.alwaysCopiesSampleData = false
+    guard reader.canAdd(videoOutput) else { return nil }
+    reader.add(videoOutput)
+
+    let videoSettings: [String: Any] = [
+      AVVideoCodecKey: AVVideoCodecType.h264,
+      AVVideoWidthKey: encodedWidth,
+      AVVideoHeightKey: encodedHeight,
+      AVVideoCompressionPropertiesKey: [
+        AVVideoAverageBitRateKey: videoBitrate,
+        AVVideoMaxKeyFrameIntervalKey: 60,
+        AVVideoProfileLevelKey: AVVideoProfileLevelH264HighAutoLevel,
+        AVVideoExpectedSourceFrameRateKey: 30,
+      ],
+    ]
+    let videoInput = AVAssetWriterInput(mediaType: .video, outputSettings: videoSettings)
+    videoInput.expectsMediaDataInRealTime = false
+    videoInput.transform = preferredTransform
+    guard writer.canAdd(videoInput) else { return nil }
+    writer.add(videoInput)
+
+    var audioOutput: AVAssetReaderTrackOutput?
+    var audioInput: AVAssetWriterInput?
+    if let audioTrack = try? await asset.loadTracks(withMediaType: .audio).first {
+      let readerAudioSettings: [String: Any] = [
+        AVFormatIDKey: kAudioFormatLinearPCM,
+        AVLinearPCMBitDepthKey: 16,
+        AVLinearPCMIsBigEndianKey: false,
+        AVLinearPCMIsFloatKey: false,
+        AVLinearPCMIsNonInterleaved: false,
+      ]
+      let aOut = AVAssetReaderTrackOutput(track: audioTrack, outputSettings: readerAudioSettings)
+      aOut.alwaysCopiesSampleData = false
+      let writerAudioSettings: [String: Any] = [
+        AVFormatIDKey: kAudioFormatMPEG4AAC,
+        AVNumberOfChannelsKey: 1,
+        AVSampleRateKey: 44_100,
+        AVEncoderBitRateKey: 64_000,
+      ]
+      let aIn = AVAssetWriterInput(mediaType: .audio, outputSettings: writerAudioSettings)
+      aIn.expectsMediaDataInRealTime = false
+      if reader.canAdd(aOut), writer.canAdd(aIn) {
+        reader.add(aOut)
+        writer.add(aIn)
+        audioOutput = aOut
+        audioInput = aIn
+      }
+    }
+
+    guard writer.startWriting(), reader.startReading() else { return nil }
+    writer.startSession(atSourceTime: .zero)
+
+    let box = HardwareTranscodeBox(
+      reader: reader,
+      writer: writer,
+      videoOutput: videoOutput,
+      videoInput: videoInput,
+      audioOutput: audioOutput,
+      audioInput: audioInput
+    )
+
+    let completed: Bool = await withTaskCancellationHandler {
+      await withCheckedContinuation { continuation in
+        let group = DispatchGroup()
+        let videoQueue = DispatchQueue(label: "com.termbridge.video.transcode.video", qos: .userInitiated)
+        group.enter()
+        var videoFinished = false
+        var lastVideoPTS = CMTime.invalid
+        let minFrameInterval = CMTime(seconds: 1.0 / 32.0, preferredTimescale: 600)
+
+        box.videoInput.requestMediaDataWhenReady(on: videoQueue) {
+          while box.videoInput.isReadyForMoreMediaData {
+            guard box.reader.status == .reading,
+              let sample = box.videoOutput.copyNextSampleBuffer()
+            else {
+              if !videoFinished {
+                videoFinished = true
+                box.videoInput.markAsFinished()
+                group.leave()
+              }
+              return
+            }
+            let pts = CMSampleBufferGetPresentationTimeStamp(sample)
+            if lastVideoPTS.isValid && pts.isValid {
+              let delta = CMTimeSubtract(pts, lastVideoPTS)
+              if CMTimeCompare(delta, minFrameInterval) < 0 {
+                continue
+              }
+            }
+            if box.videoInput.append(sample) {
+              lastVideoPTS = pts
+            } else if !videoFinished {
+              videoFinished = true
+              box.videoInput.markAsFinished()
+              group.leave()
+              return
+            }
+          }
+        }
+
+        if let aOut = box.audioOutput, let aIn = box.audioInput {
+          let audioQueue = DispatchQueue(label: "com.termbridge.video.transcode.audio", qos: .userInitiated)
+          group.enter()
+          var audioFinished = false
+          aIn.requestMediaDataWhenReady(on: audioQueue) {
+            while aIn.isReadyForMoreMediaData {
+              guard box.reader.status == .reading,
+                let sample = aOut.copyNextSampleBuffer()
+              else {
+                if !audioFinished {
+                  audioFinished = true
+                  aIn.markAsFinished()
+                  group.leave()
+                }
+                return
+              }
+              if !aIn.append(sample), !audioFinished {
+                audioFinished = true
+                aIn.markAsFinished()
+                group.leave()
+                return
+              }
+            }
+          }
+        }
+
+        group.notify(queue: videoQueue) {
+          if box.reader.status == .cancelled || box.reader.status == .failed {
+            box.writer.cancelWriting()
+            continuation.resume(returning: false)
+            return
+          }
+          box.writer.finishWriting {
+            continuation.resume(returning: box.writer.status == .completed)
+          }
+        }
+      }
+    } onCancel: {
+      box.reader.cancelReading()
+      box.writer.cancelWriting()
+    }
+
+    guard completed else { return nil }
+    guard let data = try? Data(contentsOf: outputURL, options: .mappedIfSafe), !data.isEmpty else {
+      return nil
+    }
+    return data
   }
 
   private static func exportMP4(asset: AVAsset, preset: String, outputURL: URL) async -> Data? {
@@ -359,15 +594,49 @@ enum AttachmentPreparation {
 /// Pure queue state. The owner pins the Host; each upload additionally pins its
 /// session and request. Removed, interrupted and superseded results cannot win.
 struct ComposerAttachmentQueue {
+  static let uploadChunkBytes = 256 * 1024
+
+  struct UploadChunk: Equatable, Sendable {
+    let request: String
+    let session: String
+    let mime: String
+    let fileName: String
+    let data: Data
+    let chunkIndex: Int
+    let totalChunks: Int
+    let totalBytes: Int
+    let isVideo: Bool
+
+    var controlFields: [String: MessagePackValue] {
+      var fields: [String: MessagePackValue] = [
+        "t": .string("session_upload"),
+        "id": .string(request),
+        "sessionId": .string(session),
+        "mime": .string(mime),
+        "fileName": .string(fileName),
+        "data": .binary(data),
+      ]
+      if totalChunks > 1 {
+        fields["chunkIndex"] = .int(Int64(chunkIndex))
+        fields["totalChunks"] = .int(Int64(totalChunks))
+        fields["totalBytes"] = .int(Int64(totalBytes))
+      }
+      return fields
+    }
+  }
+
   enum State: Equatable {
-    case preparing, waiting, uploading(request: String, session: String)
+    case preparing, waiting, uploading(request: String, session: String, sentChunks: Int = 0, totalChunks: Int = 1)
     case ready(String), failed(String)
 
     var label: String {
       switch self {
       case .preparing: return "处理中"
       case .waiting: return "等待上传"
-      case .uploading: return "上传中"
+      case .uploading(_, _, let sentChunks, let totalChunks):
+        guard totalChunks > 1 else { return "上传中" }
+        let pct = min(99, max(1, Int((Double(sentChunks) / Double(totalChunks)) * 100.0)))
+        return "上传中 \(pct)%"
       case .ready: return "已上传"
       case .failed(let message): return message
       }
@@ -385,6 +654,10 @@ struct ComposerAttachmentQueue {
     var thumbnailData: Data?
     var durationSeconds: Double?
     var state: State = .preparing
+    var statusLabel: String {
+      if isVideo && state == .preparing { return "压缩中" }
+      return state.label
+    }
     var canRetry: Bool {
       if case .failed = state { return prepared != nil }
       return false
@@ -427,13 +700,61 @@ struct ComposerAttachmentQueue {
   }
   mutating func next(session: String) -> Item? {
     guard !items.contains(where: { if case .uploading = $0.state { return true }; return false }),
-      let index = items.firstIndex(where: { $0.state == .waiting && $0.prepared != nil }) else { return nil }
-    items[index].state = .uploading(request: UUID().uuidString.lowercased(), session: session)
+      let index = items.firstIndex(where: { $0.state == .waiting && $0.prepared != nil }),
+      let prepared = items[index].prepared else { return nil }
+    let totalChunks = Self.chunkCount(for: prepared.data.count)
+    items[index].state = .uploading(
+      request: UUID().uuidString.lowercased(),
+      session: session,
+      sentChunks: 0,
+      totalChunks: totalChunks
+    )
     return items[index]
+  }
+  mutating func nextChunk(session: String) -> UploadChunk? {
+    guard let item = next(session: session),
+      let prepared = item.prepared,
+      case .uploading(let request, _, _, let totalChunks) = item.state
+    else { return nil }
+    return Self.makeChunk(
+      request: request,
+      session: session,
+      prepared: prepared,
+      chunkIndex: 0,
+      totalChunks: totalChunks
+    )
+  }
+  mutating func acknowledgeChunk(request: String, session: String, chunkIndex: Int) -> UploadChunk? {
+    guard let index = items.firstIndex(where: {
+      if case .uploading(let r, let s, let sent, _) = $0.state {
+        return r == request && s == session && sent == chunkIndex
+      }
+      return false
+    }), let prepared = items[index].prepared,
+      case .uploading(_, _, _, let totalChunks) = items[index].state
+    else { return nil }
+    let nextIndex = chunkIndex + 1
+    guard nextIndex < totalChunks else { return nil }
+    items[index].state = .uploading(
+      request: request,
+      session: session,
+      sentChunks: nextIndex,
+      totalChunks: totalChunks
+    )
+    return Self.makeChunk(
+      request: request,
+      session: session,
+      prepared: prepared,
+      chunkIndex: nextIndex,
+      totalChunks: totalChunks
+    )
   }
   @discardableResult
   mutating func finish(request: String, session: String, path: String?, error: String?) -> Bool {
-    guard let index = items.firstIndex(where: { $0.state == .uploading(request: request, session: session) }) else { return false }
+    guard let index = items.firstIndex(where: {
+      if case .uploading(let r, let s, _, _) = $0.state { return r == request && s == session }
+      return false
+    }) else { return false }
     if let error {
       let detail = error.trimmingCharacters(in: .whitespacesAndNewlines)
       items[index].state = .failed(detail.isEmpty ? "上传失败，请重试" : String(detail.prefix(200)))
@@ -444,6 +765,32 @@ struct ComposerAttachmentQueue {
       items[index].state = .failed("上传结果无效，未发送附件")
     }
     return true
+  }
+  private static func chunkCount(for byteCount: Int) -> Int {
+    guard byteCount > uploadChunkBytes else { return 1 }
+    return (byteCount + uploadChunkBytes - 1) / uploadChunkBytes
+  }
+  private static func makeChunk(
+    request: String,
+    session: String,
+    prepared: PreparedAttachment,
+    chunkIndex: Int,
+    totalChunks: Int
+  ) -> UploadChunk {
+    let start = chunkIndex * uploadChunkBytes
+    let end = min(prepared.data.count, start + uploadChunkBytes)
+    let slice = totalChunks == 1 ? prepared.data : prepared.data.subdata(in: start..<end)
+    return UploadChunk(
+      request: request,
+      session: session,
+      mime: prepared.mime,
+      fileName: prepared.name,
+      data: slice,
+      chunkIndex: chunkIndex,
+      totalChunks: totalChunks,
+      totalBytes: prepared.data.count,
+      isVideo: prepared.isVideo
+    )
   }
   mutating func interrupt() {
     for index in items.indices {

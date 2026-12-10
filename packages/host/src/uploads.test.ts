@@ -3,7 +3,7 @@ import { afterEach, describe, it } from 'node:test';
 import { mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { saveSessionUpload } from './uploads.js';
+import { ChunkedUploadAssembler, saveSessionUpload } from './uploads.js';
 
 describe('saveSessionUpload', () => {
   const directories: string[] = [];
@@ -69,6 +69,73 @@ describe('saveSessionUpload', () => {
     assert.throws(
       () => saveSessionUpload({ sessionId: 's', mime: 'video/webm', data: Buffer.from('not webm'), root }),
       /invalid WebM/i,
+    );
+  });
+
+  it('reassembles sequential chunked video uploads and enforces ordering and client cleanup', () => {
+    const root = mkdtempSync(join(tmpdir(), 'termbridge-upload-test-'));
+    directories.push(root);
+    const assembler = new ChunkedUploadAssembler();
+    const mp4 = Buffer.concat([
+      Buffer.from([0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70, 0x6d, 0x70, 0x34, 0x32]),
+      Buffer.alloc(1024, 0x55),
+    ]);
+    const c0 = assembler.receive({
+      clientId: 7,
+      id: 'up-1',
+      sessionId: 'herdr:w1:p1',
+      mime: 'video/mp4',
+      fileName: 'rec.mp4',
+      data: mp4.subarray(0, 512),
+      chunkIndex: 0,
+      totalChunks: 2,
+      totalBytes: mp4.length,
+      root,
+    });
+    assert.deepEqual(c0, { done: false, ackChunkIndex: 0 });
+    const c1 = assembler.receive({
+      clientId: 7,
+      id: 'up-1',
+      sessionId: 'herdr:w1:p1',
+      mime: 'video/mp4',
+      fileName: 'rec.mp4',
+      data: mp4.subarray(512),
+      chunkIndex: 1,
+      totalChunks: 2,
+      totalBytes: mp4.length,
+      root,
+    });
+    assert.equal(c1.done, true);
+    if (c1.done) {
+      assert.match(c1.path, /\.mp4$/);
+      assert.deepEqual(readFileSync(c1.path), mp4);
+    }
+
+    assembler.receive({
+      clientId: 8,
+      id: 'up-2',
+      sessionId: 'herdr:w1:p1',
+      mime: 'video/mp4',
+      data: mp4.subarray(0, 128),
+      chunkIndex: 0,
+      totalChunks: 2,
+      totalBytes: mp4.length,
+      root,
+    });
+    assembler.dropClient(8);
+    assert.throws(
+      () => assembler.receive({
+        clientId: 8,
+        id: 'up-2',
+        sessionId: 'herdr:w1:p1',
+        mime: 'video/mp4',
+        data: mp4.subarray(128),
+        chunkIndex: 1,
+        totalChunks: 2,
+        totalBytes: mp4.length,
+        root,
+      }),
+      /missing initial upload chunk/i,
     );
   });
 });

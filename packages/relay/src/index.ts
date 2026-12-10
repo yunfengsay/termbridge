@@ -190,6 +190,7 @@ function handleConnection(ws: WebSocket): void {
   ws.send(encodeControl({ t: 'auth_challenge', nonce, required: !!SECRET }));
 
   ws.on('message', (raw) => {
+    (ws as HeartbeatWs).isAlive = true;
     const buf = raw as Buffer;
 
     if (!authed) {

@@ -7321,6 +7321,8 @@ var ControlMessageSchema = z.discriminatedUnion("t", [
   }),
   // A native client can receive/convert an image, video, or file, then place it on the host so
   // the terminal agent gets a local path instead of raw media bytes in its TTY.
+  // Large payloads may stream as sequential <=512 KiB chunks via chunkIndex/totalChunks/totalBytes
+  // so relay heartbeats and 1 MiB WebSocket frame limits (Cloudflare Workers) are never starved.
   z.object({
     t: z.literal("session_upload"),
     id: z.string(),
@@ -7335,14 +7337,18 @@ var ControlMessageSchema = z.discriminatedUnion("t", [
       "application/octet-stream"
     ]),
     fileName: z.string().max(255).optional(),
-    data: z.instanceof(Uint8Array)
+    data: z.instanceof(Uint8Array),
+    chunkIndex: z.number().int().min(0).max(512).optional(),
+    totalChunks: z.number().int().min(1).max(512).optional(),
+    totalBytes: z.number().int().positive().max(24 * 1024 * 1024).optional()
   }),
   z.object({
     t: z.literal("session_upload_result"),
     id: z.string(),
     sessionId: z.string(),
     path: z.string().optional(),
-    error: z.string().optional()
+    error: z.string().optional(),
+    ackChunkIndex: z.number().int().min(0).max(512).optional()
   }),
   z.object({ t: z.literal("kill"), sessionId: z.string() }),
   // Respawn a session's command in place (tmux backend: revive a dead pane).

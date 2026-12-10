@@ -272,7 +272,9 @@ Host 调用 `phone.action` 时额外携带当前 Global 的随机 `conversationI
 - 普通文件与视频扩展：`session_upload.mime` 除图片（`image/jpeg` / `image/png` / `image/webp`）外，
   还接受视频（`video/mp4` / `video/quicktime` / `video/webm`，最大 24 MiB，校验容器文件头签名，
   随消息以 `[Video: <path>]` 引用）与普通文件（`application/octet-stream`，最大 4 MiB，
-  可选 `fileName` 最长 255 字符，随消息以 `[File: <path>]` 引用），只存储不执行。Host 使用
+  可选 `fileName` 最长 255 字符，随消息以 `[File: <path>]` 引用），只存储不执行。大图/视频支持
+  可选顺序分片（`chunkIndex` / `totalChunks` / `totalBytes`，中间片由 `session_upload_result.ackChunkIndex`
+  逐片确认，末片校验完整字节后返回 `path`），避免单帧过大触发中继心跳超时或 1 MiB 帧上限。Host 使用
   UUID 文件名，仅保留末尾 1–16 位字母数字扩展名，不信任原始路径；权限仍为目录 0700、文件 0600。
   `capabilities.fileAttachments = true` 才允许发送普通文件与视频，缺省表示旧 Host 不支持。
   Mac 允许在连接前选择本地附件，等待上传许可；选择不是授权，也不能绕过发送检查。

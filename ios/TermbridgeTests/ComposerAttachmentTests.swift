@@ -14,7 +14,7 @@ final class ComposerAttachmentTests: XCTestCase {
   }
 
   private func request(_ item: ComposerAttachmentQueue.Item) -> String {
-    guard case .uploading(let request, _) = item.state else { XCTFail("Not uploading"); return "" }
+    guard case .uploading(let request, _, _, _) = item.state else { XCTFail("Not uploading"); return "" }
     return request
   }
 
@@ -155,6 +155,36 @@ final class ComposerAttachmentTests: XCTestCase {
     XCTAssertTrue(queue.finish(request: req, session: "pane-v", path: "/tmp/screen.mp4", error: nil))
     XCTAssertEqual(ComposerPayload.build(draft: "看录屏", references: queue.references), "看录屏 [Video: /tmp/screen.mp4]")
     XCTAssertNotNil(queue.items[0].thumbnailData, "Preserve thumbnail preview after upload bytes release")
+  }
+
+  func testChunkedUploadSlicingAndProgressProgression() throws {
+    var queue = ComposerAttachmentQueue()
+    let id = try XCTUnwrap(queue.add(name: "clip", isVideo: true))
+    XCTAssertEqual(queue.items[0].statusLabel, "压缩中")
+    let totalBytes = ComposerAttachmentQueue.uploadChunkBytes * 2 + 1234
+    let payload = Data(repeating: 0x2a, count: totalBytes)
+    queue.prepared(id, result: .success(PreparedAttachment(name: "clip.mp4", mime: "video/mp4", data: payload)))
+
+    let c0 = try XCTUnwrap(queue.nextChunk(session: "pane-c"))
+    XCTAssertEqual(c0.chunkIndex, 0)
+    XCTAssertEqual(c0.totalChunks, 3)
+    XCTAssertEqual(c0.totalBytes, totalBytes)
+    XCTAssertEqual(c0.data.count, ComposerAttachmentQueue.uploadChunkBytes)
+    XCTAssertEqual(c0.controlFields["chunkIndex"]?.intValue, 0)
+    XCTAssertEqual(c0.controlFields["totalChunks"]?.intValue, 3)
+
+    let c1 = try XCTUnwrap(queue.acknowledgeChunk(request: c0.request, session: "pane-c", chunkIndex: 0))
+    XCTAssertEqual(c1.chunkIndex, 1)
+    XCTAssertEqual(queue.items[0].statusLabel, "上传中 33%")
+
+    let c2 = try XCTUnwrap(queue.acknowledgeChunk(request: c0.request, session: "pane-c", chunkIndex: 1))
+    XCTAssertEqual(c2.chunkIndex, 2)
+    XCTAssertEqual(c2.data.count, 1234)
+    XCTAssertEqual(queue.items[0].statusLabel, "上传中 66%")
+    XCTAssertNil(queue.acknowledgeChunk(request: c0.request, session: "pane-c", chunkIndex: 2))
+
+    XCTAssertTrue(queue.finish(request: c0.request, session: "pane-c", path: "/tmp/clip.mp4", error: nil))
+    XCTAssertTrue(queue.allReady)
   }
 
   func testSelectedAssetStoreAcceptsVideoAndRejectsUnsupportedMime() throws {

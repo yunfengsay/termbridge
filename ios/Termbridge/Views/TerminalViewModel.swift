@@ -345,34 +345,44 @@ final class TerminalViewModel: ObservableObject {
   }
 
   private func flushAttachments() {
-    guard started, isAttached, let sessionID, let client,
-      let item = attachmentQueue.next(session: sessionID), let prepared = item.prepared,
-      case .uploading(let request, _) = item.state else { return }
-    guard client.sendControl([
-      "t": .string("session_upload"), "id": .string(request),
-      "sessionId": .string(sessionID), "mime": .string(prepared.mime),
-      "fileName": .string(prepared.name), "data": .binary(prepared.data),
-    ]) else {
-      attachmentQueue.finish(request: request, session: sessionID, path: nil, error: "连接未就绪，请重试")
+    guard started, isAttached, let sessionID,
+      let chunk = attachmentQueue.nextChunk(session: sessionID) else { return }
+    sendUploadChunk(chunk)
+  }
+
+  private func sendUploadChunk(_ chunk: ComposerAttachmentQueue.UploadChunk) {
+    guard let client else {
+      attachmentQueue.finish(request: chunk.request, session: chunk.session, path: nil, error: "连接未就绪，请重试")
       return
     }
+    guard client.sendControl(chunk.controlFields) else {
+      attachmentQueue.finish(request: chunk.request, session: chunk.session, path: nil, error: "连接未就绪，请重试")
+      return
+    }
+    uploadTimeout?.cancel()
     let work = DispatchWorkItem { [weak self, weak client] in
       guard let self, self.client === client else { return }
-      self.attachmentQueue.finish(request: request, session: sessionID, path: nil,
+      self.attachmentQueue.finish(request: chunk.request, session: chunk.session, path: nil,
         error: "上传超时，结果未确认；可重新上传")
       self.uploadTimeout = nil
       self.flushAttachments()
     }
     uploadTimeout = work
-    let timeoutSeconds: TimeInterval = prepared.isVideo ? 90 : 45
+    let timeoutSeconds: TimeInterval = chunk.totalChunks > 1 ? 25 : 45
     DispatchQueue.main.asyncAfter(deadline: .now() + timeoutSeconds, execute: work)
   }
 
   private func handleUploadResult(_ message: ControlMessage) {
     guard message.string("sessionId") == sessionID,
-      let sessionID, let request = message.string("id"),
-      attachmentQueue.finish(request: request, session: sessionID,
-        path: message.string("path"), error: message.string("error")) else { return }
+      let sessionID, let request = message.string("id") else { return }
+    if let ackIndex = message.int("ackChunkIndex"), message.string("error") == nil, message.string("path") == nil {
+      if let nextChunk = attachmentQueue.acknowledgeChunk(request: request, session: sessionID, chunkIndex: ackIndex) {
+        sendUploadChunk(nextChunk)
+      }
+      return
+    }
+    guard attachmentQueue.finish(request: request, session: sessionID,
+      path: message.string("path"), error: message.string("error")) else { return }
     uploadTimeout?.cancel()
     uploadTimeout = nil
     flushAttachments()

@@ -211,7 +211,7 @@ struct TerminalScreen: View {
               attachmentThumbnail(for: item)
               VStack(alignment: .leading, spacing: 3) {
                 Text(item.name).font(.caption.weight(.medium)).lineLimit(1)
-                Text(item.state.label).font(.caption2).foregroundStyle(.secondary).lineLimit(2)
+                Text(item.statusLabel).font(.caption2).foregroundStyle(.secondary).lineLimit(2)
               }
               .frame(maxWidth: 200, alignment: .leading)
               if item.canRetry {

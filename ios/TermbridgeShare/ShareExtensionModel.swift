@@ -49,6 +49,8 @@ final class ShareExtensionModel: ObservableObject {
     var sessionSID: Int?
     var uploadIndex = 0
     var currentUploadID: String?
+    var currentChunkIndex = 0
+    var currentTotalChunks = 1
     var uploadedRefs: [ComposerPayload.Attachment] = []
     var dispatched = false
   }
@@ -311,19 +313,43 @@ final class ShareExtensionModel: ObservableObject {
 
     if send.uploadIndex < send.files.count {
       let current = send.files[send.uploadIndex]
-      let requestID = UUID().uuidString.lowercased()
+      let chunkSize = ComposerAttachmentQueue.uploadChunkBytes
+      let totalChunks = current.data.count > chunkSize
+        ? (current.data.count + chunkSize - 1) / chunkSize
+        : 1
+      let requestID = send.currentUploadID ?? UUID().uuidString.lowercased()
       send.currentUploadID = requestID
+      send.currentTotalChunks = totalChunks
       activeSend = send
-      phase = .sending("正在上传附件 \(send.uploadIndex + 1)/\(send.files.count)…")
+
+      let chunkIndex = send.currentChunkIndex
+      let start = chunkIndex * chunkSize
+      let end = min(current.data.count, start + chunkSize)
+      let chunkData = totalChunks == 1 ? current.data : current.data.subdata(in: start..<end)
+
+      if totalChunks > 1 {
+        let pct = min(99, max(1, Int((Double(chunkIndex) / Double(totalChunks)) * 100.0)))
+        phase = .sending("正在上传附件 \(send.uploadIndex + 1)/\(send.files.count) (\(pct)%)…")
+      } else {
+        phase = .sending("正在上传附件 \(send.uploadIndex + 1)/\(send.files.count)…")
+      }
+
       let wireMime = Self.sessionUploadMime(for: current.item.mimeType)
-      let sent = client.sendControl([
+      var fields: [String: MessagePackValue] = [
         "t": .string("session_upload"),
         "id": .string(requestID),
         "sessionId": .string(sessionID),
         "mime": .string(wireMime),
         "fileName": .string(current.item.fileName),
-        "data": .binary(current.data),
-      ])
+        "data": .binary(chunkData),
+      ]
+      if totalChunks > 1 {
+        fields["chunkIndex"] = .int(Int64(chunkIndex))
+        fields["totalChunks"] = .int(Int64(totalChunks))
+        fields["totalBytes"] = .int(Int64(current.data.count))
+      }
+      armSendTimeout()
+      let sent = client.sendControl(fields)
       if !sent {
         failSend("附件上传失败，请重试或选择“仅存入对话框”。")
       }
@@ -488,6 +514,17 @@ extension ShareExtensionModel: TermbridgeClientListener {
           let requestID = message.string("id"),
           requestID == send.currentUploadID
         else { return }
+        if let ackIndex = message.int("ackChunkIndex"),
+          message.string("error") == nil,
+          message.string("path") == nil,
+          ackIndex == send.currentChunkIndex,
+          ackIndex + 1 < send.currentTotalChunks
+        {
+          send.currentChunkIndex = ackIndex + 1
+          activeSend = send
+          sendNextSessionUploadOrMessage()
+          return
+        }
         if let path = message.string("path"), !path.isEmpty {
           let current = send.files[send.uploadIndex]
           send.uploadedRefs.append(
@@ -495,6 +532,8 @@ extension ShareExtensionModel: TermbridgeClientListener {
           )
           send.uploadIndex += 1
           send.currentUploadID = nil
+          send.currentChunkIndex = 0
+          send.currentTotalChunks = 1
           activeSend = send
           sendNextSessionUploadOrMessage()
         } else {
