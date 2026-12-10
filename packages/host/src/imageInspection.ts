@@ -5,10 +5,12 @@ import { saveSessionUpload } from './uploads.js';
 
 const CHUNK_BYTES = 96 * 1024;
 const MAX_IMAGE_BYTES = 8 * 1024 * 1024;
+const MAX_VIDEO_BYTES = 24 * 1024 * 1024;
 const IMAGE_TYPES = new Set(['image/jpeg', 'image/png', 'image/webp']);
+const VIDEO_TYPES = new Set(['video/mp4', 'video/quicktime', 'video/webm']);
 export interface VisionImage { assetId: string; url: string }
 export interface ImageDescription { text: string; model: string }
-export interface StagedAttachedImage { assetId: string; name: string; path: string }
+export interface StagedAttachedImage { assetId: string; name: string; path: string; mime?: string }
 export interface StageAttachedImagesResult {
   staged: StagedAttachedImage[];
   unstaged: BrainImageAttachment['assets'];
@@ -31,8 +33,10 @@ export interface ImageInspectionOptions {
   describe(images: VisionImage[], question: string, signal: AbortSignal): Promise<ImageDescription>;
 }
 
-function normalizeImageMime(mime: string): string {
-  return mime === 'image/jpg' ? 'image/jpeg' : mime;
+function normalizeMediaMime(mime: string): string {
+  if (mime === 'image/jpg') return 'image/jpeg';
+  if (mime === 'video/x-m4v') return 'video/mp4';
+  return mime;
 }
 
 async function readVerifiedAttachedAsset(
@@ -77,14 +81,15 @@ async function readVerifiedAttachedAsset(
   }
 }
 
-/** Pull verified phone images into private session upload paths for continue_agent / dispatch_agent. */
+/** Pull verified phone images/videos into private session upload paths for continue_agent / dispatch_agent. */
 export async function stageAttachedImagesForSession(
   options: StageAttachedImagesOptions,
 ): Promise<StageAttachedImagesResult> {
   const attachment = options.attachment;
   if (!attachment) return { staged: [], unstaged: [] };
   const saveUpload = options.saveUpload ?? saveSessionUpload;
-  const timeoutSignal = AbortSignal.timeout(options.timeoutMs ?? 20_000);
+  const hasVideo = attachment.assets.some((asset) => VIDEO_TYPES.has(normalizeMediaMime(asset.mime)));
+  const timeoutSignal = AbortSignal.timeout(options.timeoutMs ?? (hasVideo ? 45_000 : 20_000));
   const signal = options.signal ? AbortSignal.any([options.signal, timeoutSignal]) : timeoutSignal;
   const check = () => {
     signal.throwIfAborted();
@@ -93,8 +98,10 @@ export async function stageAttachedImagesForSession(
   const staged: StagedAttachedImage[] = [];
   const unstaged: BrainImageAttachment['assets'] = [];
   for (const asset of attachment.assets) {
-    const mime = normalizeImageMime(asset.mime);
-    if (!IMAGE_TYPES.has(mime) || !Number.isSafeInteger(asset.size) || asset.size <= 0 || asset.size > MAX_IMAGE_BYTES) {
+    const mime = normalizeMediaMime(asset.mime);
+    const isVideo = VIDEO_TYPES.has(mime);
+    const maxBytes = isVideo ? MAX_VIDEO_BYTES : MAX_IMAGE_BYTES;
+    if ((!IMAGE_TYPES.has(mime) && !isVideo) || !Number.isSafeInteger(asset.size) || asset.size <= 0 || asset.size > maxBytes) {
       unstaged.push(asset);
       continue;
     }
@@ -108,9 +115,9 @@ export async function stageAttachedImagesForSession(
           mime,
           fileName: asset.name,
           data: buffer,
-          maxBytes: MAX_IMAGE_BYTES,
+          maxBytes,
         });
-        staged.push({ assetId: asset.assetId, name: asset.name, path });
+        staged.push({ assetId: asset.assetId, name: asset.name, path, mime });
       } finally {
         buffer.fill(0);
       }
@@ -135,7 +142,10 @@ export async function inspectAttachedImages(options: ImageInspectionOptions): Pr
     if (!Number.isSafeInteger(asset.size) || asset.size <= 0 || asset.size > MAX_IMAGE_BYTES) {
       throw new Error('Image size exceeds the 8 MiB inspection limit; select a smaller image');
     }
-    const mime = normalizeImageMime(asset.mime);
+    const mime = normalizeMediaMime(asset.mime);
+    if (VIDEO_TYPES.has(mime)) {
+      throw new Error('Video attachments cannot be analyzed directly by inspect_images; use dispatch_agent or continue_agent so the local worker receives the staged [Video: ...] file path');
+    }
     if (!IMAGE_TYPES.has(mime)) throw new Error('Inspection supports JPEG, PNG and WebP; convert this image first');
     return { ...asset, mime };
   });

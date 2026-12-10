@@ -269,11 +269,12 @@ Host 调用 `phone.action` 时额外携带当前 Global 的随机 `conversationI
 - 上传成功后 Host 返回它保存的路径，客户端把该路径写进消息文本（`[Image: <path>]`），
   与 Terminal composer 完全一致，因此 Agent 的消费路径没有变化。`capabilities.attachments`
   跟随 `send`：能发就能附图，旧 Host 仍报 `false`，客户端据此显式禁用。
-- 普通文件扩展：`session_upload.mime = application/octet-stream`，可选 `fileName`
-  最长 255 字符；最大 4 MiB，只存储不执行。Host 使用 UUID 文件名，仅保留末尾
-  1–16 位字母数字扩展名，不信任原始路径；权限仍为目录 0700、文件 0600。
-  `capabilities.fileAttachments = true` 才允许发送普通文件，缺省表示旧 Host 不支持。
-  图片仍校验图片签名，普通文件保持原始字节，通过 `[File: <path>]` 随消息引用。
+- 普通文件与视频扩展：`session_upload.mime` 除图片（`image/jpeg` / `image/png` / `image/webp`）外，
+  还接受视频（`video/mp4` / `video/quicktime` / `video/webm`，最大 24 MiB，校验容器文件头签名，
+  随消息以 `[Video: <path>]` 引用）与普通文件（`application/octet-stream`，最大 4 MiB，
+  可选 `fileName` 最长 255 字符，随消息以 `[File: <path>]` 引用），只存储不执行。Host 使用
+  UUID 文件名，仅保留末尾 1–16 位字母数字扩展名，不信任原始路径；权限仍为目录 0700、文件 0600。
+  `capabilities.fileAttachments = true` 才允许发送普通文件与视频，缺省表示旧 Host 不支持。
   Mac 允许在连接前选择本地附件，等待上传许可；选择不是授权，也不能绕过发送检查。
 - 对话视图没有 attach，因此不能像 Terminal 那样写字节。控制键走 `agent_chat_key`/
   `agent_chat_key_result`：客户端只能**命名**一个固定集合内的键（escape/tab/enter/

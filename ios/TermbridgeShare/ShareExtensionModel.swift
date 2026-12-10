@@ -19,6 +19,7 @@ final class ShareExtensionModel: ObservableObject {
 
   @Published var payload: SharedIncomingPayload?
   @Published var fileBlobs: [String: Data] = [:]
+  @Published var fileThumbnails: [String: Data] = [:]
   @Published var note = ""
   @Published var selectedTarget: ShareTargetDestination = .global
   @Published private(set) var sessions: [SessionInfo] = []
@@ -110,11 +111,16 @@ final class ShareExtensionModel: ObservableObject {
     }
   }
 
-  func finishExtraction(payload: SharedIncomingPayload?, fileBlobs: [String: Data]) {
+  func finishExtraction(
+    payload: SharedIncomingPayload?,
+    fileBlobs: [String: Data],
+    fileThumbnails: [String: Data] = [:]
+  ) {
     self.payload = payload
     self.fileBlobs = fileBlobs
+    self.fileThumbnails = fileThumbnails
     guard let payload, !payload.isEmpty else {
-      phase = .failed("未识别到可分享的链接、文本或图片。")
+      phase = .failed("未识别到可分享的链接、文本、图片或视频。")
       return
     }
     // If the share includes files/images and no specific session was remembered, default to top session.
@@ -171,6 +177,7 @@ final class ShareExtensionModel: ObservableObject {
   func removeFile(_ id: UUID) {
     if let removed = payload?.files.first(where: { $0.id == id }) {
       fileBlobs.removeValue(forKey: removed.relativePath)
+      fileThumbnails.removeValue(forKey: removed.relativePath)
     }
     payload?.files.removeAll { $0.id == id }
   }
@@ -308,11 +315,12 @@ final class ShareExtensionModel: ObservableObject {
       send.currentUploadID = requestID
       activeSend = send
       phase = .sending("正在上传附件 \(send.uploadIndex + 1)/\(send.files.count)…")
+      let wireMime = Self.sessionUploadMime(for: current.item.mimeType)
       let sent = client.sendControl([
         "t": .string("session_upload"),
         "id": .string(requestID),
         "sessionId": .string(sessionID),
-        "mime": .string(current.item.mimeType),
+        "mime": .string(wireMime),
         "fileName": .string(current.item.fileName),
         "data": .binary(current.data),
       ])
@@ -347,14 +355,29 @@ final class ShareExtensionModel: ObservableObject {
     completeSend("已发送到 \(displayName)")
   }
 
+  private static func sessionUploadMime(for raw: String) -> String {
+    let lowered = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    switch lowered {
+    case "image/jpg": return "image/jpeg"
+    case "image/jpeg", "image/png", "image/webp", "video/mp4", "video/quicktime", "video/webm":
+      return lowered
+    case "video/x-m4v":
+      return "video/mp4"
+    default:
+      return "application/octet-stream"
+    }
+  }
+
   private func armSendTimeout() {
     sendTimeout?.cancel()
+    let hasVideos = activeSend?.files.contains { $0.item.isVideo } == true
+    let timeoutSeconds: TimeInterval = hasVideos ? 75 : 25
     let work = DispatchWorkItem { [weak self] in
       guard let self, self.activeSend != nil else { return }
       self.failSend("发送超时，可重试或点击“仅存入对话框”。")
     }
     sendTimeout = work
-    DispatchQueue.main.asyncAfter(deadline: .now() + 18, execute: work)
+    DispatchQueue.main.asyncAfter(deadline: .now() + timeoutSeconds, execute: work)
   }
 
   private func completeSend(_ message: String) {
@@ -467,7 +490,9 @@ extension ShareExtensionModel: TermbridgeClientListener {
         else { return }
         if let path = message.string("path"), !path.isEmpty {
           let current = send.files[send.uploadIndex]
-          send.uploadedRefs.append(.init(path: path, isImage: current.item.isImage))
+          send.uploadedRefs.append(
+            .init(path: path, isImage: current.item.isImage, isVideo: current.item.isVideo)
+          )
           send.uploadIndex += 1
           send.currentUploadID = nil
           activeSend = send

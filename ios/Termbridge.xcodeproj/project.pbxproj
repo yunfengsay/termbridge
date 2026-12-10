@@ -38,6 +38,7 @@
 		2B840C0CBA96219D8EDC8FCE /* AudioRingBuffer.swift in Sources */ = {isa = PBXBuildFile; fileRef = C07F8BF9F6565AFA87E60369 /* AudioRingBuffer.swift */; };
 		3014E6D06F0D99DDAB28BDD1 /* SharedIncomingPayload.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9772AD069B992F021ACB3DBA /* SharedIncomingPayload.swift */; };
 		3171ECDD28FD165A28C93D2F /* TermbridgeWidget.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = 12A078C5846EF6A99B6C25F9 /* TermbridgeWidget.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
+		33355B927E84176B6A082B56 /* ComposerAttachment.swift in Sources */ = {isa = PBXBuildFile; fileRef = 68A80444499A91AB5A38C69E /* ComposerAttachment.swift */; };
 		33C3CE6301D5B12C740B4ED4 /* TerminalKeyModifiersTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1B2EEAAF59C3DABB20573DF3 /* TerminalKeyModifiersTests.swift */; };
 		35DA8D8B73891B3A94D67164 /* ComposerAttachment.swift in Sources */ = {isa = PBXBuildFile; fileRef = 68A80444499A91AB5A38C69E /* ComposerAttachment.swift */; };
 		3639CDBC92B707A67CF6347B /* AgentChatStateTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A9128447B66C3DF87DE5ABE5 /* AgentChatStateTests.swift */; };
@@ -952,6 +953,7 @@
 			files = (
 				5B9D8F7E0B1D855B74DE7A0B /* AgentBrand.swift in Sources */,
 				620EB6CCE5D6FBE0FF3C142F /* AgentBrandIcon.swift in Sources */,
+				33355B927E84176B6A082B56 /* ComposerAttachment.swift in Sources */,
 				C1B36C55B9B3E83908FF7377 /* ComposerPayload.swift in Sources */,
 				F7A2815646EF71D5635D5954 /* ConnectionSettings.swift in Sources */,
 				A875023F966E14C38C893891 /* DirectWebSocket.swift in Sources */,

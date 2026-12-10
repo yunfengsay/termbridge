@@ -287,7 +287,8 @@ final class TerminalViewModel: ObservableObject {
 
   func addFiles(_ urls: [URL]) {
     for url in urls {
-      prepareAttachment(name: url.lastPathComponent) {
+      let isVideo = AttachmentPreparation.isVideoURL(url)
+      prepareAttachment(name: url.lastPathComponent, isVideo: isVideo) {
         try await TerminalAttachmentReader.shared.read(url)
       }
     }
@@ -295,17 +296,18 @@ final class TerminalViewModel: ObservableObject {
 
   func addPhotos(_ photos: [PhotosPickerItem]) {
     for photo in photos {
-      prepareAttachment(name: "照片") {
-        guard let transfer = try await photo.loadTransferable(type: TerminalPhotoTransfer.self) else {
-          throw AttachmentPreparation.Failure.image
+      let isVideo = photo.isVideoSelectionHint
+      prepareAttachment(name: isVideo ? "视频" : "照片", isVideo: isVideo) {
+        guard let transfer = try await photo.loadTransferable(type: TerminalMediaTransfer.self) else {
+          throw isVideo ? AttachmentPreparation.Failure.video : AttachmentPreparation.Failure.image
         }
         return transfer.attachment
       }
     }
   }
 
-  private func prepareAttachment(name: String, work: @escaping () async throws -> PreparedAttachment) {
-    guard let id = attachmentQueue.add(name: name) else {
+  private func prepareAttachment(name: String, isVideo: Bool = false, work: @escaping () async throws -> PreparedAttachment) {
+    guard let id = attachmentQueue.add(name: name, isVideo: isVideo) else {
       attachmentError = "每条消息最多添加 6 个附件"
       return
     }
@@ -362,7 +364,8 @@ final class TerminalViewModel: ObservableObject {
       self.flushAttachments()
     }
     uploadTimeout = work
-    DispatchQueue.main.asyncAfter(deadline: .now() + 45, execute: work)
+    let timeoutSeconds: TimeInterval = prepared.isVideo ? 90 : 45
+    DispatchQueue.main.asyncAfter(deadline: .now() + timeoutSeconds, execute: work)
   }
 
   private func handleUploadResult(_ message: ControlMessage) {

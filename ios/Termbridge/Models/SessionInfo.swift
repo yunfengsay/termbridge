@@ -432,6 +432,7 @@ struct AgentChatCapabilities: Equatable, Sendable {
   let send: Bool
   let stop: Bool
   let attachments: Bool
+  let fileAttachments: Bool
   let approvals: Bool
   let questions: Bool
   let terminal: Bool
@@ -442,6 +443,7 @@ struct AgentChatCapabilities: Equatable, Sendable {
     send = map?["send"]?.boolValue ?? false
     stop = map?["stop"]?.boolValue ?? false
     attachments = map?["attachments"]?.boolValue ?? false
+    fileAttachments = map?["fileAttachments"]?.boolValue ?? false
     approvals = map?["approvals"]?.boolValue ?? false
     questions = map?["questions"]?.boolValue ?? false
     terminal = map?["terminal"]?.boolValue ?? true

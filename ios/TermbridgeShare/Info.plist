@@ -39,6 +39,8 @@
                 <integer>6</integer>
                 <key>NSExtensionActivationSupportsImageWithMaxCount</key>
                 <integer>6</integer>
+                <key>NSExtensionActivationSupportsMovieWithMaxCount</key>
+                <integer>6</integer>
                 <key>NSExtensionActivationSupportsText</key>
                 <true/>
                 <key>NSExtensionActivationSupportsWebPageWithMaxCount</key>

@@ -128,4 +128,52 @@ final class ComposerAttachmentTests: XCTestCase {
     XCTAssertEqual(properties[kCGImagePropertyPixelWidth] as? Int, 2048)
     XCTAssertEqual(properties[kCGImagePropertyPixelHeight] as? Int, 1024)
   }
+
+  func testVideoAttachmentQueuePayloadAndFormatDetection() throws {
+    let mp4Header = Data([0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70, 0x6d, 0x70, 0x34, 0x32])
+    let webmHeader = Data([0x1a, 0x45, 0xdf, 0xa3, 0x9f, 0x42, 0x86, 0x81])
+    XCTAssertEqual(AttachmentPreparation.detectVideoFormat(header: mp4Header, ext: "mp4")?.mime, "video/mp4")
+    XCTAssertEqual(AttachmentPreparation.detectVideoFormat(header: mp4Header, ext: "mov")?.mime, "video/quicktime")
+    XCTAssertEqual(AttachmentPreparation.detectVideoFormat(header: webmHeader, ext: "webm")?.mime, "video/webm")
+    XCTAssertNil(AttachmentPreparation.detectVideoFormat(header: Data("plain text".utf8), ext: "mp4"))
+    XCTAssertEqual(AttachmentPreparation.formatDuration(14.2), "0:14")
+    XCTAssertEqual(AttachmentPreparation.formatDuration(65.0), "1:05")
+
+    var queue = ComposerAttachmentQueue()
+    let id = try XCTUnwrap(queue.add(name: "录屏", isVideo: true))
+    let video = PreparedAttachment(
+      name: "screen.mp4",
+      mime: "video/mp4",
+      data: Data(repeating: 1, count: AttachmentPreparation.maximumBytes + 1024),
+      thumbnailData: Data([0xff, 0xd8, 0xff]),
+      durationSeconds: 12.0
+    )
+    queue.prepared(id, result: .success(video))
+    let item = try XCTUnwrap(queue.next(session: "pane-v"))
+    XCTAssertTrue(item.isVideo)
+    let req = request(item)
+    XCTAssertTrue(queue.finish(request: req, session: "pane-v", path: "/tmp/screen.mp4", error: nil))
+    XCTAssertEqual(ComposerPayload.build(draft: "看录屏", references: queue.references), "看录屏 [Video: /tmp/screen.mp4]")
+    XCTAssertNotNil(queue.items[0].thumbnailData, "Preserve thumbnail preview after upload bytes release")
+  }
+
+  func testSelectedAssetStoreAcceptsVideoAndRejectsUnsupportedMime() throws {
+    let tempRoot = FileManager.default.temporaryDirectory
+      .appendingPathComponent("termbridge-asset-video-test-\(UUID().uuidString)", isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: tempRoot) }
+    let store = IOSSelectedAssetStore(rootURL: tempRoot)
+    let mp4 = Data([0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70, 0x6d, 0x70, 0x34, 0x32])
+    let info = try store.importBatch(
+      inputs: [.init(name: "recording.mp4", mime: "video/mp4", data: mp4)],
+      deviceID: "ios-device-0123456789"
+    )
+    XCTAssertEqual(info.assets.count, 1)
+    XCTAssertEqual(info.assets[0].mime, "video/mp4")
+    XCTAssertThrowsError(
+      try store.importBatch(
+        inputs: [.init(name: "bad.exe", mime: "application/octet-stream", data: mp4)],
+        deviceID: "ios-device-0123456789"
+      )
+    )
+  }
 }

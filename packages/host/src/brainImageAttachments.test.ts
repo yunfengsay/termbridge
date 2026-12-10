@@ -100,6 +100,27 @@ test('staged images inject [Image: <path>] markers directly and only request pul
   assert.doesNotMatch(partial, /"assetId":"asset-1"/);
 });
 
+test('staged video attachments inject [Video: <path>] markers for local workers', () => {
+  const videoAttachment = {
+    actionId: 'brain-video-1',
+    deviceId: 'phone-1',
+    assets: [{
+      assetId: 'vid-1',
+      name: 'recording.mp4',
+      mime: 'video/mp4',
+      size: 1024,
+      sha256: 'c'.repeat(64),
+    }],
+  };
+  const task = workerTaskWithImageAttachment('看看录屏里的卡顿', videoAttachment, {
+    staged: [{ assetId: 'vid-1', name: 'recording.mp4', path: '/tmp/recording.mp4', mime: 'video/mp4' }],
+    unstaged: [],
+  });
+  assert.match(task, /^看看录屏里的卡顿 \[Video: \/tmp\/recording\.mp4\]/);
+  const ctx = brainImageAttachmentContext(videoAttachment);
+  assert.match(ctx, /\[Video: \.\.\.\]/);
+});
+
 test('tasks without an attachment remain unchanged', () => {
   assert.equal(workerTaskWithImageAttachment('Run tests'), 'Run tests');
   assert.equal(brainImageAttachmentContext(), '');

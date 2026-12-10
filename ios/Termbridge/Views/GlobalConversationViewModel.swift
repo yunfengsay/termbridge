@@ -10,8 +10,27 @@ struct GlobalPendingImage: Identifiable, Equatable {
   let name: String
   let mime: String
   let data: Data
+  let thumbnailData: Data?
+  let durationSeconds: Double?
 
-  var thumbnail: UIImage? { UIImage(data: data) }
+  init(
+    id: UUID,
+    name: String,
+    mime: String,
+    data: Data,
+    thumbnailData: Data? = nil,
+    durationSeconds: Double? = nil
+  ) {
+    self.id = id
+    self.name = name
+    self.mime = mime
+    self.data = data
+    self.thumbnailData = thumbnailData
+    self.durationSeconds = durationSeconds
+  }
+
+  var isVideo: Bool { mime.hasPrefix("video/") }
+  var thumbnail: UIImage? { UIImage(data: thumbnailData ?? data) }
 }
 
 @MainActor
@@ -156,10 +175,13 @@ final class GlobalConversationViewModel: ObservableObject {
       return
     }
     guard canSend else { return }
+    let hasImages = pendingImages.contains { !$0.isVideo }
+    let hasVideos = pendingImages.contains { $0.isVideo }
     let text = SharedIncomingPayload.composeGlobalMessage(
       draft: draft,
       links: sharedLinks,
-      hasImages: !pendingImages.isEmpty
+      hasImages: hasImages,
+      hasVideos: hasVideos
     )
 
     var importedAttachment: BrainImageAttachmentInfo?
@@ -224,7 +246,7 @@ final class GlobalConversationViewModel: ObservableObject {
     guard !items.isEmpty else { return }
     let remaining = max(0, IOSSelectedAssetStore.maxItems - pendingImages.count)
     guard remaining > 0 else {
-      attachmentError = "单次最多附加 \(IOSSelectedAssetStore.maxItems) 张图片"
+      attachmentError = "单次最多附加 \(IOSSelectedAssetStore.maxItems) 个图片或视频"
       return
     }
     let batch = Array(items.prefix(remaining))
@@ -234,8 +256,8 @@ final class GlobalConversationViewModel: ObservableObject {
       defer { self.isPreparingAttachments = false }
       for item in batch {
         do {
-          guard let transfer = try await item.loadTransferable(type: TerminalPhotoTransfer.self) else {
-            self.attachmentError = "无法读取所选照片"
+          guard let transfer = try await item.loadTransferable(type: TerminalMediaTransfer.self) else {
+            self.attachmentError = item.isVideoSelectionHint ? "无法读取所选视频" : "无法读取所选照片"
             continue
           }
           self.appendPreparedImage(transfer.attachment)
@@ -250,7 +272,7 @@ final class GlobalConversationViewModel: ObservableObject {
     guard !urls.isEmpty else { return }
     let remaining = max(0, IOSSelectedAssetStore.maxItems - pendingImages.count)
     guard remaining > 0 else {
-      attachmentError = "单次最多附加 \(IOSSelectedAssetStore.maxItems) 张图片"
+      attachmentError = "单次最多附加 \(IOSSelectedAssetStore.maxItems) 个图片或视频"
       return
     }
     let batch = Array(urls.prefix(remaining))
@@ -261,8 +283,8 @@ final class GlobalConversationViewModel: ObservableObject {
       for url in batch {
         do {
           let prepared = try await TerminalAttachmentReader.shared.read(url)
-          guard prepared.isImage else {
-            self.attachmentError = "Global 对话暂仅支持图片附件（JPEG / PNG / WebP）"
+          guard prepared.isImage || prepared.isVideo else {
+            self.attachmentError = "Global 对话暂仅支持图片或视频附件（JPEG / PNG / WebP / MP4 / MOV）"
             continue
           }
           self.appendPreparedImage(prepared)
@@ -324,12 +346,12 @@ final class GlobalConversationViewModel: ObservableObject {
       let existing = draft.trimmingCharacters(in: .whitespacesAndNewlines)
       draft = existing.isEmpty ? cleanText : "\(existing)\n\(cleanText)"
     }
-    let imageURLs = payload.resolvedImageFileURLs
-    if !imageURLs.isEmpty {
-      addImageFiles(imageURLs)
+    let mediaURLs = payload.resolvedMediaFileURLs
+    if !mediaURLs.isEmpty {
+      addImageFiles(mediaURLs)
     }
-    if payload.hasNonImageFiles {
-      attachmentError = "Global 对话暂仅支持图片附件；非图片文件可发送到具体会话。"
+    if payload.hasNonMediaFiles {
+      attachmentError = "Global 对话暂仅支持图片或视频附件；其他文件可发送到具体会话。"
     }
   }
 
@@ -361,7 +383,9 @@ final class GlobalConversationViewModel: ObservableObject {
         id: UUID(),
         name: prepared.name,
         mime: prepared.mime,
-        data: prepared.data
+        data: prepared.data,
+        thumbnailData: prepared.thumbnailData,
+        durationSeconds: prepared.durationSeconds
       ))
   }
 

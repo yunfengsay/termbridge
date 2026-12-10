@@ -129,7 +129,7 @@ struct GlobalConversationView: View {
       isPresented: $showPhotosPicker,
       selection: $selectedPhotos,
       maxSelectionCount: max(1, IOSSelectedAssetStore.maxItems - model.pendingImages.count),
-      matching: .images
+      matching: .any(of: [.images, .videos])
     )
     .onChange(of: selectedPhotos) { _, items in
       guard !items.isEmpty else { return }
@@ -138,7 +138,7 @@ struct GlobalConversationView: View {
     }
     .fileImporter(
       isPresented: $showFileImporter,
-      allowedContentTypes: [.image],
+      allowedContentTypes: [.image, .movie],
       allowsMultipleSelection: true
     ) { result in
       switch result {
@@ -355,17 +355,45 @@ struct GlobalConversationView: View {
           }
           ForEach(model.pendingImages) { item in
             ZStack(alignment: .topTrailing) {
-              if let uiImage = item.thumbnail {
-                Image(uiImage: uiImage)
-                  .resizable()
-                  .scaledToFill()
-                  .frame(width: 58, height: 58)
-                  .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-              } else {
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                  .fill(Color(.tertiarySystemGroupedBackground))
-                  .frame(width: 58, height: 58)
-                  .overlay(Image(systemName: "photo").foregroundStyle(.secondary))
+              ZStack {
+                if let uiImage = item.thumbnail {
+                  Image(uiImage: uiImage)
+                    .resizable()
+                    .scaledToFill()
+                    .frame(width: 58, height: 58)
+                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                } else {
+                  RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .fill(Color(.tertiarySystemGroupedBackground))
+                    .frame(width: 58, height: 58)
+                    .overlay(
+                      Image(systemName: item.isVideo ? "video" : "photo")
+                        .foregroundStyle(.secondary)
+                    )
+                }
+                if item.isVideo {
+                  Image(systemName: "play.fill")
+                    .font(.system(size: 13, weight: .bold))
+                    .foregroundStyle(.white)
+                    .padding(6)
+                    .background(Color.black.opacity(0.55), in: Circle())
+                  if let seconds = item.durationSeconds {
+                    VStack {
+                      Spacer()
+                      HStack {
+                        Spacer()
+                        Text(AttachmentPreparation.formatDuration(seconds))
+                          .font(.system(size: 9, weight: .semibold, design: .rounded).monospacedDigit())
+                          .foregroundStyle(.white)
+                          .padding(.horizontal, 4)
+                          .padding(.vertical, 1)
+                          .background(Color.black.opacity(0.68), in: RoundedRectangle(cornerRadius: 4))
+                      }
+                    }
+                    .padding(3)
+                    .frame(width: 58, height: 58)
+                  }
+                }
               }
               Button {
                 model.removePendingImage(item.id)
@@ -398,8 +426,8 @@ struct GlobalConversationView: View {
       }
       HStack(alignment: .bottom, spacing: 8) {
         Menu {
-          Button("照片图库", systemImage: "photo") { showPhotosPicker = true }
-          Button("图片文件", systemImage: "doc") { showFileImporter = true }
+          Button("照片与视频", systemImage: "photo.on.rectangle.angled") { showPhotosPicker = true }
+          Button("图片或视频文件", systemImage: "doc") { showFileImporter = true }
           Button("粘贴图片", systemImage: "doc.on.clipboard", action: model.pasteImageFromClipboard)
         } label: {
           Image(systemName: "paperclip")
@@ -408,7 +436,7 @@ struct GlobalConversationView: View {
             .frame(width: 36, height: 36)
         }
         .disabled(model.pendingImages.count >= IOSSelectedAssetStore.maxItems || model.isGenerating)
-        .accessibilityLabel("添加图片")
+        .accessibilityLabel("添加图片或视频")
 
         if model.supportsDictation {
           Button(action: model.toggleDictation) {

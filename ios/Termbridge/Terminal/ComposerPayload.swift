@@ -13,6 +13,19 @@ enum ComposerPayload {
   struct Attachment {
     let path: String
     let isImage: Bool
+    let isVideo: Bool
+
+    init(path: String, isImage: Bool, isVideo: Bool = false) {
+      self.path = path
+      self.isImage = isImage
+      self.isVideo = isVideo
+    }
+
+    var markerKind: String {
+      if isImage { return "Image" }
+      if isVideo { return "Video" }
+      return "File"
+    }
   }
 
   static func build(
@@ -22,7 +35,7 @@ enum ComposerPayload {
   ) -> String {
     let text = build(draft: draft)
     let linkParts = links.map(\.formattedInline).filter { !$0.isEmpty }
-    let markers = references.map { "[\($0.isImage ? "Image" : "File"): \($0.path)]" }
+    let markers = references.map { "[\($0.markerKind): \($0.path)]" }
     return ([text] + linkParts + markers).filter { !$0.isEmpty }.joined(separator: " ")
   }
 

@@ -46,4 +46,29 @@ describe('saveSessionUpload', () => {
     assert.throws(() => saveSessionUpload({ sessionId: 's', mime: 'application/octet-stream',
       data: Buffer.alloc(4 * 1024 * 1024 + 1), root }), /exceeds/);
   });
+
+  it('stores validated MP4/MOV/WebM videos up to the video byte cap and rejects spoofed bytes', () => {
+    const root = mkdtempSync(join(tmpdir(), 'termbridge-upload-test-'));
+    directories.push(root);
+    const mp4 = Buffer.from([0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70, 0x6d, 0x70, 0x34, 0x32]);
+    const mov = Buffer.from([0x00, 0x00, 0x00, 0x14, 0x66, 0x74, 0x79, 0x70, 0x71, 0x74, 0x20, 0x20]);
+    const webm = Buffer.from([0x1a, 0x45, 0xdf, 0xa3, 0x9f, 0x42, 0x86, 0x81]);
+
+    const mp4Path = saveSessionUpload({ sessionId: 'herdr:w3:p1', mime: 'video/mp4', fileName: 'screen.mp4', data: mp4, root });
+    const movPath = saveSessionUpload({ sessionId: 'herdr:w3:p1', mime: 'video/quicktime', fileName: 'clip.mov', data: mov, root });
+    const webmPath = saveSessionUpload({ sessionId: 'herdr:w3:p1', mime: 'video/webm', fileName: 'demo.webm', data: webm, root });
+
+    assert.match(mp4Path, /\.mp4$/);
+    assert.match(movPath, /\.mov$/);
+    assert.match(webmPath, /\.webm$/);
+    assert.deepEqual(readFileSync(mp4Path), mp4);
+    assert.throws(
+      () => saveSessionUpload({ sessionId: 's', mime: 'video/mp4', data: Buffer.from('not a video file'), root }),
+      /invalid MP4/i,
+    );
+    assert.throws(
+      () => saveSessionUpload({ sessionId: 's', mime: 'video/webm', data: Buffer.from('not webm'), root }),
+      /invalid WebM/i,
+    );
+  });
 });

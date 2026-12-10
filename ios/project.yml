@@ -62,6 +62,7 @@ targets:
       - path: Termbridge/Models/AgentBrand.swift
       - path: Termbridge/Views/AgentBrandIcon.swift
       - path: Termbridge/Terminal/ComposerPayload.swift
+      - path: Termbridge/Terminal/ComposerAttachment.swift
       - path: Termbridge/Protocol/FrameCodec.swift
       - path: Termbridge/Protocol/MessagePack.swift
       - path: Termbridge/Security/ConnectionSettings.swift

@@ -1,4 +1,7 @@
+import PhotosUI
 import SwiftUI
+import UIKit
+import UniformTypeIdentifiers
 
 /// The picker changes this device's view only; neither path starts a second Agent.
 struct SessionScreen: View {
@@ -85,6 +88,9 @@ struct AgentChatScreen: View {
   @Environment(\.scenePhase) private var scenePhase
   @Environment(\.colorScheme) private var colorScheme
   @State private var focusTrigger = 0
+  @State private var showsPhotos = false
+  @State private var showsFiles = false
+  @State private var photos: [PhotosPickerItem] = []
 
   private var isDark: Bool { colorScheme == .dark }
 
@@ -159,13 +165,48 @@ struct AgentChatScreen: View {
           Button("显示键盘", systemImage: "keyboard") { focusTrigger += 1 }
           Button("重新连接", systemImage: "arrow.clockwise", action: model.reconnect)
           Divider()
-          Label("附件、停止与审批请在终端操作", systemImage: "info.circle")
+          Label(
+            model.capabilities.attachments ? "停止与审批请在终端操作" : "附件、停止与审批请在终端操作",
+            systemImage: "info.circle"
+          )
         } label: {
           Image(systemName: "ellipsis.circle")
         }
         .accessibilityLabel("更多操作")
         .accessibilityIdentifier("session-more-menu")
       }
+    }
+    .fileImporter(
+      isPresented: $showsFiles,
+      allowedContentTypes: model.capabilities.fileAttachments ? [.item] : [.image],
+      allowsMultipleSelection: true
+    ) { result in
+      switch result {
+      case .success(let urls): model.addFiles(urls)
+      case .failure(let error): model.attachmentError = error.localizedDescription
+      }
+    }
+    .photosPicker(
+      isPresented: $showsPhotos,
+      selection: $photos,
+      maxSelectionCount: max(1, ComposerAttachmentQueue.limit - model.attachmentQueue.items.count),
+      matching: model.capabilities.fileAttachments ? .any(of: [.images, .videos]) : .images
+    )
+    .onChange(of: photos) { _, selected in
+      guard !selected.isEmpty else { return }
+      model.addPhotos(selected)
+      photos = []
+    }
+    .alert(
+      "附件",
+      isPresented: Binding(
+        get: { model.attachmentError != nil },
+        set: { if !$0 { model.attachmentError = nil } }
+      )
+    ) {
+      Button("好", role: .cancel) { model.attachmentError = nil }
+    } message: {
+      Text(model.attachmentError ?? "")
     }
     .onAppear {
       model.setTheme(isDark: isDark)
@@ -216,7 +257,7 @@ struct AgentChatScreen: View {
           .modifier(AgentChatGlassSurfaceModifier(cornerRadius: 12, isDark: isDark))
       }
 
-      if !model.sharedLinks.isEmpty {
+      if !model.sharedLinks.isEmpty || !model.attachmentQueue.items.isEmpty {
         ScrollView(.horizontal, showsIndicators: false) {
           HStack(spacing: 8) {
             ForEach(model.sharedLinks) { card in
@@ -224,12 +265,40 @@ struct AgentChatScreen: View {
                 model.removeSharedLink(card.id)
               }
             }
+            ForEach(model.attachmentQueue.items) { item in
+              chatAttachmentChip(item)
+            }
           }
           .padding(.horizontal, 2)
         }
       }
 
-      HStack(alignment: .bottom, spacing: 8) {
+      HStack(alignment: .bottom, spacing: 6) {
+        if model.capabilities.attachments {
+          Menu {
+            Button(
+              model.capabilities.fileAttachments ? "照片与视频" : "照片",
+              systemImage: model.capabilities.fileAttachments ? "photo.on.rectangle.angled" : "photo"
+            ) {
+              showsPhotos = true
+            }
+            if model.capabilities.fileAttachments {
+              Button("文件", systemImage: "doc") { showsFiles = true }
+            }
+            Button("粘贴", systemImage: "doc.on.clipboard", action: model.pasteClipboard)
+          } label: {
+            Image(systemName: "paperclip")
+              .font(.system(size: 16, weight: .medium))
+              .foregroundStyle(Color.secondary)
+              .frame(width: 34, height: 34)
+          }
+          .padding(.leading, 6)
+          .padding(.bottom, 5)
+          .accessibilityLabel("添加附件")
+          .accessibilityIdentifier("agent-chat-add-attachment")
+          .disabled(model.attachmentQueue.items.count >= ComposerAttachmentQueue.limit)
+        }
+
         MultiLineComposerField(
           text: $model.composer.draft,
           placeholder: "给这个 Agent 发消息",
@@ -237,7 +306,7 @@ struct AgentChatScreen: View {
           autocapitalization: .none,
           autocorrection: .no
         )
-        .padding(.leading, 14)
+        .padding(.leading, model.capabilities.attachments ? 4 : 14)
         .padding(.trailing, 4)
         .padding(.vertical, 10)
         .accessibilityIdentifier("agent-chat-composer")
@@ -271,6 +340,85 @@ struct AgentChatScreen: View {
     .padding(.top, 4)
     .padding(.bottom, 8)
     .animation(.easeOut(duration: 0.18), value: statusPillText != nil)
+  }
+
+  private func chatAttachmentChip(_ item: ComposerAttachmentQueue.Item) -> some View {
+    HStack(spacing: 8) {
+      if let data = item.thumbnailData ?? (item.isImage ? item.prepared?.data : nil),
+        let uiImage = UIImage(data: data)
+      {
+        ZStack {
+          Image(uiImage: uiImage)
+            .resizable()
+            .scaledToFill()
+            .frame(width: 34, height: 34)
+            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+          if item.state.busy {
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+              .fill(Color.black.opacity(0.45))
+              .frame(width: 34, height: 34)
+            ProgressView().controlSize(.mini).tint(.white)
+          } else if item.isVideo {
+            Image(systemName: "play.fill")
+              .font(.system(size: 10, weight: .bold))
+              .foregroundStyle(.white)
+              .padding(4)
+              .background(Color.black.opacity(0.58), in: Circle())
+          }
+        }
+      } else if item.state.busy {
+        ProgressView().controlSize(.mini).frame(width: 24, height: 24)
+      } else {
+        Image(systemName: item.isVideo ? "video" : (item.isImage ? "photo" : "doc"))
+          .font(.subheadline)
+          .foregroundStyle(.secondary)
+          .frame(width: 24, height: 24)
+      }
+
+      VStack(alignment: .leading, spacing: 2) {
+        Text(item.name)
+          .font(.caption.weight(.medium))
+          .foregroundStyle(.primary)
+          .lineLimit(1)
+        HStack(spacing: 4) {
+          if item.isVideo, let seconds = item.durationSeconds {
+            Text(AttachmentPreparation.formatDuration(seconds))
+              .font(.caption2.monospacedDigit())
+              .foregroundStyle(.secondary)
+          }
+          Text(item.state.label)
+            .font(.caption2)
+            .foregroundStyle(.secondary)
+            .lineLimit(1)
+        }
+      }
+      .frame(maxWidth: 168, alignment: .leading)
+
+      if item.canRetry {
+        Button {
+          model.retryAttachment(item.id)
+        } label: {
+          Image(systemName: "arrow.clockwise")
+            .font(.caption.weight(.semibold))
+            .frame(width: 28, height: 28)
+        }
+        .accessibilityLabel("重新上传 \(item.name)")
+      }
+
+      Button {
+        model.removeAttachment(item.id)
+      } label: {
+        Image(systemName: "xmark.circle.fill")
+          .font(.system(size: 16))
+          .foregroundStyle(.secondary)
+          .frame(width: 28, height: 28)
+      }
+      .accessibilityLabel("移除 \(item.name)")
+    }
+    .padding(.leading, 8)
+    .padding(.trailing, 4)
+    .padding(.vertical, 6)
+    .modifier(AgentChatGlassSurfaceModifier(cornerRadius: 14, isDark: isDark))
   }
 }
 

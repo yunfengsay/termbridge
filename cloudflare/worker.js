@@ -6419,7 +6419,10 @@ var VoiceUsageSummarySchema = z.object({
 var BrainImageAssetSchema = z.object({
   assetId: z.string().min(1).max(128),
   name: z.string().min(1).max(160),
-  mime: z.string().startsWith("image/").max(128),
+  mime: z.string().max(128).refine(
+    (value) => value.startsWith("image/") || value.startsWith("video/"),
+    { message: "mime must start with image/ or video/" }
+  ),
   size: z.number().int().positive().max(40 * 1024 * 1024),
   sha256: z.string().regex(/^[a-f0-9]{64}$/)
 });
@@ -7316,13 +7319,21 @@ var ControlMessageSchema = z.discriminatedUnion("t", [
     sid: z.number().int().min(0).max(65535),
     revision: z.number().int().nonnegative().optional()
   }),
-  // A native client can receive/convert an image, then place it on the host so
-  // the terminal agent gets a local path instead of raw image bytes in its TTY.
+  // A native client can receive/convert an image, video, or file, then place it on the host so
+  // the terminal agent gets a local path instead of raw media bytes in its TTY.
   z.object({
     t: z.literal("session_upload"),
     id: z.string(),
     sessionId: z.string(),
-    mime: z.enum(["image/jpeg", "image/png", "image/webp", "application/octet-stream"]),
+    mime: z.enum([
+      "image/jpeg",
+      "image/png",
+      "image/webp",
+      "video/mp4",
+      "video/quicktime",
+      "video/webm",
+      "application/octet-stream"
+    ]),
     fileName: z.string().max(255).optional(),
     data: z.instanceof(Uint8Array)
   }),

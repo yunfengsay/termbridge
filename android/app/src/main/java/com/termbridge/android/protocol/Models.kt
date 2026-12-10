@@ -36,9 +36,11 @@ object CompletionReviewProtocol {
     }
 }
 
-// session_upload additionally accepts application/octet-stream and optional
-// fileName (<=255 chars). Generic control maps preserve these desktop fields;
-// Android image uploads are unchanged. Host retains only a safe extension.
+// session_upload additionally accepts video/mp4, video/quicktime, video/webm (<=24 MiB),
+// application/octet-stream (<=4 MiB), and optional fileName (<=255 chars). Generic control
+// maps preserve these fields; Android image uploads are unchanged. Host validates media
+// container signatures and retains only a safe extension.
+// BrainImageAsset.mime also permits video/* for phone-selected screen recordings/videos.
 // AgentChat capabilities.fileAttachments is optional (missing means false).
 
 // peer_register also carries desktop CLI/Mac App peers (peer.desktop/peer.exec/peer.fs).

@@ -236,9 +236,24 @@ struct ShareExtensionView: View {
                     .scaledToFill()
                     .frame(width: 52, height: 52)
                     .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                } else if item.isVideo, let thumbData = model.fileThumbnails[item.relativePath],
+                  let image = UIImage(data: thumbData)
+                {
+                  ZStack {
+                    Image(uiImage: image)
+                      .resizable()
+                      .scaledToFill()
+                      .frame(width: 52, height: 52)
+                      .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    Image(systemName: "play.fill")
+                      .font(.system(size: 12, weight: .bold))
+                      .foregroundStyle(.white)
+                      .padding(5)
+                      .background(Color.black.opacity(0.58), in: Circle())
+                  }
                 } else {
                   HStack(spacing: 6) {
-                    Image(systemName: item.isImage ? "photo" : "doc")
+                    Image(systemName: item.isVideo ? "video" : (item.isImage ? "photo" : "doc"))
                       .font(.caption)
                       .foregroundStyle(.secondary)
                     Text(item.fileName)

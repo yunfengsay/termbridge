@@ -65,6 +65,10 @@ struct SharedFileItem: Identifiable, Codable, Equatable, Hashable, Sendable {
   let isImage: Bool
   let byteCount: Int64
 
+  var isVideo: Bool {
+    mimeType.lowercased().hasPrefix("video/")
+  }
+
   init(
     id: UUID = UUID(),
     fileName: String,
@@ -205,7 +209,9 @@ struct SharedIncomingPayload: Identifiable, Codable, Equatable, Sendable {
   }
 
   var hasImages: Bool { files.contains(where: \.isImage) }
+  var hasVideos: Bool { files.contains(where: \.isVideo) }
   var hasNonImageFiles: Bool { files.contains { !$0.isImage } }
+  var hasNonMediaFiles: Bool { files.contains { !$0.isImage && !$0.isVideo } }
 
   var resolvedFileURLs: [URL] {
     guard let baseDirectoryPath else { return [] }
@@ -217,6 +223,12 @@ struct SharedIncomingPayload: Identifiable, Codable, Equatable, Sendable {
     guard let baseDirectoryPath else { return [] }
     let base = URL(fileURLWithPath: baseDirectoryPath, isDirectory: true)
     return files.filter(\.isImage).map { base.appendingPathComponent($0.relativePath) }
+  }
+
+  var resolvedMediaFileURLs: [URL] {
+    guard let baseDirectoryPath else { return [] }
+    let base = URL(fileURLWithPath: baseDirectoryPath, isDirectory: true)
+    return files.filter { $0.isImage || $0.isVideo }.map { base.appendingPathComponent($0.relativePath) }
   }
 
   /// Merges raw shared plain text alongside already-captured URLs:
@@ -260,11 +272,12 @@ struct SharedIncomingPayload: Identifiable, Codable, Equatable, Sendable {
     return (cleaned, links)
   }
 
-  /// Composes a Global conversation message from user draft + attached link cards + images.
+  /// Composes a Global conversation message from user draft + attached link cards + images/videos.
   static func composeGlobalMessage(
     draft: String,
     links: [SharedLinkCard],
-    hasImages: Bool
+    hasImages: Bool,
+    hasVideos: Bool = false
   ) -> String {
     let cleanDraft = draft.trimmingCharacters(in: .whitespacesAndNewlines)
     let linkBlocks = links.map(\.formattedBlock).filter { !$0.isEmpty }
@@ -272,7 +285,9 @@ struct SharedIncomingPayload: Identifiable, Codable, Equatable, Sendable {
     if !cleanDraft.isEmpty { parts.append(cleanDraft) }
     if !linkBlocks.isEmpty { parts.append(linkBlocks.joined(separator: "\n\n")) }
     let combined = parts.joined(separator: "\n\n")
-    if combined.isEmpty && hasImages {
+    if combined.isEmpty && (hasImages || hasVideos) {
+      if hasVideos && hasImages { return "请帮我看看附上的图片和视频。" }
+      if hasVideos { return "请帮我看看附上的视频。" }
       return "请帮我看看附上的图片。"
     }
     return combined

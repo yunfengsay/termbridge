@@ -21,7 +21,8 @@ final class IOSSelectedAssetStore: @unchecked Sendable {
   static let shared = IOSSelectedAssetStore()
   static let maxItems = 20
   static let maxAssetBytes = 8 * 1024 * 1024
-  static let maxBatchBytes = 40 * 1024 * 1024
+  static let maxVideoAssetBytes = 24 * 1024 * 1024
+  static let maxBatchBytes = 64 * 1024 * 1024
   static let defaultReadBytes = 64 * 1024
   static let maxReadBytes = 96 * 1024
   static let retentionSeconds: TimeInterval = 30 * 60
@@ -36,6 +37,7 @@ final class IOSSelectedAssetStore: @unchecked Sendable {
     case invalidID
     case emptySelection
     case imageTooLarge
+    case videoTooLarge
     case batchTooLarge
     case unsupportedType
     case notFound
@@ -45,12 +47,13 @@ final class IOSSelectedAssetStore: @unchecked Sendable {
     var errorDescription: String? {
       switch self {
       case .invalidID: return "无效的附件标识"
-      case .emptySelection: return "未选择任何图片"
+      case .emptySelection: return "未选择任何图片或视频"
       case .imageTooLarge: return "单张图片不能超过 8 MB"
-      case .batchTooLarge: return "所选图片总大小超过 40 MB"
-      case .unsupportedType: return "仅支持 JPEG、PNG 或 WebP 图片"
-      case .notFound: return "所选图片已过期或不存在"
-      case .outOfRange: return "图片读取偏移超出范围"
+      case .videoTooLarge: return "单个视频不能超过 24 MB"
+      case .batchTooLarge: return "所选媒体总大小超过 64 MB"
+      case .unsupportedType: return "仅支持图片（JPEG / PNG / WebP）或视频（MP4 / MOV / WebM）"
+      case .notFound: return "所选附件已过期或不存在"
+      case .outOfRange: return "附件读取偏移超出范围"
       case .missingCryptoParams: return "缺少加密传输参数"
       }
     }
@@ -89,9 +92,11 @@ final class IOSSelectedAssetStore: @unchecked Sendable {
       do {
         for input in bounded {
           let mime = Self.normalizeMime(input.mime)
-          guard Self.allowedImageMimes.contains(mime) else { throw StoreError.unsupportedType }
-          guard !input.data.isEmpty, input.data.count <= Self.maxAssetBytes else {
-            throw StoreError.imageTooLarge
+          let isVideo = Self.allowedVideoMimes.contains(mime)
+          guard Self.allowedImageMimes.contains(mime) || isVideo else { throw StoreError.unsupportedType }
+          let maxBytes = isVideo ? Self.maxVideoAssetBytes : Self.maxAssetBytes
+          guard !input.data.isEmpty, input.data.count <= maxBytes else {
+            throw isVideo ? StoreError.videoTooLarge : StoreError.imageTooLarge
           }
           totalBytes += input.data.count
           guard totalBytes <= Self.maxBatchBytes else { throw StoreError.batchTooLarge }
@@ -215,10 +220,13 @@ final class IOSSelectedAssetStore: @unchecked Sendable {
   }
 
   private static let allowedImageMimes: Set<String> = ["image/jpeg", "image/png", "image/webp"]
+  private static let allowedVideoMimes: Set<String> = ["video/mp4", "video/quicktime", "video/webm"]
 
   private static func normalizeMime(_ mime: String) -> String {
     let lowered = mime.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-    return lowered == "image/jpg" ? "image/jpeg" : lowered
+    if lowered == "image/jpg" { return "image/jpeg" }
+    if lowered == "video/x-m4v" { return "video/mp4" }
+    return lowered
   }
 
   private static func sanitizeName(_ raw: String, fallbackMime: String) -> String {
@@ -229,8 +237,14 @@ final class IOSSelectedAssetStore: @unchecked Sendable {
     if !cleaned.isEmpty {
       return String(cleaned.prefix(160))
     }
-    let ext = fallbackMime == "image/png" ? "png" : fallbackMime == "image/webp" ? "webp" : "jpg"
-    return "image.\(ext)"
+    switch fallbackMime {
+    case "image/png": return "image.png"
+    case "image/webp": return "image.webp"
+    case "video/mp4": return "video.mp4"
+    case "video/quicktime": return "video.mov"
+    case "video/webm": return "video.webm"
+    default: return "image.jpg"
+    }
   }
 
   static func isSafeID(_ value: String) -> Bool {

@@ -11,7 +11,8 @@ import UniformTypeIdentifiers
 final class ShareViewController: UIViewController {
   private static let maxFileCount = 6
   private static let maxSingleFileBytes = 8 * 1024 * 1024
-  private static let maxTotalBlobBytes = 12 * 1024 * 1024
+  private static let maxSingleVideoBytes = AttachmentPreparation.maximumVideoBytes
+  private static let maxTotalBlobBytes = 32 * 1024 * 1024
   private static let maxImageDimension = 1920
 
   private let model = ShareExtensionModel()
@@ -73,6 +74,7 @@ final class ShareViewController: UIViewController {
     var rawTexts: [String] = []
     var files: [SharedFileItem] = []
     var fileBlobs: [String: Data] = [:]
+    var fileThumbnails: [String: Data] = [:]
     var totalBlobBytes = 0
 
     for item in items {
@@ -81,17 +83,44 @@ final class ShareViewController: UIViewController {
       )
       let providers = item.attachments ?? []
       for provider in providers {
-        if provider.hasItemConformingToTypeIdentifier(UTType.image.identifier),
+        let conformsImage = provider.hasItemConformingToTypeIdentifier(UTType.image.identifier)
+        let conformsMovie = provider.hasItemConformingToTypeIdentifier(UTType.movie.identifier)
+
+        if conformsImage,
           files.count < Self.maxFileCount
         {
           if let extracted = await Self.extractFileBlob(
             from: provider,
             typeIdentifier: UTType.image.identifier,
             isImage: true,
+            isVideo: false,
             index: files.count
           ), totalBlobBytes + extracted.data.count <= Self.maxTotalBlobBytes {
             files.append(extracted.item)
             fileBlobs[extracted.item.relativePath] = extracted.data
+            if let thumb = extracted.thumbnailData {
+              fileThumbnails[extracted.item.relativePath] = thumb
+            }
+            totalBlobBytes += extracted.data.count
+            continue
+          }
+        }
+
+        if conformsMovie,
+          files.count < Self.maxFileCount
+        {
+          if let extracted = await Self.extractFileBlob(
+            from: provider,
+            typeIdentifier: UTType.movie.identifier,
+            isImage: false,
+            isVideo: true,
+            index: files.count
+          ), totalBlobBytes + extracted.data.count <= Self.maxTotalBlobBytes {
+            files.append(extracted.item)
+            fileBlobs[extracted.item.relativePath] = extracted.data
+            if let thumb = extracted.thumbnailData {
+              fileThumbnails[extracted.item.relativePath] = thumb
+            }
             totalBlobBytes += extracted.data.count
             continue
           }
@@ -104,10 +133,14 @@ final class ShareViewController: UIViewController {
             from: provider,
             typeIdentifier: UTType.fileURL.identifier,
             isImage: false,
+            isVideo: false,
             index: files.count
           ), totalBlobBytes + extracted.data.count <= Self.maxTotalBlobBytes {
             files.append(extracted.item)
             fileBlobs[extracted.item.relativePath] = extracted.data
+            if let thumb = extracted.thumbnailData {
+              fileThumbnails[extracted.item.relativePath] = thumb
+            }
             totalBlobBytes += extracted.data.count
             continue
           }
@@ -138,10 +171,14 @@ final class ShareViewController: UIViewController {
             from: provider,
             typeIdentifier: UTType.item.identifier,
             isImage: false,
+            isVideo: false,
             index: files.count
           ), totalBlobBytes + extracted.data.count <= Self.maxTotalBlobBytes {
             files.append(extracted.item)
             fileBlobs[extracted.item.relativePath] = extracted.data
+            if let thumb = extracted.thumbnailData {
+              fileThumbnails[extracted.item.relativePath] = thumb
+            }
             totalBlobBytes += extracted.data.count
           }
         }
@@ -164,7 +201,11 @@ final class ShareViewController: UIViewController {
       links: merged.links,
       files: files
     )
-    model.finishExtraction(payload: payload.isEmpty ? nil : payload, fileBlobs: fileBlobs)
+    model.finishExtraction(
+      payload: payload.isEmpty ? nil : payload,
+      fileBlobs: fileBlobs,
+      fileThumbnails: fileThumbnails
+    )
   }
 
   /// Best-effort handoff to containing app when staging requires editing in main app.
@@ -246,18 +287,21 @@ final class ShareViewController: UIViewController {
   private struct ExtractedBlob {
     let item: SharedFileItem
     let data: Data
+    let thumbnailData: Data?
   }
 
   private static func extractFileBlob(
     from provider: NSItemProvider,
     typeIdentifier: String,
     isImage: Bool,
+    isVideo: Bool,
     index: Int
   ) async -> ExtractedBlob? {
     if let blob = await readViaFileRepresentation(
       provider: provider,
       typeIdentifier: typeIdentifier,
       hintIsImage: isImage,
+      hintIsVideo: isVideo,
       index: index
     ) {
       return blob
@@ -270,61 +314,95 @@ final class ShareViewController: UIViewController {
     provider: NSItemProvider,
     typeIdentifier: String,
     hintIsImage: Bool,
+    hintIsVideo: Bool,
     index: Int
   ) async -> ExtractedBlob? {
-    await withCheckedContinuation { continuation in
+    let copiedFile: (url: URL, tempDir: URL)? = await withCheckedContinuation { continuation in
       provider.loadFileRepresentation(forTypeIdentifier: typeIdentifier) { sourceURL, _ in
         guard let sourceURL else {
           continuation.resume(returning: nil)
           return
         }
-        let ext = sourceURL.pathExtension
-        let utType = UTType(filenameExtension: ext) ?? UTType(typeIdentifier)
-        let detectedImage = hintIsImage || (utType?.conforms(to: .image) == true)
-
-        if detectedImage, let jpeg = downsampleImageToJPEG(url: sourceURL) {
-          let base = sourceURL.deletingPathExtension().lastPathComponent
-          let safeBase = sanitizeFileName(
-            base.isEmpty ? "shared-image-\(index + 1)" : base,
-            fallbackExtension: "jpg"
-          )
-          let name = safeBase.lowercased().hasSuffix(".jpg") ? safeBase : "\(safeBase).jpg"
-          let item = SharedFileItem(
-            fileName: name,
-            relativePath: "files/\(index + 1)-\(name)",
-            mimeType: "image/jpeg",
-            isImage: true,
-            byteCount: Int64(jpeg.count)
-          )
-          continuation.resume(returning: ExtractedBlob(item: item, data: jpeg))
-          return
-        }
-
-        let mime = utType?.preferredMIMEType ?? (detectedImage ? "image/jpeg" : "application/octet-stream")
-        let fallbackExt = utType?.preferredFilenameExtension ?? (detectedImage ? "jpg" : "bin")
-        let rawName = sourceURL.lastPathComponent.isEmpty
-          ? "shared-\(index + 1).\(fallbackExt)"
-          : sourceURL.lastPathComponent
-        let safeName = sanitizeFileName(rawName, fallbackExtension: fallbackExt)
-
-        guard let attrs = try? FileManager.default.attributesOfItem(atPath: sourceURL.path),
-          let size = (attrs[.size] as? NSNumber)?.intValue,
-          size > 0, size <= Self.maxSingleFileBytes,
-          let data = try? Data(contentsOf: sourceURL)
-        else {
+        let tempDir = FileManager.default.temporaryDirectory
+          .appendingPathComponent("termbridge-share-\(UUID().uuidString.lowercased())", isDirectory: true)
+        do {
+          try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+          let fallbackName = sourceURL.lastPathComponent.isEmpty
+            ? "shared-\(index + 1)"
+            : sourceURL.lastPathComponent
+          let targetURL = tempDir.appendingPathComponent(fallbackName)
+          try FileManager.default.copyItem(at: sourceURL, to: targetURL)
+          continuation.resume(returning: (targetURL, tempDir))
+        } catch {
+          try? FileManager.default.removeItem(at: tempDir)
           continuation.resume(returning: nil)
-          return
         }
-        let item = SharedFileItem(
-          fileName: safeName,
-          relativePath: "files/\(index + 1)-\(safeName)",
-          mimeType: mime,
-          isImage: detectedImage,
-          byteCount: Int64(data.count)
-        )
-        continuation.resume(returning: ExtractedBlob(item: item, data: data))
       }
     }
+    guard let copiedFile else { return nil }
+    defer { try? FileManager.default.removeItem(at: copiedFile.tempDir) }
+
+    let sourceURL = copiedFile.url
+    let ext = sourceURL.pathExtension
+    let utType = UTType(filenameExtension: ext) ?? UTType(typeIdentifier)
+    let detectedImage = hintIsImage || (utType?.conforms(to: .image) == true)
+    let detectedVideo = !detectedImage
+      && (hintIsVideo || AttachmentPreparation.isVideoURL(sourceURL, contentType: utType))
+
+    if detectedImage, let jpeg = downsampleImageToJPEG(url: sourceURL) {
+      let base = sourceURL.deletingPathExtension().lastPathComponent
+      let safeBase = sanitizeFileName(
+        base.isEmpty ? "shared-image-\(index + 1)" : base,
+        fallbackExtension: "jpg"
+      )
+      let name = safeBase.lowercased().hasSuffix(".jpg") ? safeBase : "\(safeBase).jpg"
+      let item = SharedFileItem(
+        fileName: name,
+        relativePath: "files/\(index + 1)-\(name)",
+        mimeType: "image/jpeg",
+        isImage: true,
+        byteCount: Int64(jpeg.count)
+      )
+      return ExtractedBlob(item: item, data: jpeg, thumbnailData: nil)
+    }
+
+    if detectedVideo, let prepared = try? await AttachmentPreparation.prepareVideo(sourceURL),
+      prepared.data.count <= Self.maxSingleVideoBytes
+    {
+      let fallbackExt = prepared.mime == "video/quicktime" ? "mov" : (prepared.mime == "video/webm" ? "webm" : "mp4")
+      let safeName = sanitizeFileName(prepared.name, fallbackExtension: fallbackExt)
+      let item = SharedFileItem(
+        fileName: safeName,
+        relativePath: "files/\(index + 1)-\(safeName)",
+        mimeType: prepared.mime,
+        isImage: false,
+        byteCount: Int64(prepared.data.count)
+      )
+      return ExtractedBlob(item: item, data: prepared.data, thumbnailData: prepared.thumbnailData)
+    }
+
+    let mime = utType?.preferredMIMEType ?? (detectedImage ? "image/jpeg" : "application/octet-stream")
+    let fallbackExt = utType?.preferredFilenameExtension ?? (detectedImage ? "jpg" : "bin")
+    let rawName = sourceURL.lastPathComponent.isEmpty
+      ? "shared-\(index + 1).\(fallbackExt)"
+      : sourceURL.lastPathComponent
+    let safeName = sanitizeFileName(rawName, fallbackExtension: fallbackExt)
+
+    guard let attrs = try? FileManager.default.attributesOfItem(atPath: sourceURL.path),
+      let size = (attrs[.size] as? NSNumber)?.intValue,
+      size > 0, size <= Self.maxSingleFileBytes,
+      let data = try? Data(contentsOf: sourceURL)
+    else {
+      return nil
+    }
+    let item = SharedFileItem(
+      fileName: safeName,
+      relativePath: "files/\(index + 1)-\(safeName)",
+      mimeType: mime,
+      isImage: detectedImage,
+      byteCount: Int64(data.count)
+    )
+    return ExtractedBlob(item: item, data: data, thumbnailData: nil)
   }
 
   private static func readViaImageItem(
@@ -359,7 +437,7 @@ final class ShareViewController: UIViewController {
           isImage: true,
           byteCount: Int64(data.count)
         )
-        continuation.resume(returning: ExtractedBlob(item: saved, data: data))
+        continuation.resume(returning: ExtractedBlob(item: saved, data: data, thumbnailData: nil))
       }
     }
   }

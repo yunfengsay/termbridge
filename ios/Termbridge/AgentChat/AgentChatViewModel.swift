@@ -1,5 +1,9 @@
 import Combine
 import Foundation
+import PhotosUI
+import SwiftUI
+import UIKit
+import UniformTypeIdentifiers
 
 final class AgentChatViewModel: ObservableObject {
   @Published private(set) var status = "正在连接…"
@@ -10,6 +14,8 @@ final class AgentChatViewModel: ObservableObject {
     didSet { Self.composers[cacheKey] = composer }
   }
   @Published private(set) var sharedLinks: [SharedLinkCard] = []
+  @Published private(set) var attachmentQueue = ComposerAttachmentQueue()
+  @Published var attachmentError: String?
   let web = AgentChatWebController()
   let conversationID: String
   var onUnavailable: ((String) -> Void)?
@@ -29,6 +35,8 @@ final class AgentChatViewModel: ObservableObject {
   private var receiptTimeout: DispatchWorkItem?
   private var earlierTimeout: DispatchWorkItem?
   private var reconnectWork: DispatchWorkItem?
+  private var uploadTimeout: DispatchWorkItem?
+  private var attachmentTasks: [UUID: Task<Void, Never>] = [:]
   private var snapshot: ControlMessage?
   private var pendingSurface: [ControlMessage] = []
   @Published private var surfaceReady = false
@@ -48,17 +56,23 @@ final class AgentChatViewModel: ObservableObject {
     web.onReset = { [weak self] in self?.surfaceWasReset() }
   }
 
+  deinit {
+    attachmentTasks.values.forEach { $0.cancel() }
+    uploadTimeout?.cancel()
+  }
+
   var outgoingText: String {
-    SharedIncomingPayload.composeGlobalMessage(
+    ComposerPayload.build(
       draft: composer.draft,
       links: sharedLinks,
-      hasImages: false
+      references: attachmentQueue.references
     )
   }
 
   var canSend: Bool {
     connected && subscription.active && surfaceReady && snapshot != nil
       && unavailable == nil && capabilities.send && !composer.pending
+      && attachmentQueue.allReady
       && !outgoingText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
       && outgoingText.utf16.count <= 16_000
   }
@@ -114,6 +128,7 @@ final class AgentChatViewModel: ObservableObject {
 
   private func disconnect() {
     connectionTimeout?.cancel(); reconnectWork?.cancel(); receiptTimeout?.cancel(); earlierTimeout?.cancel()
+    interruptUploads()
     composer.loseConfirmation("连接或视图已关闭，无法继续确认；请检查终端")
     if subscription.active {
       client?.sendControl(["t": .string(AgentChatProtocol.unsubscribe), "conversationId": .string(conversationID)])
@@ -135,6 +150,7 @@ final class AgentChatViewModel: ObservableObject {
     snapshot = nil
     pendingSurface.removeAll()
     earlierRequestID = nil; earlierTimeout?.cancel()
+    interruptUploads()
     capabilities = AgentChatCapabilities(map: nil)
     awaitingSnapshot = false
     guard subscription.active else { return }
@@ -194,6 +210,152 @@ final class AgentChatViewModel: ObservableObject {
     sharedLinks.removeAll { $0.id == id }
   }
 
+  func addFiles(_ urls: [URL]) {
+    guard capabilities.attachments else {
+      attachmentError = "当前 Host 暂不支持在对话视图发送附件"
+      return
+    }
+    let allowsNonImages = capabilities.fileAttachments
+    for url in urls {
+      let isVideo = AttachmentPreparation.isVideoURL(url)
+      prepareAttachment(name: url.lastPathComponent, isVideo: isVideo) {
+        let prepared = try await TerminalAttachmentReader.shared.read(url)
+        if !prepared.isImage && !allowsNonImages {
+          throw AttachmentPreparation.Failure.image
+        }
+        return prepared
+      }
+    }
+  }
+
+  func addPhotos(_ photos: [PhotosPickerItem]) {
+    guard capabilities.attachments else {
+      attachmentError = "当前 Host 暂不支持在对话视图发送附件"
+      return
+    }
+    let allowsVideos = capabilities.fileAttachments
+    for photo in photos {
+      let isVideo = photo.isVideoSelectionHint
+      prepareAttachment(name: isVideo ? "视频" : "照片", isVideo: isVideo) {
+        guard let transfer = try await photo.loadTransferable(type: TerminalMediaTransfer.self) else {
+          throw isVideo ? AttachmentPreparation.Failure.video : AttachmentPreparation.Failure.image
+        }
+        if transfer.attachment.isVideo && !allowsVideos {
+          throw AttachmentPreparation.Failure.video
+        }
+        return transfer.attachment
+      }
+    }
+  }
+
+  func pasteClipboard() {
+    if capabilities.attachments, UIPasteboard.general.hasImages,
+      let type = UIPasteboard.general.types.first(where: { UTType($0)?.conforms(to: .image) == true }),
+      let data = UIPasteboard.general.data(forPasteboardType: type)
+    {
+      prepareAttachment(name: "粘贴的图片") {
+        try await TerminalAttachmentReader.shared.imageData(data)
+      }
+      return
+    }
+    if let text = UIPasteboard.general.string, !text.isEmpty {
+      let existing = composer.draft
+      composer.draft = existing.isEmpty ? text : "\(existing)\(text)"
+    }
+  }
+
+  func removeAttachment(_ id: UUID) {
+    attachmentTasks.removeValue(forKey: id)?.cancel()
+    if let item = attachmentQueue.items.first(where: { $0.id == id }),
+      case .uploading = item.state
+    {
+      uploadTimeout?.cancel()
+      uploadTimeout = nil
+    }
+    attachmentQueue.remove(id)
+    flushAttachments()
+  }
+
+  func retryAttachment(_ id: UUID) {
+    attachmentQueue.retry(id)
+    flushAttachments()
+  }
+
+  private func prepareAttachment(
+    name: String,
+    isVideo: Bool = false,
+    work: @escaping () async throws -> PreparedAttachment
+  ) {
+    guard let id = attachmentQueue.add(name: name, isVideo: isVideo) else {
+      attachmentError = "每条消息最多添加 6 个附件"
+      return
+    }
+    attachmentTasks[id] = Task { @MainActor [weak self] in
+      let result: Result<PreparedAttachment, Error>
+      do { result = .success(try await work()) }
+      catch { result = .failure(error) }
+      guard !Task.isCancelled, let self else { return }
+      self.attachmentTasks.removeValue(forKey: id)
+      self.attachmentQueue.prepared(id, result: result)
+      self.flushAttachments()
+    }
+  }
+
+  private func interruptUploads() {
+    uploadTimeout?.cancel()
+    uploadTimeout = nil
+    attachmentQueue.interrupt()
+  }
+
+  private func flushAttachments() {
+    guard started, connected, subscription.active, snapshot != nil, capabilities.attachments,
+      let client,
+      let item = attachmentQueue.next(session: conversationID),
+      let prepared = item.prepared,
+      case .uploading(let request, _) = item.state
+    else { return }
+    guard client.sendControl([
+      "t": .string("session_upload"),
+      "id": .string(request),
+      "sessionId": .string(conversationID),
+      "mime": .string(prepared.mime),
+      "fileName": .string(prepared.name),
+      "data": .binary(prepared.data),
+    ]) else {
+      attachmentQueue.finish(request: request, session: conversationID, path: nil, error: "连接未就绪，请重试")
+      return
+    }
+    let work = DispatchWorkItem { [weak self, weak client] in
+      guard let self, self.client === client else { return }
+      self.attachmentQueue.finish(
+        request: request,
+        session: self.conversationID,
+        path: nil,
+        error: "上传超时，结果未确认；可重新上传"
+      )
+      self.uploadTimeout = nil
+      self.flushAttachments()
+    }
+    uploadTimeout = work
+    let timeoutSeconds: TimeInterval = prepared.isVideo ? 90 : 45
+    DispatchQueue.main.asyncAfter(deadline: .now() + timeoutSeconds, execute: work)
+  }
+
+  private func handleUploadResult(_ message: ControlMessage) {
+    guard message.string("sessionId") == conversationID,
+      let request = message.string("id"),
+      attachmentQueue.finish(
+        request: request,
+        session: conversationID,
+        path: message.string("path"),
+        error: message.string("error")
+      )
+    else { return }
+    uploadTimeout?.cancel()
+    uploadTimeout = nil
+    flushAttachments()
+  }
+
   @MainActor
   func consumeStagedShares() {
     let pending = ShareHandoffStore.shared.peekForSession(conversationID)
@@ -213,9 +375,10 @@ final class AgentChatViewModel: ObservableObject {
 
   func send() {
     guard canSend, let client else { return }
-    if !sharedLinks.isEmpty {
+    if !sharedLinks.isEmpty || !attachmentQueue.items.isEmpty {
       composer.draft = outgoingText
       sharedLinks = []
+      attachmentQueue.clear()
     }
     let requestID = UUID().uuidString
     composer.begin(requestID: requestID, generation: subscription.generation)
@@ -313,6 +476,8 @@ final class AgentChatViewModel: ObservableObject {
       status = message.string("status") == "working" ? "Agent 正在处理" : "可以继续对话"
       if message.string("status") == "unavailable" {
         setUnavailable(message.string("error") ?? capabilities.degraded ?? "对话模式不可用")
+      } else {
+        flushAttachments()
       }
       if surfaceReady {
         web.receive(agentChatSurfaceMessage(message, op: message.type == AgentChatProtocol.snapshot ? "snapshot" : "append"))
@@ -333,6 +498,8 @@ final class AgentChatViewModel: ObservableObject {
       guard subscription.accepts(message), let receipt = AgentChatDelivery(map: message.fields),
         composer.apply(receipt) else { return }
       if !composer.pending { receiptTimeout?.cancel() }
+    case "session_upload_result":
+      handleUploadResult(message)
     case "error":
       let requestID = message.string("requestId")
       if let requestID, requestID == earlierRequestID {
@@ -358,6 +525,7 @@ extension AgentChatViewModel: TermbridgeClientListener {
     case .connected: break
     case .disconnected, .failed:
       connected = false
+      interruptUploads()
       composer.loseConfirmation("连接中断，无法继续确认；请检查终端")
       connectionTimeout?.cancel()
       subscription.end()

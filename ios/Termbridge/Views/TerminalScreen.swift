@@ -111,7 +111,7 @@ struct TerminalScreen: View {
     }
     .photosPicker(isPresented: $showsPhotos, selection: $photos,
       maxSelectionCount: max(1, ComposerAttachmentQueue.limit - model.attachmentQueue.items.count),
-      matching: .images)
+      matching: .any(of: [.images, .videos]))
     .onChange(of: photos) { _, selected in
       guard !selected.isEmpty else { return }
       model.addPhotos(selected)
@@ -153,7 +153,7 @@ struct TerminalScreen: View {
   private var composer: some View {
     HStack(spacing: 9) {
       Menu {
-        Button("照片", systemImage: "photo") { showsPhotos = true }
+        Button("照片与视频", systemImage: "photo.on.rectangle.angled") { showsPhotos = true }
         Button("文件", systemImage: "doc") { showsFiles = true }
         Button("粘贴", systemImage: "doc.on.clipboard", action: model.pasteClipboard)
       } label: {
@@ -208,13 +208,12 @@ struct TerminalScreen: View {
           }
           ForEach(model.attachmentQueue.items) { item in
             HStack(spacing: 8) {
-              if item.state.busy { ProgressView().controlSize(.small) }
-              else { Image(systemName: item.isImage ? "photo" : "doc") }
+              attachmentThumbnail(for: item)
               VStack(alignment: .leading, spacing: 3) {
                 Text(item.name).font(.caption.weight(.medium)).lineLimit(1)
                 Text(item.state.label).font(.caption2).foregroundStyle(.secondary).lineLimit(2)
               }
-              .frame(maxWidth: 220, alignment: .leading)
+              .frame(maxWidth: 200, alignment: .leading)
               if item.canRetry {
                 Button { model.retryAttachment(item.id) } label: {
                   Image(systemName: "arrow.clockwise").frame(width: 44, height: 44)
@@ -224,7 +223,7 @@ struct TerminalScreen: View {
                 Image(systemName: "xmark.circle.fill").frame(width: 44, height: 44)
               }.accessibilityLabel("移除 \(item.name)")
             }
-            .padding(.leading, 12)
+            .padding(.leading, 8)
             .padding(.trailing, 2)
             .padding(.vertical, 4)
             .background(.quaternary, in: RoundedRectangle(cornerRadius: 12))
@@ -235,6 +234,49 @@ struct TerminalScreen: View {
       }
       .accessibilityIdentifier("terminal-attachments")
       .background(Color(red: 0.075, green: 0.091, blue: 0.080))
+    }
+  }
+
+  @ViewBuilder
+  private func attachmentThumbnail(for item: ComposerAttachmentQueue.Item) -> some View {
+    if let data = item.thumbnailData ?? (item.isImage ? item.prepared?.data : nil),
+      let uiImage = UIImage(data: data)
+    {
+      ZStack {
+        Image(uiImage: uiImage)
+          .resizable()
+          .scaledToFill()
+          .frame(width: 38, height: 38)
+          .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+        if item.state.busy {
+          RoundedRectangle(cornerRadius: 8, style: .continuous)
+            .fill(Color.black.opacity(0.45))
+            .frame(width: 38, height: 38)
+          ProgressView().controlSize(.mini).tint(.white)
+        } else if item.isVideo {
+          Image(systemName: "play.fill")
+            .font(.system(size: 11, weight: .bold))
+            .foregroundStyle(.white)
+            .padding(5)
+            .background(Color.black.opacity(0.55), in: Circle())
+        }
+        if item.isVideo, let seconds = item.durationSeconds, !item.state.busy {
+          VStack {
+            Spacer()
+            Text(AttachmentPreparation.formatDuration(seconds))
+              .font(.system(size: 8.5, weight: .semibold, design: .rounded).monospacedDigit())
+              .foregroundStyle(.white)
+              .padding(.horizontal, 3)
+              .background(Color.black.opacity(0.65), in: RoundedRectangle(cornerRadius: 3))
+          }
+          .frame(width: 38, height: 36)
+        }
+      }
+    } else if item.state.busy {
+      ProgressView().controlSize(.small).frame(width: 28, height: 28)
+    } else {
+      Image(systemName: item.isVideo ? "video" : (item.isImage ? "photo" : "doc"))
+        .frame(width: 28, height: 28)
     }
   }
 
