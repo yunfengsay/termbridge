@@ -86,6 +86,32 @@ final class PhaseP0Tests: XCTestCase {
 
     let ordered = SessionInfo.prioritized([done, working, blocked])
     XCTAssertEqual(ordered.map(\.sessionID), [blocked.sessionID, working.sessionID, done.sessionID])
+
+    let viewedIdle = SessionInfo(
+      sessionID: "herdr:w3D:p1",
+      command: "codex",
+      cols: 80,
+      rows: 24,
+      createdAtMilliseconds: 100,
+      viewers: 1,
+      source: "herdr",
+      name: "风骨",
+      workspace: "风骨",
+      status: "unknown"
+    )
+    XCTAssertEqual(viewedIdle.statusTag, "空闲")
+    XCTAssertFalse(viewedIdle.isActiveOrAttention)
+    let stableOrder = SessionInfo.prioritized([viewedIdle, done, working])
+    XCTAssertEqual(stableOrder.map(\.sessionID), [working.sessionID, done.sessionID, viewedIdle.sessionID])
+
+    let plusSettings = ConnectionSettings(
+      relayURL: "wss://example.com",
+      hostID: "mac-1",
+      secret: "s",
+      tlsFingerprint: "",
+      hostName: "yunfeng的Mac+mini"
+    )
+    XCTAssertEqual(plusSettings.displayName, "yunfeng的Mac mini")
   }
 
   func testBrainTimelineChronologicalInterleavingAndToolCoalescing() {

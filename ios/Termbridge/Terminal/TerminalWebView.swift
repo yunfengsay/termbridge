@@ -73,7 +73,8 @@ final class TerminalController: NSObject, WKScriptMessageHandler, WKNavigationDe
   }
 
   func focus() {
-    webView?.evaluateJavaScript("window.Termbridge?.focus()")
+    // Intentionally a no-op: on iOS the native composer owns keyboard focus so
+    // WKWebView/xterm never steals first responder or summons the `^ v ✓` form bar.
   }
 
   func copySelection() {
@@ -214,6 +215,13 @@ final class TerminalController: NSObject, WKScriptMessageHandler, WKNavigationDe
   }
 }
 
+/// WKWebView subclass that never becomes first responder and strips UIKit's
+/// `^ v ✓` web form assistant bar so keyboard focus stays strictly in the native composer.
+private final class NonFocusingTerminalWebView: WKWebView {
+  override var canBecomeFirstResponder: Bool { false }
+  override var inputAccessoryView: UIView? { nil }
+}
+
 struct TerminalWebView: UIViewRepresentable {
   let controller: TerminalController
 
@@ -231,9 +239,9 @@ struct TerminalWebView: UIViewRepresentable {
     contentController.add(controller, name: "termbridge")
     configuration.userContentController = contentController
 
-    let webView = WKWebView(frame: .zero, configuration: configuration)
+    let webView = NonFocusingTerminalWebView(frame: .zero, configuration: configuration)
     webView.navigationDelegate = controller
-    webView.isOpaque = false
+    webView.isOpaque = true
     webView.backgroundColor = UIColor(red: 0.051, green: 0.063, blue: 0.055, alpha: 1)
     webView.scrollView.backgroundColor = webView.backgroundColor
     webView.scrollView.contentInsetAdjustmentBehavior = .never
@@ -270,5 +278,15 @@ struct TerminalWebView: UIViewRepresentable {
       onOpenLink: (url) => window.webkit.messageHandlers.termbridge.postMessage({type: 'openLink', url}),
       onOpenFile: (path) => window.webkit.messageHandlers.termbridge.postMessage({type: 'openFile', path})
     };
+    // Prevent xterm's hidden textarea from ever taking focus or triggering iOS form keyboards.
+    document.addEventListener('focusin', (event) => {
+      const target = event.target;
+      if (target && (target.tagName === 'TEXTAREA' || target.tagName === 'INPUT') && typeof target.blur === 'function') {
+        target.setAttribute('readonly', 'readonly');
+        target.setAttribute('inputmode', 'none');
+        target.setAttribute('tabindex', '-1');
+        target.blur();
+      }
+    }, true);
     """#
 }

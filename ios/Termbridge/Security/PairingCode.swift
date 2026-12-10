@@ -52,7 +52,7 @@ enum PairingCode {
     let relay = field("relay")
     let secret = field("secret")
     let hostID = field("host")
-    let hostName = field("name")
+    let hostName = field("name").replacingOccurrences(of: "+", with: " ")
     let tlsFingerprint = field("pin")
     let modeValue = field("mode")
     let mode = ConnectionMode(rawValue: modeValue)

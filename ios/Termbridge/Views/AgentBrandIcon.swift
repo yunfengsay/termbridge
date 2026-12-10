@@ -50,11 +50,11 @@ struct AgentBrandIcon: View {
       let isDark = colorScheme == .dark
       let bg =
         isDark
-        ? Color(red: 0xE9 / 255.0, green: 0xED / 255.0, blue: 0xEA / 255.0)
+        ? Color(red: 0xD4 / 255.0, green: 0xDA / 255.0, blue: 0xD6 / 255.0)
         : Color(red: 0x22 / 255.0, green: 0x26 / 255.0, blue: 0x22 / 255.0)
       let fg =
         isDark
-        ? Color(red: 0x17 / 255.0, green: 0x1A / 255.0, blue: 0x18 / 255.0)
+        ? Color(red: 0x16 / 255.0, green: 0x19 / 255.0, blue: 0x17 / 255.0)
         : Color(red: 0xF7 / 255.0, green: 0xF7 / 255.0, blue: 0xF4 / 255.0)
       RoundedRectangle(cornerRadius: 7, style: .continuous)
         .fill(bg)
@@ -65,6 +65,10 @@ struct AgentBrandIcon: View {
           )
           .fill(fg)
           .padding(4.5)
+        )
+        .overlay(
+          RoundedRectangle(cornerRadius: 7, style: .continuous)
+            .stroke(Color.white.opacity(isDark ? 0.14 : 0.08), lineWidth: 0.5)
         )
 
     case .antigravity:

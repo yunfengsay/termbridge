@@ -208,7 +208,7 @@ struct SessionInfo: Identifiable, Hashable {
     let normalized = status?.lowercased() ?? ""
     return Self.attentionStatuses.contains(normalized)
   }
-  var isActiveOrAttention: Bool { needsAttention || isWorking || isActive }
+  var isActiveOrAttention: Bool { needsAttention || isWorking }
   var createdAt: Date { Date(timeIntervalSince1970: createdAtMilliseconds / 1_000) }
   var completedAt: Date? { completedAtMilliseconds.map { Date(timeIntervalSince1970: $0 / 1_000) } }
   var displayName: String { name?.nonEmpty ?? workspace?.nonEmpty ?? agent?.nonEmpty ?? command }
@@ -262,9 +262,8 @@ struct SessionInfo: Identifiable, Hashable {
     switch status?.lowercased() ?? "" {
     case "working", "running", "active": return "工作中"
     case "done": return "已完成"
-    case "idle": return "空闲"
-    case "ready": return "就绪"
-    case "": return isActive ? "活跃" : "就绪"
+    case "idle", "unknown": return "空闲"
+    case "ready", "": return "就绪"
     default: return (status ?? "").uppercased()
     }
   }
@@ -286,9 +285,8 @@ struct SessionInfo: Identifiable, Hashable {
   var statusPriority: Int {
     if needsAttention { return 0 }
     if isWorking { return 1 }
-    if isActive { return 2 }
-    if isDone { return 3 }
-    return 4
+    if isDone { return 2 }
+    return 3
   }
 
   static func prioritized(_ sessions: [SessionInfo]) -> [SessionInfo] {

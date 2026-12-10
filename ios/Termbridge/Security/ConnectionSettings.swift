@@ -156,7 +156,9 @@ struct ConnectionSettings: Equatable, Identifiable {
   }
 
   var displayName: String {
-    let name = hostName.trimmingCharacters(in: .whitespacesAndNewlines)
+    let name = hostName
+      .replacingOccurrences(of: "+", with: " ")
+      .trimmingCharacters(in: .whitespacesAndNewlines)
     if !name.isEmpty { return name }
     let host = hostID.trimmingCharacters(in: .whitespacesAndNewlines)
     if !host.isEmpty { return host }

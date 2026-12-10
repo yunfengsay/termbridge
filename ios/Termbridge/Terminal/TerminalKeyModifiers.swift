@@ -22,6 +22,18 @@ struct TerminalKeyModifiers: Equatable, Sendable {
     shift = false
   }
 
+  /// Encodes Enter (`\r`), Alt+Enter (`ESC \r`), or CSI-u modified Enter (`ESC [ 13 ; <mod> u`)
+  /// when Shift or Ctrl is latched (supported by Codex, Claude, and modern terminal apps).
+  func encodeEnter() -> Data {
+    if shift || control, let code = csiModifierCode {
+      return Data("\u{1b}[13;\(code)u".utf8)
+    }
+    if alt {
+      return Data([0x1b, 0x0d])
+    }
+    return Data([0x0d])
+  }
+
   /// Encodes Tab (`0x09`) or Back-Tab (`ESC [ Z`) when Shift is latched.
   func encodeTab() -> Data {
     var data = shift ? Data("\u{1b}[Z".utf8) : Data([0x09])

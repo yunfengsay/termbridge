@@ -525,19 +525,20 @@ private struct SessionsPane: View {
         .refreshable { model.refresh() }
       }
     }
-    .navigationTitle("")
+    .navigationTitle("会话")
     .navigationBarTitleDisplayMode(.inline)
     .toolbar {
       ToolbarItem(placement: .principal) {
-        HStack(spacing: 6) {
+        HStack(spacing: 5) {
           Text("会话").font(.headline)
           Circle().fill(model.isConnected ? Color.blue : Color.secondary).frame(width: 6, height: 6)
           Text(model.isConnected ? model.activeProfile.displayName : model.connectionLabel)
             .font(.subheadline)
             .foregroundStyle(.secondary)
             .lineLimit(1)
-            .truncationMode(.middle)
+            .truncationMode(.tail)
         }
+        .frame(maxWidth: 190)
         .accessibilityElement(children: .combine)
         .accessibilityIdentifier("sessions-connection-header")
       }
@@ -555,7 +556,6 @@ private struct SessionsPane: View {
         } label: {
           ZStack(alignment: .topTrailing) {
             Image(systemName: activeOnly ? "eye.fill" : "eye")
-              .foregroundStyle(activeOnly ? Color.accentColor : Color.primary)
             if !activeOnly && model.activeCount > 0 {
               Circle()
                 .fill(model.attentionCount > 0 ? Color.red : Color.blue)
@@ -659,13 +659,15 @@ private struct SessionRowView: View {
             Spacer(minLength: 4)
             if let completedAt = session.completedAt {
               Text(completedAt, style: .relative)
-                .font(.system(size: 10.5))
-                .foregroundStyle(.tertiary)
+                .font(.system(size: 11))
+                .monospacedDigit()
+                .foregroundStyle(.secondary)
                 .lineLimit(1)
             } else if session.viewers > 0 {
               Text("\(session.viewers) 在线")
-                .font(.system(size: 10.5))
-                .foregroundStyle(.tertiary)
+                .font(.system(size: 11))
+                .monospacedDigit()
+                .foregroundStyle(.secondary)
                 .lineLimit(1)
             }
           }
@@ -720,10 +722,22 @@ private struct SessionRowView: View {
 
   private var compactPreview: String? {
     guard let raw = session.secondarySummary else { return nil }
-    let singleLine = raw
+    var singleLine = raw
       .replacingOccurrences(of: "\r\n", with: " ")
       .replacingOccurrences(of: "\n", with: " ")
       .trimmingCharacters(in: .whitespacesAndNewlines)
+    if singleLine.hasPrefix("▸ agent ▸ agent") {
+      singleLine = String(singleLine.dropFirst("▸ agent ".count))
+    }
+    let lowered = singleLine.lowercased()
+    if lowered.contains("press shift+tab to switch agent modes")
+      || lowered.contains("shift+tab to cycle")
+    {
+      return nil
+    }
+    if let path = session.compactPath, singleLine == path, metadata.contains(path) {
+      return nil
+    }
     guard !singleLine.isEmpty, singleLine != metadata, singleLine != session.primaryTitle else {
       return nil
     }
@@ -732,13 +746,14 @@ private struct SessionRowView: View {
 
   private var statusDotColor: Color {
     if session.needsAttention { return .red }
-    if session.isWorking || session.isActive { return .blue }
-    return .secondary.opacity(0.45)
+    if session.isWorking { return .blue }
+    if session.isDone { return .green.opacity(0.75) }
+    return .secondary.opacity(0.65)
   }
 
   private var statusColor: Color {
     if session.needsAttention { return .red }
-    if session.isWorking || session.isActive { return .blue }
+    if session.isWorking { return .blue }
     return .secondary
   }
 }

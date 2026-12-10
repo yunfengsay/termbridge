@@ -8,6 +8,8 @@ struct SingleLineComposerField: UIViewRepresentable {
   @Binding var text: String
   let placeholder: String
   let focusTrigger: Int
+  var dismissTrigger: Int = 0
+  var onFocusChange: ((Bool) -> Void)? = nil
   let onSubmit: () -> Void
   var onTextChange: ((String, String) -> Void)? = nil
 
@@ -48,6 +50,7 @@ struct SingleLineComposerField: UIViewRepresentable {
       for: .editingChanged
     )
     context.coordinator.lastFocusTrigger = focusTrigger
+    context.coordinator.lastDismissTrigger = dismissTrigger
     return field
   }
 
@@ -70,6 +73,14 @@ struct SingleLineComposerField: UIViewRepresentable {
         }
       }
     }
+    if dismissTrigger != context.coordinator.lastDismissTrigger {
+      context.coordinator.lastDismissTrigger = dismissTrigger
+      if field.isFirstResponder {
+        DispatchQueue.main.async {
+          field.resignFirstResponder()
+        }
+      }
+    }
   }
 
   func sizeThatFits(_ proposal: ProposedViewSize, uiView: UITextField, context: Context) -> CGSize? {
@@ -82,11 +93,20 @@ struct SingleLineComposerField: UIViewRepresentable {
     var parent: SingleLineComposerField
     var lastReportedText = ""
     var lastFocusTrigger = 0
+    var lastDismissTrigger = 0
     private var isProgrammaticUpdate = false
 
     init(parent: SingleLineComposerField) {
       self.parent = parent
       self.lastReportedText = parent.text
+    }
+
+    func textFieldDidBeginEditing(_ textField: UITextField) {
+      parent.onFocusChange?(true)
+    }
+
+    func textFieldDidEndEditing(_ textField: UITextField) {
+      parent.onFocusChange?(false)
     }
 
     func forceClear(_ field: UITextField) {

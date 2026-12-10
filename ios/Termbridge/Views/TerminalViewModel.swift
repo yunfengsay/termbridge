@@ -136,20 +136,18 @@ final class TerminalViewModel: ObservableObject {
   func toggleControl() {
     controlLatched.toggle()
     UIImpactFeedbackGenerator(style: .light).impactOccurred()
-    terminal.focus()
   }
   func toggleShift() {
     shiftLatched.toggle()
     UIImpactFeedbackGenerator(style: .light).impactOccurred()
-    terminal.focus()
   }
   func toggleAlt() {
     altLatched.toggle()
     UIImpactFeedbackGenerator(style: .light).impactOccurred()
-    terminal.focus()
   }
 
   func sendEscape() { sendRawKey(Data([0x1b])) }
+  func sendEnter() { sendRawKey(activeModifiers.encodeEnter()) }
   func sendTab() { sendRawKey(activeModifiers.encodeTab()) }
   func sendHome() { sendRawKey(activeModifiers.encodeCSI(finalByte: "H")) }
   func sendEnd() { sendRawKey(activeModifiers.encodeCSI(finalByte: "F")) }
@@ -391,7 +389,6 @@ final class TerminalViewModel: ObservableObject {
   private func sendRawKey(_ data: Data) {
     sendInput(data)
     clearModifiers()
-    terminal.focus()
   }
 
   private func sendInput(_ data: Data) {
@@ -479,10 +476,10 @@ extension TerminalViewModel: TermbridgeClientListener {
   func client(_ client: TermbridgeClient, changedState state: ConnectionState) {
     guard self.client === client else { return }
     switch state {
-    case .connecting: showStatus("Connecting", persistent: true)
-    case .authenticating: showStatus("Authenticating", persistent: true)
-    case .connected: showStatus("Waiting for host", persistent: true)
-    case .disconnected: onTransientDisconnect("Disconnected")
+    case .connecting: showStatus("正在连接…", persistent: true)
+    case .authenticating: showStatus("正在认证…", persistent: true)
+    case .connected: showStatus("等待主机响应…", persistent: true)
+    case .disconnected: onTransientDisconnect("连接已断开")
     case .failed(let message):
       fatal = !shouldRetry(message)
       onTransientDisconnect(message)
@@ -524,8 +521,8 @@ extension TerminalViewModel: TermbridgeClientListener {
       sessionID = attachedID
       sid = attachedSID
       isAttached = true
-      showStatus("Attached", persistent: false)
-      terminal.focus()
+      hideStatusWork?.cancel()
+      showsStatus = false
       requestReviewProbe()
       flushAttachments()
     case "session_upload_result":

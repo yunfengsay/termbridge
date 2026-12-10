@@ -7,6 +7,7 @@ final class TerminalKeyModifiersTests: XCTestCase {
     XCTAssertFalse(mods.anyActive)
     XCTAssertNil(mods.csiModifierCode)
     XCTAssertEqual(mods.encodeTab(), Data([0x09]))
+    XCTAssertEqual(mods.encodeEnter(), Data([0x0d]))
     XCTAssertEqual(mods.encodeCSI(finalByte: "A"), Data("\u{1b}[A".utf8))
     XCTAssertEqual(mods.encodeCSI(finalByte: "H"), Data("\u{1b}[H".utf8))
     XCTAssertEqual(mods.encodeText("hello"), Data("hello".utf8))
@@ -21,6 +22,14 @@ final class TerminalKeyModifiersTests: XCTestCase {
 
     mods.shift = false
     XCTAssertEqual(mods.encodeTab(), Data([0x1b, 0x09]))
+  }
+
+  func testEnterKeyModifierCombinations() {
+    XCTAssertEqual(TerminalKeyModifiers().encodeEnter(), Data([0x0d]))
+    XCTAssertEqual(TerminalKeyModifiers(alt: true).encodeEnter(), Data([0x1b, 0x0d]))
+    XCTAssertEqual(TerminalKeyModifiers(shift: true).encodeEnter(), Data("\u{1b}[13;2u".utf8))
+    XCTAssertEqual(TerminalKeyModifiers(control: true).encodeEnter(), Data("\u{1b}[13;5u".utf8))
+    XCTAssertEqual(TerminalKeyModifiers(control: true, shift: true).encodeEnter(), Data("\u{1b}[13;6u".utf8))
   }
 
   func testCSIMultiModifierCombinations() {
