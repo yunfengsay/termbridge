@@ -584,15 +584,18 @@ private struct SessionsPane: View {
             )
           }
           Divider()
-          Button {
-            liveActivity.setEnabled(!liveActivity.isEnabled)
-          } label: {
-            Label(
-              liveActivity.isEnabled ? "灵动岛实时活动（已开启）" : "开启灵动岛实时活动",
-              systemImage: liveActivity.isEnabled
-                ? "checkmark.circle.fill"
-                : "platter.filled.top.and.arrow.up.iphone"
-            )
+          Menu("灵动岛（\(liveActivity.mode.title)）", systemImage: "platter.filled.top.and.arrow.up.iphone") {
+            ForEach(AgentLiveActivityMode.allCases) { option in
+              Button {
+                liveActivity.setMode(option)
+              } label: {
+                if liveActivity.mode == option {
+                  Label(option.title, systemImage: "checkmark")
+                } else {
+                  Text(option.title)
+                }
+              }
+            }
           }
           Button("刷新列表", systemImage: "arrow.clockwise", action: model.refresh)
           Button("设置与外观", systemImage: "gearshape", action: showSettings)

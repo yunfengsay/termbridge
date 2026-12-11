@@ -176,9 +176,18 @@ final class PhaseP0Tests: XCTestCase {
       "termbridge"
     )
 
+    let workingInChangesOnly = AgentLiveActivitySnapshot.build(
+      hostName: "Mac mini",
+      sessions: [working, idleNoisy],
+      mode: .changesOnly,
+      now: now
+    )
+    XCTAssertNil(workingInChangesOnly, "Default changesOnly mode stays off the island while tasks quietly run")
+
     let workingSnap = AgentLiveActivitySnapshot.build(
       hostName: "Mac mini",
       sessions: [working, justDone, idleNoisy],
+      mode: .liveProgress,
       now: now
     )
     XCTAssertEqual(workingSnap?.phase, .working)

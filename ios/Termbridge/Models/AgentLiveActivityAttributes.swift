@@ -3,18 +3,49 @@ import Foundation
 import ActivityKit
 #endif
 
+enum AgentLiveActivityMode: String, CaseIterable, Identifiable, Sendable {
+  case changesOnly = "changes"
+  case liveProgress = "live"
+  case off = "off"
+
+  var id: String { rawValue }
+
+  var title: String {
+    switch self {
+    case .changesOnly: return "仅变化提醒"
+    case .liveProgress: return "实时显示运行"
+    case .off: return "关闭"
+    }
+  }
+}
+
 enum AgentLiveActivityPreference {
   static let defaultsKey = "termbridge.liveActivity.enabled"
+  static let modeDefaultsKey = "termbridge.liveActivity.mode"
+
+  static func mode(defaults: UserDefaults = .standard) -> AgentLiveActivityMode {
+    if let raw = defaults.string(forKey: modeDefaultsKey),
+      let parsed = AgentLiveActivityMode(rawValue: raw)
+    {
+      return parsed
+    }
+    if defaults.object(forKey: defaultsKey) != nil && !defaults.bool(forKey: defaultsKey) {
+      return .off
+    }
+    return .changesOnly
+  }
+
+  static func setMode(_ mode: AgentLiveActivityMode, defaults: UserDefaults = .standard) {
+    defaults.set(mode.rawValue, forKey: modeDefaultsKey)
+    defaults.set(mode != .off, forKey: defaultsKey)
+  }
 
   static func isEnabled(defaults: UserDefaults = .standard) -> Bool {
-    if defaults.object(forKey: defaultsKey) == nil {
-      return true
-    }
-    return defaults.bool(forKey: defaultsKey)
+    mode(defaults: defaults) != .off
   }
 
   static func setEnabled(_ enabled: Bool, defaults: UserDefaults = .standard) {
-    defaults.set(enabled, forKey: defaultsKey)
+    setMode(enabled ? .changesOnly : .off, defaults: defaults)
   }
 }
 
@@ -67,26 +98,29 @@ struct AgentLiveActivitySnapshot: Codable, Hashable, Sendable {
   }
 
   /// Derives a crisp, non-noisy Live Activity state from the current prioritized session list.
+  /// - `.changesOnly` (default): only appears on real state changes (needs approval/error or freshly completed within 2m).
+  /// - `.liveProgress`: also stays visible while an Agent is actively working.
   static func build(
     hostName: String,
     sessions: [SessionInfo],
     newlyCompleted: [SessionInfo] = [],
+    mode: AgentLiveActivityMode = .changesOnly,
     previousStartedAt: Date? = nil,
     now: Date = Date()
   ) -> AgentLiveActivitySnapshot? {
+    guard mode != .off else { return nil }
     let ordered = SessionInfo.prioritized(sessions)
     let attention = ordered.filter(\.needsAttention)
     let working = ordered.filter(\.isWorking)
     let done = ordered.filter(\.isDone)
 
-    let recentCompletedWindow: TimeInterval = 3 * 60
+    let recentCompletedWindow: TimeInterval = 2 * 60
     let recentDone = done.first { session in
       guard let completedAt = session.completedAt else { return false }
       let age = now.timeIntervalSince(completedAt)
       return age >= -5 && age <= recentCompletedWindow
     }
 
-    // Event-driven only: stay completely off the Dynamic Island when everything is idle/quiet.
     let phase: Phase
     let primary: SessionInfo?
     let statusLabel: String
@@ -98,7 +132,7 @@ struct AgentLiveActivitySnapshot: Codable, Hashable, Sendable {
       phase = .completed
       primary = justFinished
       statusLabel = "刚刚完成"
-    } else if let firstWorking = working.first {
+    } else if mode == .liveProgress, let firstWorking = working.first {
       phase = .working
       primary = firstWorking
       statusLabel = "工作中"

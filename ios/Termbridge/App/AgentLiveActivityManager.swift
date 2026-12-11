@@ -11,10 +11,12 @@ import ActivityKit
 final class AgentLiveActivityManager: ObservableObject {
   static let shared = AgentLiveActivityManager()
 
-  @Published private(set) var isEnabled: Bool
+  @Published private(set) var mode: AgentLiveActivityMode
   @Published private(set) var isActive = false
   @Published private(set) var systemActivitiesEnabled = true
   @Published private(set) var lastError: String?
+
+  var isEnabled: Bool { mode != .off }
 
   private var lastProfile: ConnectionSettings?
   private var lastSessions: [SessionInfo] = []
@@ -22,7 +24,7 @@ final class AgentLiveActivityManager: ObservableObject {
   private var workingStartedAt: Date?
 
   private init() {
-    isEnabled = AgentLiveActivityPreference.isEnabled()
+    mode = AgentLiveActivityPreference.mode()
     refreshAuthorizationStatus()
   }
 
@@ -41,11 +43,11 @@ final class AgentLiveActivityManager: ObservableObject {
     #endif
   }
 
-  func setEnabled(_ enabled: Bool) {
-    isEnabled = enabled
-    AgentLiveActivityPreference.setEnabled(enabled)
+  func setMode(_ nextMode: AgentLiveActivityMode) {
+    mode = nextMode
+    AgentLiveActivityPreference.setMode(nextMode)
     lastError = nil
-    if !enabled {
+    if nextMode == .off {
       lastSnapshot = nil
       workingStartedAt = nil
       Task { await endAllActivities() }
@@ -54,7 +56,13 @@ final class AgentLiveActivityManager: ObservableObject {
     refreshAuthorizationStatus()
     if let profile = lastProfile, !lastSessions.isEmpty {
       sync(profile: profile, sessions: lastSessions, newlyCompleted: [], force: true)
+    } else {
+      Task { await endAllActivities() }
     }
+  }
+
+  func setEnabled(_ enabled: Bool) {
+    setMode(enabled ? .changesOnly : .off)
   }
 
   func sync(
@@ -66,7 +74,7 @@ final class AgentLiveActivityManager: ObservableObject {
     lastProfile = profile
     lastSessions = sessions
 
-    guard isEnabled else {
+    guard mode != .off else {
       Task { await endAllActivities() }
       return
     }
@@ -82,6 +90,7 @@ final class AgentLiveActivityManager: ObservableObject {
       hostName: profile.displayName,
       sessions: sessions,
       newlyCompleted: newlyCompleted,
+      mode: mode,
       previousStartedAt: workingStartedAt
     ) else {
       lastSnapshot = nil
@@ -90,9 +99,8 @@ final class AgentLiveActivityManager: ObservableObject {
     }
 
     let hasNewCompletion = !newlyCompleted.isEmpty
-    let isTerminalCompletion = snapshot.phase == .completed
-      && snapshot.workingCount == 0
-      && snapshot.attentionCount == 0
+    let isTransientCompletion = snapshot.phase == .completed
+      && (mode == .changesOnly || (snapshot.workingCount == 0 && snapshot.attentionCount == 0))
 
     if !force, !hasNewCompletion, let previous = lastSnapshot,
       previous.isEquivalentContent(to: snapshot)
@@ -106,8 +114,8 @@ final class AgentLiveActivityManager: ObservableObject {
     let completionAlertBody = snapshot.headlineTip.isEmpty
       ? "\(profile.displayName) · 已完成 \(snapshot.completedCount) 个任务"
       : snapshot.headlineTip
-    let autoDismissAt: Date? = isTerminalCompletion
-      ? Date().addingTimeInterval(3 * 60)
+    let autoDismissAt: Date? = isTransientCompletion
+      ? Date().addingTimeInterval(2 * 60)
       : nil
 
     Task { [weak self] in

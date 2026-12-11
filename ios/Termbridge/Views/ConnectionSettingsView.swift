@@ -60,14 +60,18 @@ struct ConnectionSettingsView: View {
             }
           }
           .accessibilityIdentifier("default-session-ui")
-          Toggle(
-            "灵动岛实时活动",
-            isOn: Binding(
-              get: { liveActivity.isEnabled },
-              set: { liveActivity.setEnabled($0) }
+          Picker(
+            "灵动岛",
+            selection: Binding(
+              get: { liveActivity.mode },
+              set: { liveActivity.setMode($0) }
             )
-          )
-          .accessibilityIdentifier("live-activity-toggle")
+          ) {
+            ForEach(AgentLiveActivityMode.allCases) { option in
+              Text(option.title).tag(option)
+            }
+          }
+          .accessibilityIdentifier("live-activity-mode")
           if liveActivity.isEnabled && !liveActivity.systemActivitiesEnabled {
             Button("系统已关闭实时活动，点击前往开启", systemImage: "gearshape") {
               if let url = URL(string: UIApplication.openSettingsURLString) {
@@ -78,7 +82,7 @@ struct ConnectionSettingsView: View {
             .foregroundStyle(.orange)
           }
         } header: { Text("界面") } footer: {
-          Text("自动：支持的 Agent 使用对话视图，其余使用终端。灵动岛仅在有任务运行、需审批或刚完成时出现，完成后 3 分钟自动收起，省电不常驻。")
+          Text("仅变化提醒（默认）：只在任务完成或需要审批时出现，2 分钟后自动收起，任务正常执行中不常驻、不费电。")
         }
         .onAppear { liveActivity.refreshAuthorizationStatus() }
 
