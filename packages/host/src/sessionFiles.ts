@@ -39,12 +39,47 @@ export interface SessionFileOptions {
 }
 
 const BLOCKED_HOME_TOP_DIRS = new Set(['library', 'applications']);
-/** Well-known agent artifact directories under `$HOME` whose non-private files may be previewed directly. */
+/** Well-known non-secret agent skill, rule, plan and artifact directories under `$HOME` whose non-private files may be previewed directly. */
 const SAFE_HOME_DOT_PREFIXES: readonly (readonly string[])[] = [
-  ['.gemini', 'antigravity-cli', 'brain'],
-  ['.meta-canvas'],
+  ['.agents', 'skills'],
+  ['.agents', 'skill-backups'],
+  ['.bailian', 'skills'],
+  ['.cua-driver', 'skills'],
   ['.claude', 'plans'],
+  ['.claude', 'skills'],
+  ['.claude', 'commands'],
+  ['.claude', 'agents'],
+  ['.claude', 'hooks'],
+  ['.claude', 'plugins'],
+  ['.claude', 'rules'],
+  ['.codex', 'skills', '.system'],
+  ['.codex', 'skills'],
+  ['.codex', 'prompts'],
+  ['.codex', 'rules'],
+  ['.codex', 'plugins'],
+  ['.codex', 'memories'],
+  ['.codex', 'memories_v2'],
+  ['.codex', 'generated_images'],
+  ['.codex', 'attachments'],
+  ['.gemini', 'skills'],
+  ['.gemini', 'antigravity', 'skills'],
+  ['.gemini', 'antigravity-cli', 'brain'],
+  ['.gemini', 'antigravity-cli', 'skills'],
+  ['.gemini', 'antigravity-cli', 'builtin', 'skills'],
+  ['.gemini', 'antigravity-cli', 'builtin', 'plugins'],
+  ['.gemini', 'antigravity-cli', 'annotations'],
+  ['.gemini', 'config', 'skills'],
+  ['.gemini', 'config', 'plugins'],
+  ['.gemini', 'config', 'hooks'],
+  ['.cursor', 'skills'],
+  ['.cursor', 'rules'],
+  ['.opencode', 'skills'],
+  ['.windsurf', 'skills'],
+  ['.meta-canvas'],
 ];
+/** Agent root dot-directories whose top-level non-private Markdown/text guides (e.g. `GEMINI.md`, `AGENTS.md`, `CLAUDE.md`) may be previewed directly. */
+const SAFE_HOME_DOT_MARKDOWN_DIRS = new Set(['.agents', '.claude', '.codex', '.cursor', '.gemini']);
+const SAFE_ROOT_DOC_EXT = /\.(?:md|markdown|txt)$/i;
 
 /** Explicit file clicks: bounded reads rooted in this session, never arbitrary shell/HTTP. */
 export async function readSessionFile(cwd: string, request: SessionFileRequest,
@@ -116,7 +151,12 @@ function expandHome(value: string, homeDir = homedir()): string {
   return value;
 }
 
-async function resolveSessionPath(cwd: string, rawPath: string, extraRoots: string[], options: SessionFileOptions = {}) {
+async function resolveSessionPath(
+  cwd: string,
+  rawPath: string,
+  extraRoots: string[],
+  options: SessionFileOptions & { forDirectory?: boolean } = {},
+) {
   if (typeof rawPath !== 'string' || !rawPath || rawPath.length > 4096 || /[\x00-\x1f\x7f]/.test(rawPath)) throw new Error('Invalid file path');
   const cleanPath = stripFileLocationSuffix(rawPath);
   if (isPrivatePath(rawPath) || isPrivatePath(cleanPath)) throw new Error('Private configuration cannot be previewed');
@@ -167,34 +207,53 @@ async function resolveSessionPath(cwd: string, rawPath: string, extraRoots: stri
     const local = relative(root, target);
     return local !== '..' && !local.startsWith(`..${sep}`) && !isAbsolute(local);
   });
+  let fromSafeHome = false;
   if (!rootPath && options.allowSafeHomePaths && (cleanPath.startsWith('~/') || isAbsolute(cleanPath))) {
     const homeReal = await realpath(homeDir).catch(() => undefined);
-    if (homeReal && isSafeHomeTarget(homeReal, target)) {
-      rootPath = homeReal;
+    const safeRoot = homeReal ? resolveSafeHomeRoot(homeReal, target, options.forDirectory === true) : undefined;
+    if (safeRoot) {
+      rootPath = safeRoot;
+      fromSafeHome = true;
     }
   }
   if (!rootPath) throw new Error('File is outside this session workspace');
   if (target.split(sep).some(isPrivateName)) throw new Error('Private configuration cannot be previewed');
-  return { target, rootPath };
+  return { target, rootPath, fromSafeHome };
 }
 
-function isSafeHomeTarget(homeReal: string, targetReal: string): boolean {
+function resolveSafeHomeRoot(homeReal: string, targetReal: string, forDirectory = false): string | undefined {
   const local = relative(homeReal, targetReal);
-  if (!local || local === '..' || local.startsWith(`..${sep}`) || isAbsolute(local)) return false;
+  if (!local || local === '..' || local.startsWith(`..${sep}`) || isAbsolute(local)) return undefined;
   const segments = local.split(sep).filter(Boolean);
-  if (segments.length === 0) return false;
-  if (BLOCKED_HOME_TOP_DIRS.has(segments[0]!.toLowerCase())) return false;
+  if (segments.length === 0) return undefined;
+  if (BLOCKED_HOME_TOP_DIRS.has(segments[0]!.toLowerCase())) return undefined;
   for (const segment of segments) {
-    if (isPrivateName(segment)) return false;
+    if (isPrivateName(segment)) return undefined;
   }
-  const matchedPrefix = SAFE_HOME_DOT_PREFIXES.find(prefix =>
-    segments.length > prefix.length && prefix.every((part, i) => segments[i] === part),
-  );
-  const checkedSegments = matchedPrefix ? segments.slice(matchedPrefix.length) : segments;
-  for (const segment of checkedSegments) {
-    if (segment.startsWith('.')) return false;
+  let matchedPrefix: readonly string[] | undefined;
+  for (const prefix of SAFE_HOME_DOT_PREFIXES) {
+    const lengthOk = forDirectory ? segments.length >= prefix.length : segments.length > prefix.length;
+    if (lengthOk && prefix.every((part, i) => segments[i] === part)) {
+      if (!matchedPrefix || prefix.length > matchedPrefix.length) matchedPrefix = prefix;
+    }
   }
-  return true;
+  if (matchedPrefix) {
+    for (const segment of segments.slice(matchedPrefix.length)) {
+      if (segment.startsWith('.')) return undefined;
+    }
+    return join(homeReal, ...matchedPrefix);
+  }
+  if (!forDirectory && segments.length === 2 && SAFE_HOME_DOT_MARKDOWN_DIRS.has(segments[0]!)) {
+    const fileName = segments[1]!;
+    if (!fileName.startsWith('.') && SAFE_ROOT_DOC_EXT.test(fileName)) {
+      return join(homeReal, segments[0]!);
+    }
+    return undefined;
+  }
+  for (const segment of segments) {
+    if (segment.startsWith('.')) return undefined;
+  }
+  return segments.length > 1 || forDirectory ? join(homeReal, segments[0]!) : homeReal;
 }
 
 function isNotFoundError(error: unknown): boolean {
@@ -286,14 +345,20 @@ async function walkRelativeFilesInRoot(root: string, normalizedQuery: string, su
 }
 
 export async function listSessionDirectory(cwd: string, path: string,
-  extraRoots = (process.env.TB_FILE_PREVIEW_ROOTS || '').split(delimiter).filter(Boolean)) {
-  const { target, rootPath } = await resolveSessionPath(cwd, path, extraRoots);
+  extraRoots = (process.env.TB_FILE_PREVIEW_ROOTS || '').split(delimiter).filter(Boolean),
+  options: SessionFileOptions = {}) {
+  const { target, rootPath, fromSafeHome } = await resolveSessionPath(cwd, path, extraRoots, { ...options, forDirectory: true });
   if (!(await stat(target)).isDirectory()) throw new Error('Not a directory');
+  const homeReal = fromSafeHome ? await realpath(options.homeDir ?? homedir()).catch(() => undefined) : undefined;
   const entries: { name: string; directory: boolean }[] = [];
   // Do not materialize an unbounded directory just to return its first page.
   for await (const entry of await opendir(target)) {
     if (isPrivateName(entry.name) || entry.name === '.git' || entry.isSymbolicLink() ||
         (!entry.isFile() && !entry.isDirectory())) continue;
+    if (fromSafeHome && entry.name.startsWith('.')) {
+      const childPath = join(target, entry.name);
+      if (!homeReal || !resolveSafeHomeRoot(homeReal, childPath, entry.isDirectory())) continue;
+    }
     entries.push({ name: entry.name, directory: entry.isDirectory() });
     if (entries.length > 1000) break;
   }

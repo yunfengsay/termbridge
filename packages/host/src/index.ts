@@ -1875,7 +1875,7 @@ async function handleClientControl(clientId: number, msg: ControlMessage): Promi
       try {
         const cwd = await reviewCwd(msg.sessionId);
         if (!cwd) throw new Error('This session does not expose a working directory');
-        const result = await listSessionDirectory(cwd, msg.path, await sessionPreviewRoots(msg.sessionId));
+        const result = await listSessionDirectory(cwd, msg.path, await sessionPreviewRoots(msg.sessionId), { allowSafeHomePaths: true });
         if (clients.has(clientId)) sendToClient(clientId, encodeControl({
           t: 'session_directory_result', requestId: msg.requestId, sessionId: msg.sessionId, ...result,
         }));

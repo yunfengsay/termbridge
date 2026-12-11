@@ -152,3 +152,80 @@ test('safe home path preview allows explicit non-hidden home files while blockin
     await assert.rejects(readSessionFile(cwd, { path: join(root, 'etc-like.txt'), offset: 0 }, [], opts), /outside/);
   } finally { await rm(root, { recursive: true, force: true }); }
 });
+
+test('safe home path preview allows agent skills, rules, prompts and root guides while blocking credentials and dot-dir roots', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'tb-preview-skills-'));
+  try {
+    const home = join(root, 'home');
+    const cwd = join(home, 'code', 'app');
+    await mkdir(cwd, { recursive: true });
+    await mkdir(join(home, '.agents', 'skills', 'setup-matt-pocock-skills'), { recursive: true });
+    await mkdir(join(home, '.bailian', 'skills', 'bailian-cli'), { recursive: true });
+    await mkdir(join(home, '.claude', 'skills', 'custom-skill'), { recursive: true });
+    await mkdir(join(home, '.codex', 'skills', '.system', 'skill-creator'), { recursive: true });
+    await mkdir(join(home, '.gemini', 'skills', 'anti-ai-design'), { recursive: true });
+    await mkdir(join(home, '.gemini', 'antigravity-cli', 'builtin', 'skills', 'tdd'), { recursive: true });
+    await mkdir(join(home, '.gemini', 'config', 'plugins', 'agy-fast', 'rules'), { recursive: true });
+
+    await writeFile(join(home, '.agents', 'skills', 'setup-matt-pocock-skills', 'SKILL.md'), '# Setup Matt Pocock');
+    await writeFile(join(home, '.agents', 'skills', 'setup-matt-pocock-skills', '.env'), 'SECRET=1');
+    await writeFile(join(home, '.agents', '.skill-lock.json'), '{}');
+    await writeFile(join(home, '.bailian', 'skills', 'bailian-cli', 'SKILL.md'), '# Bailian CLI');
+    await writeFile(join(home, '.bailian', 'config.json'), '{"apiKey":"x"}');
+    await symlink(join(home, '.bailian', 'skills', 'bailian-cli'), join(home, '.agents', 'skills', 'bailian-cli'));
+    await writeFile(join(home, '.claude', 'skills', 'custom-skill', 'SKILL.md'), '# Claude Skill');
+    await writeFile(join(home, '.claude', 'settings.json'), '{}');
+    await writeFile(join(home, '.codex', 'skills', '.system', 'skill-creator', 'SKILL.md'), '# Codex System Skill');
+    await writeFile(join(home, '.codex', 'AGENTS.md'), '# Codex Global Rules');
+    await writeFile(join(home, '.codex', 'auth.json'), '{"token":"secret"}');
+    await writeFile(join(home, '.codex', 'config.toml'), 'model = "gpt"');
+    await writeFile(join(home, '.gemini', 'skills', 'anti-ai-design', 'SKILL.md'), '# Anti AI Design');
+    await writeFile(join(home, '.gemini', 'GEMINI.md'), '# Gemini Global');
+    await writeFile(join(home, '.gemini', 'oauth_creds.json'), '{}');
+    await writeFile(join(home, '.gemini', 'antigravity-cli', 'antigravity-oauth-token'), 'tok');
+    await writeFile(join(home, '.gemini', 'antigravity-cli', 'builtin', 'skills', 'tdd', 'SKILL.md'), '# Builtin TDD');
+    await writeFile(join(home, '.gemini', 'config', 'plugins', 'agy-fast', 'rules', 'AGENTS.md'), '# Plugin Rule');
+
+    const opts = { allowSafeHomePaths: true, homeDir: home };
+
+    const skillDoc = await readSessionFile(cwd, { path: '~/.agents/skills/setup-matt-pocock-skills/SKILL.md', offset: 0 }, [], opts);
+    assert.equal(skillDoc.data.toString(), '# Setup Matt Pocock');
+    assert.ok(skillDoc.rootPath.endsWith('/.agents/skills'));
+
+    // Symlinked skill inside ~/.agents/skills resolving into ~/.bailian/skills
+    const linkedSkill = await readSessionFile(cwd, { path: '~/.agents/skills/bailian-cli/SKILL.md', offset: 0 }, [], opts);
+    assert.equal(linkedSkill.data.toString(), '# Bailian CLI');
+    assert.ok(linkedSkill.rootPath.endsWith('/.bailian/skills'));
+
+    // Claude, Codex (.system), Gemini, Antigravity builtin & plugin rules, and top-level agent guides
+    assert.equal((await readSessionFile(cwd, { path: '~/.claude/skills/custom-skill/SKILL.md', offset: 0 }, [], opts)).data.toString(), '# Claude Skill');
+    assert.equal((await readSessionFile(cwd, { path: '~/.codex/skills/.system/skill-creator/SKILL.md', offset: 0 }, [], opts)).data.toString(), '# Codex System Skill');
+    assert.equal((await readSessionFile(cwd, { path: '~/.codex/AGENTS.md', offset: 0 }, [], opts)).data.toString(), '# Codex Global Rules');
+    assert.equal((await readSessionFile(cwd, { path: '~/.gemini/skills/anti-ai-design/SKILL.md', offset: 0 }, [], opts)).data.toString(), '# Anti AI Design');
+    assert.equal((await readSessionFile(cwd, { path: '~/.gemini/GEMINI.md', offset: 0 }, [], opts)).data.toString(), '# Gemini Global');
+    assert.equal((await readSessionFile(cwd, { path: '~/.gemini/antigravity-cli/builtin/skills/tdd/SKILL.md', offset: 0 }, [], opts)).data.toString(), '# Builtin TDD');
+    assert.equal((await readSessionFile(cwd, { path: '~/.gemini/config/plugins/agy-fast/rules/AGENTS.md', offset: 0 }, [], opts)).data.toString(), '# Plugin Rule');
+
+    // Directory listing works inside allowlisted skill roots (and surfaces .system under .codex/skills),
+    // while hiding private files and rejecting sensitive root dot-directories and $HOME itself.
+    const skillDir = await listSessionDirectory(cwd, skillDoc.rootPath, [], opts);
+    assert.equal(skillDir.entries.some(e => e.name === 'setup-matt-pocock-skills' && e.directory), true);
+    const skillEntries = await listSessionDirectory(cwd, '~/.agents/skills/setup-matt-pocock-skills', [], opts);
+    assert.deepEqual(skillEntries.entries.map(e => e.name), ['SKILL.md']);
+    const codexSkills = await listSessionDirectory(cwd, '~/.codex/skills', [], opts);
+    assert.equal(codexSkills.entries.some(e => e.name === '.system' && e.directory), true);
+    await assert.rejects(listSessionDirectory(cwd, home, [], opts), /outside/);
+    await assert.rejects(listSessionDirectory(cwd, '~/.codex', [], opts), /outside/);
+    await assert.rejects(listSessionDirectory(cwd, '~/.gemini', [], opts), /outside/);
+
+    // Credentials, configs, tokens, and private files inside agent directories must remain strictly blocked.
+    await assert.rejects(readSessionFile(cwd, { path: '~/.agents/skills/setup-matt-pocock-skills/.env', offset: 0 }, [], opts), /Private/);
+    await assert.rejects(readSessionFile(cwd, { path: '~/.agents/.skill-lock.json', offset: 0 }, [], opts), /outside/);
+    await assert.rejects(readSessionFile(cwd, { path: '~/.bailian/config.json', offset: 0 }, [], opts), /outside/);
+    await assert.rejects(readSessionFile(cwd, { path: '~/.claude/settings.json', offset: 0 }, [], opts), /outside/);
+    await assert.rejects(readSessionFile(cwd, { path: '~/.codex/auth.json', offset: 0 }, [], opts), /outside/);
+    await assert.rejects(readSessionFile(cwd, { path: '~/.codex/config.toml', offset: 0 }, [], opts), /outside/);
+    await assert.rejects(readSessionFile(cwd, { path: '~/.gemini/oauth_creds.json', offset: 0 }, [], opts), /outside/);
+    await assert.rejects(readSessionFile(cwd, { path: '~/.gemini/antigravity-cli/antigravity-oauth-token', offset: 0 }, [], opts), /outside/);
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
