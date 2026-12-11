@@ -92,6 +92,7 @@ targets:
           - TermbridgeWidget.entitlements
       - path: Termbridge/Models/SharedIncomingPayload.swift
       - path: Termbridge/Models/SessionInfo.swift
+      - path: Termbridge/Models/AgentLiveActivityAttributes.swift
       - path: Termbridge/Models/AgentBrand.swift
       - path: Termbridge/Views/AgentBrandIcon.swift
       - path: Termbridge/Protocol/MessagePack.swift

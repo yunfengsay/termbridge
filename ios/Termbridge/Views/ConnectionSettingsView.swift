@@ -2,6 +2,7 @@ import SwiftUI
 
 struct ConnectionSettingsView: View {
   @Environment(\.dismiss) private var dismiss
+  @ObservedObject private var liveActivity = AgentLiveActivityManager.shared
   @AppStorage(SessionUIPreference.defaultsKey) private var sessionUI = SessionUIPreference.auto.rawValue
   @AppStorage(ThemePreference.defaultsKey) private var themePreference = ThemePreference.system.rawValue
   @State private var profileID: UUID
@@ -59,9 +60,27 @@ struct ConnectionSettingsView: View {
             }
           }
           .accessibilityIdentifier("default-session-ui")
+          Toggle(
+            "灵动岛实时活动",
+            isOn: Binding(
+              get: { liveActivity.isEnabled },
+              set: { liveActivity.setEnabled($0) }
+            )
+          )
+          .accessibilityIdentifier("live-activity-toggle")
+          if liveActivity.isEnabled && !liveActivity.systemActivitiesEnabled {
+            Button("系统已关闭实时活动，点击前往开启", systemImage: "gearshape") {
+              if let url = URL(string: UIApplication.openSettingsURLString) {
+                UIApplication.shared.open(url)
+              }
+            }
+            .font(.footnote)
+            .foregroundStyle(.orange)
+          }
         } header: { Text("界面") } footer: {
-          Text("自动：支持的 Agent 使用对话视图，其余使用终端。会话内可随时切换，不会重启 Agent。")
+          Text("自动：支持的 Agent 使用对话视图，其余使用终端。灵动岛仅在状态变化与任务完成时增量刷新，耗电极低。")
         }
+        .onAppear { liveActivity.refreshAuthorizationStatus() }
 
         if !profiles.isEmpty {
           Section("Mac profiles") {

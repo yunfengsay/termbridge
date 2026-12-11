@@ -46,6 +46,7 @@ let package = Package(
                 "AgentChat/AgentChatState.swift",
                 "Models/AppNavigation.swift",
                 "Models/AgentCompletionTracker.swift",
+                "Models/AgentLiveActivityAttributes.swift",
                 "Terminal/ComposerPayload.swift",
                 "Terminal/ComposerAttachment.swift",
                 "Terminal/TerminalKeyModifiers.swift",

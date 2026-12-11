@@ -114,6 +114,87 @@ final class PhaseP0Tests: XCTestCase {
     XCTAssertEqual(plusSettings.displayName, "yunfeng的Mac mini")
   }
 
+  func testLiveActivitySnapshotPrioritizesAttentionCompletionAndWorkingAndStripsNoisyTips() {
+    let now = Date(timeIntervalSince1970: 1_700_000_000)
+    let working = SessionInfo(
+      sessionID: "herdr:w1:p1",
+      command: "codex",
+      cols: 80,
+      rows: 24,
+      createdAtMilliseconds: (now.timeIntervalSince1970 - 60) * 1000,
+      viewers: 0,
+      source: "herdr",
+      name: "TermBridge",
+      workspace: "TermBridge",
+      status: "working",
+      progress: 65,
+      preview: "正在运行 swift test"
+    )
+    let justDone = SessionInfo(
+      sessionID: "herdr:w2:p1",
+      command: "codex",
+      cols: 80,
+      rows: 24,
+      createdAtMilliseconds: (now.timeIntervalSince1970 - 300) * 1000,
+      viewers: 0,
+      source: "herdr",
+      name: "清理磁盘",
+      workspace: "清理磁盘",
+      status: "done",
+      completedAtMilliseconds: now.timeIntervalSince1970 * 1000,
+      preview: "已释放 20.1 GB"
+    )
+    let idleNoisy = SessionInfo(
+      sessionID: "herdr:w3:p1",
+      command: "agy",
+      cols: 80,
+      rows: 24,
+      createdAtMilliseconds: (now.timeIntervalSince1970 - 600) * 1000,
+      viewers: 0,
+      source: "herdr",
+      name: "风骨",
+      workspace: "风骨",
+      status: "idle",
+      cwd: "/Users/alice/code/fenggu",
+      preview: "| Press Shift+Tab to switch agent modes"
+    )
+
+    let completionSnap = AgentLiveActivitySnapshot.build(
+      hostName: "Mac mini",
+      sessions: [working, justDone, idleNoisy],
+      newlyCompleted: [justDone],
+      now: now
+    )
+    XCTAssertEqual(completionSnap?.phase, .completed)
+    XCTAssertEqual(completionSnap?.headlineTitle, "清理磁盘")
+    XCTAssertEqual(completionSnap?.headlineStatus, "刚刚完成")
+    XCTAssertEqual(completionSnap?.headlineTip, "已释放 20.1 GB")
+    XCTAssertEqual(completionSnap?.workingCount, 1)
+    XCTAssertEqual(completionSnap?.completedCount, 1)
+    XCTAssertEqual(
+      completionSnap?.deepLinkURL(hostID: "mac-1").scheme,
+      "termbridge"
+    )
+
+    let workingSnap = AgentLiveActivitySnapshot.build(
+      hostName: "Mac mini",
+      sessions: [working, justDone, idleNoisy],
+      now: now
+    )
+    XCTAssertEqual(workingSnap?.phase, .working)
+    XCTAssertEqual(workingSnap?.headlineTitle, "TermBridge")
+    XCTAssertEqual(workingSnap?.headlineProgress, 65)
+
+    let idleSnap = AgentLiveActivitySnapshot.build(
+      hostName: "Mac mini",
+      sessions: [idleNoisy],
+      now: now
+    )
+    XCTAssertEqual(idleSnap?.phase, .idle)
+    XCTAssertEqual(idleSnap?.headlineTip, "~/code/fenggu")
+    XCTAssertTrue(idleSnap?.isEquivalentContent(to: idleSnap!) == true)
+  }
+
   func testBrainTimelineChronologicalInterleavingAndToolCoalescing() {
     var state = BrainTimelineState()
     let userMsg = BrainMessageInfo(id: "req-1", role: "user", text: "Check agents", createdAtMilliseconds: 1_000)

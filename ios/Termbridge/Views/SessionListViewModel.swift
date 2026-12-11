@@ -63,6 +63,7 @@ final class SessionListViewModel: ObservableObject {
   func start() {
     guard !started else { return }
     started = true
+    AgentLiveActivityManager.shared.refreshAuthorizationStatus()
     SharedExtensionContextStore.sync(settings: activeProfile, sessions: sessions)
     #if canImport(WidgetKit)
     WidgetCenter.shared.reloadAllTimelines()
@@ -134,6 +135,7 @@ final class SessionListViewModel: ObservableObject {
     guard SettingsStore.isConfigured else {
       connectionState = .disconnected
       isLoading = false
+      AgentLiveActivityManager.shared.endAll()
       return
     }
     if let error = activeProfile.validationError {
@@ -240,14 +242,20 @@ extension SessionListViewModel: TermbridgeClientListener {
         isLoading = false
         consecutiveReconnectFailures = 0
         let next = message.sessions()
-        for completed in completionTracker.update(next) {
+        let newlyCompleted = completionTracker.update(next)
+        for completed in newlyCompleted {
           NotificationCoordinator.shared.notifyCompletion(completed, profile: activeProfile)
         }
         sessions = SessionInfo.prioritized(next)
         SharedExtensionContextStore.sync(settings: activeProfile, sessions: sessions)
-    #if canImport(WidgetKit)
-    WidgetCenter.shared.reloadAllTimelines()
-    #endif
+        AgentLiveActivityManager.shared.sync(
+          profile: activeProfile,
+          sessions: sessions,
+          newlyCompleted: newlyCompleted
+        )
+        #if canImport(WidgetKit)
+        WidgetCenter.shared.reloadAllTimelines()
+        #endif
         schedulePoll()
       case "agents_result": agents = Array(Set(message.strings("names"))).sorted()
       case "error":

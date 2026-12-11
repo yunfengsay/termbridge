@@ -125,6 +125,7 @@ struct SessionListView: View {
     }
     .onChange(of: scenePhase) { _, phase in
       if phase == .active {
+        AgentLiveActivityManager.shared.refreshAuthorizationStatus()
         consumePendingNotification()
         checkPendingSharedInbox()
       }
@@ -454,6 +455,7 @@ private struct GlobalChatRoute: Hashable {
 
 private struct SessionsPane: View {
   @ObservedObject var model: SessionListViewModel
+  @ObservedObject private var liveActivity = AgentLiveActivityManager.shared
   @AppStorage("sessions.activeOnlyFilter") private var activeOnly = false
   let open: (SessionInfo) -> Void
   let showGlobal: () -> Void
@@ -582,6 +584,16 @@ private struct SessionsPane: View {
             )
           }
           Divider()
+          Button {
+            liveActivity.setEnabled(!liveActivity.isEnabled)
+          } label: {
+            Label(
+              liveActivity.isEnabled ? "灵动岛实时活动（已开启）" : "开启灵动岛实时活动",
+              systemImage: liveActivity.isEnabled
+                ? "checkmark.circle.fill"
+                : "platter.filled.top.and.arrow.up.iphone"
+            )
+          }
           Button("刷新列表", systemImage: "arrow.clockwise", action: model.refresh)
           Button("设置与外观", systemImage: "gearshape", action: showSettings)
         } label: {

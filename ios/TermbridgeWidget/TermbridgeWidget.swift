@@ -9,7 +9,7 @@ struct TermbridgeWidgetEntry: TimelineEntry {
   let isPaired: Bool
 
   var attentionCount: Int { sessions.filter(\.needsAttention).count }
-  var activeCount: Int { sessions.filter { $0.isWorking || $0.isActive }.count }
+  var activeCount: Int { sessions.filter(\.isWorking).count }
   var topSession: SessionInfo? { sessions.first }
 
   static func live() -> TermbridgeWidgetEntry {
@@ -334,7 +334,8 @@ struct TermbridgeStatusWidgetView: View {
 
   private func statusColor(_ session: SessionInfo) -> Color {
     if session.needsAttention { return .red }
-    if session.isWorking || session.isActive { return .blue }
+    if session.isWorking { return .blue }
+    if session.isDone { return .green }
     return .secondary
   }
 }
@@ -362,5 +363,6 @@ struct TermbridgeStatusWidget: Widget {
 struct TermbridgeWidgetBundle: WidgetBundle {
   var body: some Widget {
     TermbridgeStatusWidget()
+    TermbridgeLiveActivity()
   }
 }
