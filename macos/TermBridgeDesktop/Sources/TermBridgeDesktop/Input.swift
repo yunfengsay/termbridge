@@ -15,7 +15,7 @@ import ApplicationServices
         guard AXIsProcessTrusted() else { throw DesktopFailure("Accessibility permission is required for TermBridge Desktop") }
     }
 
-    func pointer(_ args: [String: Any], geometry: DesktopGeometry) throws {
+    func pointer(_ args: [String: Any], geometry: DesktopGeometry) async throws {
         try requirePermission()
         let point = try geometry.point(x: finiteNumber(args["x"], name: "x", range: 0...1),
                                        y: finiteNumber(args["y"], name: "y", range: 0...1))
@@ -24,7 +24,12 @@ import ApplicationServices
         let button = try integerNumber(args["button"] ?? 0, name: "button", range: 0...2)
         position = point
         if action == "click" {
-            mouse(button: button, down: true, point: point); mouse(button: button, down: false, point: point)
+            source?.localEventsSuppressionInterval = 0
+            CGEvent(mouseEventSource: source, mouseType: .mouseMoved, mouseCursorPosition: point,
+                    mouseButton: .left)?.post(tap: .cghidEventTap)
+            mouse(button: button, down: true, point: point)
+            try? await Task.sleep(nanoseconds: 14_000_000)
+            mouse(button: button, down: false, point: point)
         } else if action == "down" { buttons.insert(button); mouse(button: button, down: true, point: point) }
         else if action == "up" { buttons.remove(button); mouse(button: button, down: false, point: point) }
         else {

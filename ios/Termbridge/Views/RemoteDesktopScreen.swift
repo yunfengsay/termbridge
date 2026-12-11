@@ -292,6 +292,13 @@ private struct RemoteDesktopWebView: UIViewRepresentable {
     let web = WKWebView(frame: .zero, configuration: config)
     web.navigationDelegate = context.coordinator
     web.scrollView.isScrollEnabled = false
+    web.scrollView.bounces = false
+    web.scrollView.bouncesZoom = false
+    web.scrollView.minimumZoomScale = 1.0
+    web.scrollView.maximumZoomScale = 1.0
+    web.scrollView.pinchGestureRecognizer?.isEnabled = false
+    web.scrollView.contentInsetAdjustmentBehavior = .never
+    web.scrollView.delegate = context.coordinator
     web.isOpaque = false
     web.backgroundColor = .systemBackground
     web.scrollView.backgroundColor = .systemBackground
@@ -308,11 +315,13 @@ private struct RemoteDesktopWebView: UIViewRepresentable {
   func updateUIView(_ view: WKWebView, context: Context) { context.coordinator.setActive(active); context.coordinator.configureAppearance() }
   static func dismantleUIView(_ view: WKWebView, coordinator: Coordinator) {
     coordinator.setActive(false)
+    view.scrollView.delegate = nil
     view.configuration.userContentController.removeScriptMessageHandler(forName: "desktop")
     view.navigationDelegate = nil
   }
 
-  final class Coordinator: NSObject, WKNavigationDelegate, WKScriptMessageHandler, TermbridgeClientListener {
+  final class Coordinator: NSObject, WKNavigationDelegate, WKScriptMessageHandler, UIScrollViewDelegate, TermbridgeClientListener {
+    func viewForZooming(in scrollView: UIScrollView) -> UIView? { nil }
     weak var web: WKWebView?
     var baseURL: URL?
     private let controls: DesktopControls

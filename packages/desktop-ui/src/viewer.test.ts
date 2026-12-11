@@ -39,7 +39,7 @@ function fixture(animationFrames = true, options: { videoCodecs?: string[]; vide
       async open(message: any) { return message.bytes; }, close() {},
     }) }), MutationObserver: class { observe() {} },
     setTimeout(fn: Function) { timers.set(++timer, fn); return timer; }, clearTimeout(id: number) { timers.delete(id); },
-    setInterval(fn: Function) { intervals.set(++timer, fn); return timer; }, clearInterval(id: number) { intervals.delete(id); }, requestAnimationFrame(fn: Function) { if (animationFrames) fn(); return 1; }, cancelAnimationFrame() {},
+    setInterval(fn: Function) { intervals.set(++timer, fn); return timer; }, clearInterval(id: number) { intervals.delete(id); }, requestAnimationFrame(fn: Function) { if (animationFrames) fn(); return 1; }, cancelAnimationFrame() {}, queueMicrotask,
     TextEncoder, TextDecoder, Uint8Array, DataView, console, desktopGeometry, sourcePoint, zoomAround, DesktopRequests,
     DesktopVideoPlayer, mapDomKeyToMacKeyCode,
     detectHardwareVideoCodecs: async () => options.videoCodecs ?? [],
@@ -416,6 +416,91 @@ test('missing Accessibility permission shows actionable banner without dropping 
     });
     await f.flush();
     assert.equal(f.element('access-banner').hidden, true);
+    f.window.Desktop.disconnected();
+  } finally {
+    delete (globalThis as any).VideoDecoder;
+    delete (globalThis as any).EncodedVideoChunk;
+    (globalThis as any).document = origDocument;
+  }
+});
+
+test('zoomed touch tap after pinch-zoom + dynamic resize emits atomic video click and recovers from dropped pointerup', async () => {
+  let activeDecoder: any = null;
+  class ResizeDecoder {
+    state = 'unconfigured';
+    decodeQueueSize = 0;
+    private out: Function;
+    constructor(init: any) { this.out = init.output; activeDecoder = this; }
+    configure() { this.state = 'configured'; }
+    decode(chunk: any) {
+      const isHiRes = chunk.timestamp >= 20000;
+      this.out({ displayWidth: isHiRes ? 2560 : 1440, displayHeight: isHiRes ? 1440 : 810, close() {} });
+    }
+    close() { this.state = 'closed'; }
+  }
+  class Chunk { timestamp: number; constructor(init: any) { this.timestamp = init.timestamp; } }
+  (globalThis as any).VideoDecoder = ResizeDecoder;
+  (globalThis as any).EncodedVideoChunk = Chunk;
+  const origDocument = (globalThis as any).document;
+  try {
+    const f = fixture(true, { videoCodecs: ['hevc'] });
+    (globalThis as any).document = { createElement: () => f.element('video-canvas') };
+    await f.window.Desktop.start({});
+    const id = f.messages.filter(m => m.t === 'desktop_open').at(-1).id;
+    f.window.Desktop.receive({ t: 'desktop_ready', id }); await f.flush();
+    f.window.Desktop.receive({
+      t: 'desktop_data', id, sequence: 1,
+      bytes: new Uint8Array([1, ...new TextEncoder().encode(JSON.stringify({ event: 'backend', mode: 'native', streaming: 1, flowControl: 0, video: 1, codec: 'hevc', fps: 60 }))]),
+    });
+    await f.flush();
+
+    const makePacket = (w: number, h: number, ptsUs: number) => {
+      const codecBytes = new TextEncoder().encode('hvc1.1.6.L120.90');
+      const desc = new Uint8Array([1, 1, 96, 0, 0, 0, 144, 0, 0, 0, 0, 0, 120]);
+      const sample = new Uint8Array([0, 0, 0, 4, 0x26, 0x01, 0xaf, 0x00]);
+      const body = new Uint8Array(22 + codecBytes.length + desc.length + sample.length);
+      const dv = new DataView(body.buffer);
+      body[0] = 1; body[1] = 2; body[2] = 3;
+      dv.setUint16(4, 1); dv.setUint16(6, w); dv.setUint16(8, h);
+      dv.setUint32(10, 1); dv.setUint32(14, ptsUs);
+      dv.setUint16(18, codecBytes.length); dv.setUint16(20, desc.length);
+      body.set(codecBytes, 22); body.set(desc, 22 + codecBytes.length); body.set(sample, 22 + codecBytes.length + desc.length);
+      const packet = new Uint8Array(1 + 4 + body.length);
+      packet[0] = 2;
+      new DataView(packet.buffer).setUint32(1, body.length);
+      packet.set(body, 5);
+      return packet;
+    };
+
+    f.window.Desktop.receive({ t: 'desktop_data', id, sequence: 2, bytes: makePacket(1440, 810, 1000) });
+    await f.flush();
+
+    const touch = f.element('touch');
+    // 1. Two-finger pinch to ~300% zoom, deliberately dropping pointerup for pointerId=11 (iOS WebKit edge-lift bug!)
+    touch.onpointerdown({ pointerType: 'touch', pointerId: 10, isPrimary: true, clientX: 160, clientY: 350, preventDefault() {} });
+    touch.onpointerdown({ pointerType: 'touch', pointerId: 11, isPrimary: false, clientX: 260, clientY: 350, preventDefault() {} });
+    touch.onpointermove({ pointerType: 'touch', pointerId: 10, clientX: 60, clientY: 350 });
+    touch.onpointermove({ pointerType: 'touch', pointerId: 11, clientX: 360, clientY: 350 });
+    touch.onpointerup({ pointerType: 'touch', pointerId: 10, clientX: 60, clientY: 350 });
+    // Note: pointerId 11 never fires pointerup — simulates WKWebView lost pointer after wide pinch!
+
+    // Dynamic 2560x1440 upgrade arrives while zoomed
+    f.window.Desktop.receive({ t: 'desktop_data', id, sequence: 3, bytes: makePacket(2560, 1440, 30000) });
+    await f.flush();
+    assert.ok(activeDecoder);
+
+    // 2. User now taps with a fresh single finger (with 10px thumb roll < 12px tap slop)
+    const before = f.sent.length;
+    touch.onpointerdown({ pointerType: 'touch', pointerId: 12, isPrimary: true, clientX: 206, clientY: 350, preventDefault() {} });
+    touch.onpointermove({ pointerType: 'touch', pointerId: 12, clientX: 214, clientY: 355 });
+    touch.onpointerup({ pointerType: 'touch', pointerId: 12, clientX: 214, clientY: 355 });
+    await f.flush();
+
+    const cmds = f.sent.slice(before).filter(b => b[0] === 1).map(b => JSON.parse(new TextDecoder().decode(new Uint8Array(b.slice(1)))));
+    const clicks = cmds.filter(c => c.op === 'pointer' && c.action === 'click');
+    assert.equal(clicks.length, 1, 'Zoomed tap after leaked pinch pointer must emit exactly one atomic left click');
+    assert.equal(clicks[0].button, 0);
+    assert.equal(cmds.filter(c => c.op === 'pointer' && c.action === 'move').length, 0, 'Atomic video click must not emit spurious move/drag');
     f.window.Desktop.disconnected();
   } finally {
     delete (globalThis as any).VideoDecoder;

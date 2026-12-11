@@ -141,7 +141,12 @@ function sendVideoPointer(p, mask) {
   }
   if (videoMoveRaf) { cancelAnimationFrame(videoMoveRaf); videoMoveRaf = 0; }
   pendingVideoMove = null;
-  command('pointer', { action: 'move', x: nx, y: ny });
+  // Only send a preceding move when pressing a button down (never while already held before up,
+  // which macOS Input.swift would convert into a spurious leftMouseDragged mid-click).
+  const pressing = (mask & ~videoButtons) !== 0;
+  if (pressing && videoButtons === 0) {
+    command('pointer', { action: 'move', x: nx, y: ny });
+  }
   for (const [bit, button] of [[1, 0], [2, 2], [4, 1]]) {
     if ((mask & bit) !== (videoButtons & bit)) {
       command('pointer', { action: (mask & bit) ? 'down' : 'up', x: nx, y: ny, button });
@@ -157,7 +162,33 @@ function rawPointer(p, mask) {
 function pointer(x, y, mask = mouseMask) {
   const p = point(x, y, mouseMask !== 0); if (!p) { if (!mask) rawPointer(lastPoint, 0); return; } lastPoint = p; rawPointer(p, mask);
 }
-function click(x, y, right = false) { pointer(x, y, right ? 4 : 1); pointer(x, y, 0); }
+function showTapFeedback(clientX, clientY, right = false) {
+  if (typeof document === 'undefined' || !viewport?.getBoundingClientRect) return;
+  const rect = viewport.getBoundingClientRect();
+  const ring = document.createElement('div');
+  ring.className = right ? 'tap-ripple tap-ripple-right' : 'tap-ripple';
+  ring.style.left = `${clientX - rect.left}px`;
+  ring.style.top = `${clientY - rect.top}px`;
+  viewport.appendChild(ring);
+  setTimeout(() => ring.remove(), 320);
+}
+function click(x, y, right = false) {
+  const p = point(x, y, false);
+  if (!p) return;
+  lastPoint = p;
+  showTapFeedback(x, y, right);
+  if (connected && active?.videoMode) {
+    if (videoMoveRaf) { cancelAnimationFrame(videoMoveRaf); videoMoveRaf = 0; }
+    pendingVideoMove = null;
+    videoButtons = 0;
+    const nx = Math.max(0, Math.min(1, p.x / Math.max(1, width - 1)));
+    const ny = Math.max(0, Math.min(1, p.y / Math.max(1, height - 1)));
+    command('pointer', { action: 'click', x: nx, y: ny, button: right ? 1 : 0 });
+    return;
+  }
+  rawPointer(p, right ? 4 : 1);
+  rawPointer(p, 0);
+}
 function release() {
   mouseMask = 0; videoButtons = 0; pendingVideoMove = null;
   if (videoMoveRaf) { cancelAnimationFrame(videoMoveRaf); videoMoveRaf = 0; }
@@ -555,15 +586,60 @@ touch.addEventListener('wheel', e => {
 }, { passive: false });
 
 const fingers = new Map(); let gesture, hold;
+const TAP_SLOP_PX = 12;
+const HOLD_DRAG_MS = 450;
 const center = () => { const p = [...fingers.values()]; return { x: (p[0].x + p[1].x) / 2, y: (p[0].y + p[1].y) / 2, distance: Math.hypot(p[0].x - p[1].x, p[0].y - p[1].y) }; };
+const pruneStaleFingers = () => {
+  const now = Date.now();
+  for (const [id, info] of fingers) {
+    if (now - info.at > 15_000) fingers.delete(id);
+  }
+};
+// Prevent iOS WKWebView native pinch-zoom / double-tap / callout gestures from fighting JS gestures,
+// and reconcile `fingers` whenever the OS reports zero active touches so no ghost finger can ever lock clicks.
+for (const ev of ['gesturestart', 'gesturechange', 'gestureend']) {
+  touch.addEventListener?.(ev, e => e.preventDefault(), { passive: false });
+}
+touch.addEventListener?.('touchstart', e => {
+  if (e.touches && e.touches.length <= 1 && fingers.size > 0) {
+    // OS reports a fresh single touch while stale pointers lingered from an interrupted pinch.
+    clearTimeout(hold); fingers.clear(); gesture = undefined;
+  }
+  e.preventDefault();
+}, { passive: false });
+touch.addEventListener?.('touchmove', e => e.preventDefault(), { passive: false });
+for (const ev of ['touchend', 'touchcancel']) {
+  touch.addEventListener?.(ev, e => {
+    if (e.touches && e.touches.length === 0) {
+      queueMicrotask(() => {
+        if (fingers.size > 0) {
+          clearTimeout(hold);
+          if (mouseMask) { mouseMask = 0; rawPointer(lastPoint, 0); }
+          fingers.clear();
+          gesture = undefined;
+        }
+      });
+    }
+  }, { passive: true });
+}
 touch.onpointerdown = e => {
-  e.preventDefault(); touch.setPointerCapture(e.pointerId); active?.rfb?.focus();
+  e.preventDefault();
+  try { touch.setPointerCapture?.(e.pointerId); } catch {}
+  active?.rfb?.focus();
   if (e.pointerType === 'mouse') { if (!point(e.clientX, e.clientY)) return; mouseMask |= e.button === 2 ? 4 : e.button === 1 ? 2 : 1; pointer(e.clientX, e.clientY); return; }
-  fingers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+  pruneStaleFingers();
+  if (e.isPrimary === true && fingers.size > 0 && !fingers.has(e.pointerId)) {
+    // A new primary touch cannot coexist with an earlier active primary touch; clear leaked pointers.
+    clearTimeout(hold);
+    if (mouseMask) { mouseMask = 0; rawPointer(lastPoint, 0); }
+    fingers.clear();
+    gesture = undefined;
+  }
+  fingers.set(e.pointerId, { x: e.clientX, y: e.clientY, at: Date.now() });
   if (fingers.size === 1) {
     gesture = { x: e.clientX, y: e.clientY, lastX: e.clientX, lastY: e.clientY, moved: false, drag: dragMode, multi: false, at: Date.now() };
     if (dragMode) { mouseMask = 1; pointer(e.clientX, e.clientY); }
-    hold = setTimeout(() => { if (gesture && !gesture.moved && fingers.size === 1) { gesture.drag = true; mouseMask = 1; pointer(gesture.x, gesture.y); } }, 350);
+    hold = setTimeout(() => { if (gesture && !gesture.moved && fingers.size === 1) { gesture.drag = true; mouseMask = 1; pointer(gesture.x, gesture.y); } }, HOLD_DRAG_MS);
   } else if (fingers.size === 2) {
     clearTimeout(hold); if (mouseMask) { mouseMask = 0; pointer(e.clientX, e.clientY); }
     const c = center(); gesture = { multi: true, start: c, last: c, zoom, geometry, panX, panY, moved: false, mode: '', at: Date.now() };
@@ -572,7 +648,7 @@ touch.onpointerdown = e => {
 touch.onpointermove = e => {
   if (e.pointerType === 'mouse') { pointer(e.clientX, e.clientY); return; }
   if (!fingers.has(e.pointerId) || !gesture) return;
-  fingers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+  fingers.set(e.pointerId, { x: e.clientX, y: e.clientY, at: Date.now() });
   if (gesture.multi) {
     if (fingers.size !== 2) return;
     const c = center(), ratio = c.distance / Math.max(1, gesture.start.distance);
@@ -589,7 +665,7 @@ touch.onpointermove = e => {
     else { panX += c.x - gesture.last.x; panY += c.y - gesture.last.y; layout(); }
     gesture.last = c;
   } else {
-    if (Math.hypot(e.clientX - gesture.x, e.clientY - gesture.y) > 8) { gesture.moved = true; clearTimeout(hold); }
+    if (Math.hypot(e.clientX - gesture.x, e.clientY - gesture.y) > TAP_SLOP_PX) { gesture.moved = true; clearTimeout(hold); }
     if (gesture.drag) pointer(e.clientX, e.clientY);
     else if (gesture.moved) { panX += e.clientX - gesture.lastX; panY += e.clientY - gesture.lastY; layout(); }
     gesture.lastX = e.clientX; gesture.lastY = e.clientY;
@@ -598,8 +674,11 @@ touch.onpointermove = e => {
 function pointerEnd(e, cancelled = false) {
   clearTimeout(hold);
   if (e.pointerType === 'mouse') { mouseMask &= ~(e.button === 2 ? 4 : e.button === 1 ? 2 : 1); pointer(e.clientX, e.clientY); return; }
-  fingers.delete(e.pointerId);
-  if (!gesture) return;
+  const hadFinger = fingers.delete(e.pointerId);
+  if (!hadFinger || !gesture) {
+    if (!fingers.size) gesture = undefined;
+    return;
+  }
   if (!cancelled && !gesture.moved && !gesture.drag && Date.now() - gesture.at < 700) {
     if (gesture.multi && fingers.size === 1) { click(gesture.start.x, gesture.start.y, true); gesture.moved = true; }
     else if (!gesture.multi) click(e.clientX, e.clientY);
@@ -609,6 +688,15 @@ function pointerEnd(e, cancelled = false) {
 }
 touch.onpointerup = e => pointerEnd(e);
 touch.onpointercancel = e => { pointerEnd(e, true); release(); };
+touch.onlostpointercapture = e => {
+  if (e.pointerType !== 'mouse' && fingers.has(e.pointerId)) pointerEnd(e, true);
+};
+window.addEventListener('pointerup', e => {
+  if (e.pointerType !== 'mouse' && fingers.has(e.pointerId)) pointerEnd(e);
+});
+window.addEventListener('pointercancel', e => {
+  if (e.pointerType !== 'mouse' && fingers.has(e.pointerId)) { pointerEnd(e, true); release(); }
+});
 function syncFramebuffer() {
   if (backend !== 'system') return;
   const canvas = screen.querySelector('canvas');

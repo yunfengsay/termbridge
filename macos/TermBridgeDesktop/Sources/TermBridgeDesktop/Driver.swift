@@ -107,7 +107,7 @@ final class DesktopOutput: @unchecked Sendable {
                 }
                 let display = displayID ?? capture.geometry?.displayID ?? CGMainDisplayID()
                 guard capture.displays().contains(where: { ($0["id"] as? UInt32) == display }) else { throw DesktopFailure("Display is no longer available") }
-                try input.pointer(message, geometry: DesktopGeometry(displayID: display, bounds: CGDisplayBounds(display)))
+                try await input.pointer(message, geometry: DesktopGeometry(displayID: display, bounds: CGDisplayBounds(display)))
                 data = ["state": "delivered"]
             case "key": try input.key(message); data = ["state": "delivered"]
             case "text":
