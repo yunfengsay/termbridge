@@ -190,9 +190,49 @@ final class PhaseP0Tests: XCTestCase {
       sessions: [idleNoisy],
       now: now
     )
-    XCTAssertEqual(idleSnap?.phase, .idle)
-    XCTAssertEqual(idleSnap?.headlineTip, "~/code/fenggu")
-    XCTAssertTrue(idleSnap?.isEquivalentContent(to: idleSnap!) == true)
+    XCTAssertNil(idleSnap, "Idle sessions should stay off the Dynamic Island to save power")
+
+    let staleDone = SessionInfo(
+      sessionID: "herdr:w4:p1",
+      command: "codex",
+      cols: 80,
+      rows: 24,
+      createdAtMilliseconds: (now.timeIntervalSince1970 - 1_000) * 1000,
+      viewers: 0,
+      source: "herdr",
+      name: "旧任务",
+      workspace: "旧任务",
+      status: "done",
+      completedAtMilliseconds: (now.timeIntervalSince1970 - 600) * 1000
+    )
+    XCTAssertNil(
+      AgentLiveActivitySnapshot.build(hostName: "Mac mini", sessions: [staleDone, idleNoisy], now: now),
+      "Stale completed sessions (>3m) should auto-dismiss and stay off the island"
+    )
+
+    let noisyJustDone = SessionInfo(
+      sessionID: "herdr:w5:p1",
+      command: "agy",
+      cols: 80,
+      rows: 24,
+      createdAtMilliseconds: (now.timeIntervalSince1970 - 600) * 1000,
+      viewers: 0,
+      source: "herdr",
+      name: "风骨",
+      workspace: "风骨",
+      status: "done",
+      cwd: "/Users/alice/code/fenggu",
+      completedAtMilliseconds: now.timeIntervalSince1970 * 1000,
+      preview: "| Press Shift+Tab to switch agent modes"
+    )
+    let cleanTipSnap = AgentLiveActivitySnapshot.build(
+      hostName: "Mac mini",
+      sessions: [noisyJustDone],
+      now: now
+    )
+    XCTAssertEqual(cleanTipSnap?.phase, .completed)
+    XCTAssertEqual(cleanTipSnap?.headlineTip, "~/code/fenggu")
+    XCTAssertTrue(cleanTipSnap?.isEquivalentContent(to: cleanTipSnap!) == true)
   }
 
   func testBrainTimelineChronologicalInterleavingAndToolCoalescing() {

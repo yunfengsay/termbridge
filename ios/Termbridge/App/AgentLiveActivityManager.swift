@@ -90,6 +90,10 @@ final class AgentLiveActivityManager: ObservableObject {
     }
 
     let hasNewCompletion = !newlyCompleted.isEmpty
+    let isTerminalCompletion = snapshot.phase == .completed
+      && snapshot.workingCount == 0
+      && snapshot.attentionCount == 0
+
     if !force, !hasNewCompletion, let previous = lastSnapshot,
       previous.isEquivalentContent(to: snapshot)
     {
@@ -102,13 +106,17 @@ final class AgentLiveActivityManager: ObservableObject {
     let completionAlertBody = snapshot.headlineTip.isEmpty
       ? "\(profile.displayName) · 已完成 \(snapshot.completedCount) 个任务"
       : snapshot.headlineTip
+    let autoDismissAt: Date? = isTerminalCompletion
+      ? Date().addingTimeInterval(3 * 60)
+      : nil
 
     Task { [weak self] in
       await self?.applyActivityUpdate(
         hostID: hostID,
         snapshot: snapshot,
         alertTitle: completionAlertTitle,
-        alertBody: completionAlertBody
+        alertBody: completionAlertBody,
+        autoDismissAt: autoDismissAt
       )
     }
   }
@@ -123,7 +131,8 @@ final class AgentLiveActivityManager: ObservableObject {
     hostID: String,
     snapshot: AgentLiveActivitySnapshot,
     alertTitle: String?,
-    alertBody: String
+    alertBody: String,
+    autoDismissAt: Date?
   ) async {
     #if canImport(ActivityKit) && os(iOS)
     guard #available(iOS 16.2, *) else { return }
@@ -136,7 +145,7 @@ final class AgentLiveActivityManager: ObservableObject {
 
     let content = ActivityContent(
       state: snapshot,
-      staleDate: Date().addingTimeInterval(30 * 60)
+      staleDate: autoDismissAt ?? Date().addingTimeInterval(15 * 60)
     )
 
     let existing = Activity<AgentLiveActivityAttributes>.activities
@@ -161,18 +170,25 @@ final class AgentLiveActivityManager: ObservableObject {
       } else {
         await current.update(content)
       }
-      isActive = true
+      if let autoDismissAt {
+        // Let iOS automatically tear down the completed summary after 3 minutes with zero app CPU.
+        await current.end(content, dismissalPolicy: .after(autoDismissAt))
+      }
+      isActive = !Activity<AgentLiveActivityAttributes>.activities.isEmpty
       lastError = nil
       return
     }
 
     do {
-      _ = try Activity.request(
+      let created = try Activity.request(
         attributes: AgentLiveActivityAttributes(hostID: hostID),
         content: content,
         pushType: nil
       )
-      isActive = true
+      if let autoDismissAt {
+        await created.end(content, dismissalPolicy: .after(autoDismissAt))
+      }
+      isActive = !Activity<AgentLiveActivityAttributes>.activities.isEmpty
       lastError = nil
     } catch {
       lastError = error.localizedDescription

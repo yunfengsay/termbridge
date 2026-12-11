@@ -78,7 +78,7 @@ struct ConnectionSettingsView: View {
             .foregroundStyle(.orange)
           }
         } header: { Text("界面") } footer: {
-          Text("自动：支持的 Agent 使用对话视图，其余使用终端。灵动岛仅在状态变化与任务完成时增量刷新，耗电极低。")
+          Text("自动：支持的 Agent 使用对话视图，其余使用终端。灵动岛仅在有任务运行、需审批或刚完成时出现，完成后 3 分钟自动收起，省电不常驻。")
         }
         .onAppear { liveActivity.refreshAuthorizationStatus() }
 

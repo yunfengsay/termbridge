@@ -79,12 +79,14 @@ struct AgentLiveActivitySnapshot: Codable, Hashable, Sendable {
     let working = ordered.filter(\.isWorking)
     let done = ordered.filter(\.isDone)
 
-    let recentCompletedWindow: TimeInterval = 5 * 60
+    let recentCompletedWindow: TimeInterval = 3 * 60
     let recentDone = done.first { session in
       guard let completedAt = session.completedAt else { return false }
-      return now.timeIntervalSince(completedAt) <= recentCompletedWindow
+      let age = now.timeIntervalSince(completedAt)
+      return age >= -5 && age <= recentCompletedWindow
     }
 
+    // Event-driven only: stay completely off the Dynamic Island when everything is idle/quiet.
     let phase: Phase
     let primary: SessionInfo?
     let statusLabel: String
@@ -103,15 +105,7 @@ struct AgentLiveActivitySnapshot: Codable, Hashable, Sendable {
     } else if let recentDone {
       phase = .completed
       primary = recentDone
-      statusLabel = "已完成"
-    } else if let firstDone = done.first {
-      phase = .completed
-      primary = firstDone
-      statusLabel = "已完成"
-    } else if let firstAny = ordered.first {
-      phase = .idle
-      primary = firstAny
-      statusLabel = firstAny.statusTag
+      statusLabel = "刚刚完成"
     } else {
       return nil
     }
