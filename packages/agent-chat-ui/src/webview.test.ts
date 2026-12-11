@@ -119,3 +119,64 @@ for (const platform of ['windows', 'apple', 'android'] as const) {
     assert.ok(encodings.every(value => value === (platform === 'android' ? 'string' : 'object')));
   });
 }
+
+test('append binds requestAnimationFrame to window scope, coalesces bursts, and falls back to timer when rAF is suspended', () => {
+  const root = new Element('div');
+  const document = {
+    hidden: false,
+    getElementById: (id: string) => id === 'chat' ? root : null,
+    createElement: (tag: string) => new Element(tag),
+    documentElement: { dataset: {} as Record<string, string> },
+  };
+  let nextFrameId = 1;
+  let nextTimerId = 1;
+  const frames = new Map<number, () => void>();
+  const timers = new Map<number, () => void>();
+  const scope: Record<string, unknown> & { termbridgeChat?: { receive(data: unknown): void } } = {
+    document,
+    webkit: { messageHandlers: { agentChat: { postMessage: () => {} } } },
+    requestAnimationFrame(this: unknown, cb: () => void) {
+      assert.equal(this, scope, 'requestAnimationFrame must be called with window as receiver');
+      const id = nextFrameId++;
+      frames.set(id, cb);
+      return id;
+    },
+    cancelAnimationFrame(this: unknown, id: number) {
+      assert.equal(this, scope, 'cancelAnimationFrame must be called with window as receiver');
+      frames.delete(id);
+    },
+    setTimeout(this: unknown, cb: () => void) {
+      assert.equal(this, scope, 'setTimeout must be called with window as receiver');
+      const id = nextTimerId++;
+      timers.set(id, cb);
+      return id;
+    },
+    clearTimeout(this: unknown, id: number) {
+      assert.equal(this, scope, 'clearTimeout must be called with window as receiver');
+      timers.delete(id);
+    },
+  };
+  script.runInContext(createContext({ window: scope }));
+  const receiver = scope.termbridgeChat!;
+  receiver.receive({ op: 'snapshot', generation: 3, status: 'ready', capabilities, messages: [message('m1', 'first', 1)] });
+
+  // Coalesce multiple appends in one frame and flush on rAF (clearing timer fallback).
+  receiver.receive({ op: 'append', generation: 3, status: 'working', capabilities, messages: [message('m2', 'burst-a', 2)] });
+  receiver.receive({ op: 'append', generation: 3, status: 'working', capabilities, messages: [message('m3', 'burst-b', 3)] });
+  assert.equal(frames.size, 1);
+  assert.equal(timers.size, 1);
+  const frameCb = [...frames.values()][0]!;
+  frameCb();
+  assert.equal(timers.size, 0, 'flushing via rAF must clear fallback timer');
+  assert.ok(text(root).includes('burst-a'));
+  assert.ok(text(root).includes('burst-b'));
+
+  // If rAF never fires (occluded/offscreen WebView), timer fallback still flushes and cancels rAF.
+  receiver.receive({ op: 'append', generation: 3, status: 'ready', capabilities, messages: [message('m4', 'fallback-msg', 4)] });
+  assert.equal(frames.size, 1);
+  assert.equal(timers.size, 1);
+  const timerCb = [...timers.values()][0]!;
+  timerCb();
+  assert.equal(frames.size, 0, 'flushing via fallback timer must cancel pending rAF');
+  assert.ok(text(root).includes('fallback-msg'));
+});

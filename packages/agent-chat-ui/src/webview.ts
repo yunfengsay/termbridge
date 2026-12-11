@@ -56,17 +56,51 @@ export function startChatSurface(host: WebViewHost, root: HTMLElement, scope: Ch
   // spinning behind a locked screen.
   document.addEventListener?.('visibilitychange', () => {
     document.documentElement.dataset.hidden = document.hidden ? '1' : '';
-    if (!document.hidden) reflow();
+    if (!document.hidden) {
+      if (pendingAppend) flushAppend();
+      reflow();
+    }
   });
 
-  const raf = (scope as unknown as { requestAnimationFrame?: (cb: () => void) => number }).requestAnimationFrame;
+  const rawRaf = (scope as unknown as { requestAnimationFrame?: (cb: () => void) => number }).requestAnimationFrame;
+  const rawCancelRaf = (scope as unknown as { cancelAnimationFrame?: (id: number) => void }).cancelAnimationFrame;
+  const rawSetTimeout = (scope as unknown as { setTimeout?: (cb: () => void, ms: number) => ReturnType<typeof setTimeout> }).setTimeout;
+  const rawClearTimeout = (scope as unknown as { clearTimeout?: (id: ReturnType<typeof setTimeout>) => void }).clearTimeout;
+  const raf = typeof rawRaf === 'function' ? (cb: () => void) => rawRaf.call(scope, cb) : undefined;
+  const cancelRaf = typeof rawCancelRaf === 'function' ? (id: number) => rawCancelRaf.call(scope, id) : undefined;
+  const scheduleTimeout = typeof rawSetTimeout === 'function'
+    ? (cb: () => void, ms: number) => rawSetTimeout.call(scope, cb, ms)
+    : undefined;
+  const cancelScheduledTimeout = typeof rawClearTimeout === 'function'
+    ? (id: ReturnType<typeof setTimeout>) => rawClearTimeout.call(scope, id)
+    : undefined;
+
   let pendingAppend: Extract<ShellMessage, { op: 'append' }> | undefined;
   let appendFrame: number | undefined;
+  let appendTimer: ReturnType<typeof setTimeout> | undefined;
   const flushAppend = (): void => {
-    appendFrame = undefined;
+    if (appendFrame !== undefined) {
+      const frame = appendFrame;
+      appendFrame = undefined;
+      cancelRaf?.(frame);
+    }
+    if (appendTimer !== undefined) {
+      const timer = appendTimer;
+      appendTimer = undefined;
+      cancelScheduledTimeout?.(timer);
+    }
     const queued = pendingAppend;
     pendingAppend = undefined;
     if (queued) view.append(queued);
+  };
+  const scheduleAppendFlush = (): void => {
+    if (document.hidden || !raf) {
+      flushAppend();
+      return;
+    }
+    if (appendFrame === undefined) appendFrame = raf(flushAppend);
+    // Fallback when a WebView window is occluded/offscreen and WebKit suspends rAF.
+    if (appendTimer === undefined && scheduleTimeout) appendTimer = scheduleTimeout(flushAppend, 32);
   };
 
   const receive = (data: unknown): void => {
@@ -92,16 +126,19 @@ export function startChatSurface(host: WebViewHost, root: HTMLElement, scope: Ch
         view.revealHistory();
         break;
       case 'append':
-        if (raf && pendingAppend && pendingAppend.generation === message.generation) {
-          pendingAppend = {
-            ...message,
-            messages: [...pendingAppend.messages, ...message.messages],
-          };
-        } else if (raf) {
-          if (pendingAppend) flushAppend();
-          pendingAppend = message;
-          if (appendFrame === undefined) appendFrame = raf(flushAppend);
+        if (raf && !document.hidden) {
+          if (pendingAppend && pendingAppend.generation === message.generation) {
+            pendingAppend = {
+              ...message,
+              messages: [...pendingAppend.messages, ...message.messages],
+            };
+          } else {
+            if (pendingAppend) flushAppend();
+            pendingAppend = message;
+          }
+          scheduleAppendFlush();
         } else {
+          if (pendingAppend) flushAppend();
           view.append(message);
         }
         break;
