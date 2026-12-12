@@ -10,6 +10,7 @@ export interface BrainRouterRunInput {
   requestId: string;
   text: string;
   clientPlatform: string;
+  originClientId?: number;
   requestedAgent?: string;
   sourceSessionId?: string;
   imageAttachment?: BrainImageAttachment;
@@ -205,6 +206,7 @@ export function createBrainRouter(deps: BrainRouterDeps): BrainRouter {
               requestId: msg.requestId,
               text: msg.text,
               clientPlatform: msg.clientPlatform || 'global-text',
+              originClientId: clientId,
               requestedAgent: msg.agent || undefined,
               sourceSessionId: msg.sourceSessionId,
               imageAttachment: msg.imageAttachment,

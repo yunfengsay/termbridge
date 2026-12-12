@@ -1277,4 +1277,74 @@ describe('HerdrBridge pane.process_info session identity fallback', () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it('renames a Herdr pane via agent.rename and pane.rename and refreshes the session name', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'termbridge-herdr-rename-'));
+    const socketPath = join(dir, 'herdr.sock');
+    let currentName = 'agy';
+    const calls: Array<{ method: string; params: Record<string, unknown> }> = [];
+    const server = net.createServer((connection) => {
+      let input = '';
+      connection.on('data', (chunk) => {
+        input += chunk.toString('utf8');
+        const newline = input.indexOf('\n');
+        if (newline === -1) return;
+        const req = JSON.parse(input.slice(0, newline)) as { id: string; method: string; params?: Record<string, unknown> };
+        calls.push({ method: req.method, params: req.params ?? {} });
+        if (req.method === 'agent.rename' && typeof req.params?.name === 'string') {
+          currentName = req.params.name;
+          connection.end(JSON.stringify({ id: req.id, result: { type: 'ok' } }) + '\n');
+          return;
+        }
+        if (req.method === 'pane.rename' && typeof req.params?.label === 'string') {
+          currentName = req.params.label;
+          connection.end(JSON.stringify({ id: req.id, result: { type: 'ok' } }) + '\n');
+          return;
+        }
+        if (req.method === 'session.snapshot') {
+          connection.end(JSON.stringify({
+            id: req.id,
+            result: {
+              type: 'session_snapshot',
+              snapshot: {
+                version: '0.9.3',
+                protocol: 22,
+                workspaces: [{ workspace_id: 'w1', label: 'TermBridge' }],
+                tabs: [],
+                layouts: [{ panes: [{ pane_id: 'w1:p7', rect: { width: 100, height: 40 } }] }],
+                panes: [{ pane_id: 'w1:p7', workspace_id: 'w1', tab_id: 'w1:t1', agent: 'agy', agent_status: 'idle', label: currentName, revision: 2 }],
+                agents: [{ pane_id: 'w1:p7', name: currentName, agent: 'agy', agent_status: 'idle' }],
+              },
+            },
+          }) + '\n');
+          return;
+        }
+        connection.end(JSON.stringify({ id: req.id, result: { type: 'ok' } }) + '\n');
+      });
+    });
+
+    await new Promise<void>((resolve, reject) => {
+      server.once('error', reject);
+      server.listen(socketPath, resolve);
+    });
+
+    try {
+      const bridge = new HerdrBridge({ socketPath, onOutput() {}, onExit() {} });
+      await bridge.refresh();
+      const session = bridge.sessions.get('herdr:w1:p7')!;
+      const renamed = await bridge.rename(session, '相机拍照');
+      assert.equal(renamed, '相机拍照');
+      assert.equal(bridge.sessions.get('herdr:w1:p7')?.name, '相机拍照');
+      assert.deepEqual(
+        calls.filter((c) => c.method === 'agent.rename' || c.method === 'pane.rename'),
+        [
+          { method: 'agent.rename', params: { target: 'w1:p7', name: '相机拍照' } },
+          { method: 'pane.rename', params: { pane_id: 'w1:p7', label: '相机拍照' } },
+        ],
+      );
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

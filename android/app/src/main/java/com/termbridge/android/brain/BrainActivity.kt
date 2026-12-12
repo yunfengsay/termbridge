@@ -204,6 +204,7 @@ class BrainActivity : AppCompatActivity(), TermbridgeClient.Listener {
     private val voiceDiagnostics = VoiceDiagnosticsController()
     private val pendingSpeechIds = mutableSetOf<String>()
     private val pendingSyntheses = mutableMapOf<String, PendingSynthesis>()
+    private val handledNavigationIds = mutableSetOf<String>()
     private val microphonePermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         if (granted) startVoiceInput() else {
             Snackbar.make(binding.root, R.string.brain_microphone_permission, Snackbar.LENGTH_LONG).show()
@@ -636,6 +637,7 @@ class BrainActivity : AppCompatActivity(), TermbridgeClient.Listener {
             "brain_voice_output_audio" -> handleRealtimeAudio(message)
             "brain_voice_status" -> handleRealtimeStatus(message)
             "brain_voice_tool_result" -> handleRealtimeToolResult(message)
+            com.termbridge.android.protocol.BrainSilentProtocol.OPEN_SESSION -> handleBrainOpenSession(message)
             "brain_voice_error" -> handleRealtimeVoiceError(message)
             "brain_voice_stopped" -> handleRealtimeVoiceStopped(message)
             "brain_transcribe_result" -> handleTranscriptionResult(message)
@@ -983,6 +985,25 @@ class BrainActivity : AppCompatActivity(), TermbridgeClient.Listener {
                 sessionId,
                 task.agent,
                 false,
+                SettingsStore.load(this).hostId,
+            ),
+        )
+    }
+
+    private fun handleBrainOpenSession(message: ControlMessage) {
+        val requestId = message.string("requestId").orEmpty().trim()
+        val sessionId = message.string("sessionId").orEmpty().trim()
+        if (requestId.isEmpty() || sessionId.isEmpty()) return
+        if (!handledNavigationIds.add("$requestId:$sessionId")) return
+        val name = message.string("name")?.trim()?.takeIf { it.isNotEmpty() } ?: sessionId
+        val source = message.string("source")?.trim()
+        retainingVoiceForChild = voiceConversation.active
+        startActivity(
+            TerminalActivity.attachIntent(
+                this,
+                sessionId,
+                name,
+                source == "herdr" || sessionId.startsWith("herdr:"),
                 SettingsStore.load(this).hostId,
             ),
         )

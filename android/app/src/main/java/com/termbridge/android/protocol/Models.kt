@@ -90,6 +90,7 @@ object BrainSilentProtocol {
     const val CANCEL_RESULT = "brain_cancel_result"
     const val TEXT_RESULT = "brain_text_result"
     const val TEXT_DELTA = "brain_text_delta"
+    const val OPEN_SESSION = "brain_open_session"
 }
 
 /** Host acknowledges before clients stop legacy polling. */

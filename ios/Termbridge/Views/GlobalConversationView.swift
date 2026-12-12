@@ -220,6 +220,18 @@ struct GlobalConversationView: View {
         showCallSheet = true
       }
     }
+    .onChange(of: model.pendingOpenSession) { _, next in
+      guard let nav = next else { return }
+      model.consumePendingOpenSession(nav.id)
+      if showCallSheet {
+        showCallSheet = false
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+          openSession(nav.sessionID, nav.name, nav.source)
+        }
+      } else {
+        openSession(nav.sessionID, nav.name, nav.source)
+      }
+    }
     .onDisappear { model.stop() }
   }
 

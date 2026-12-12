@@ -33,6 +33,19 @@ export interface VoiceToolView {
 
 export type BrainMemoryAction = 'read' | 'search' | 'upsert' | 'remove';
 
+export type ManageSessionAction = 'open' | 'create' | 'rename' | 'close';
+
+export interface ManageSessionRequest {
+  action: ManageSessionAction;
+  sessionId?: string;
+  sessionIds?: string[];
+  name?: string;
+  agent?: string;
+  cwd?: string;
+  open?: boolean;
+  force?: boolean;
+}
+
 export interface ControlToolEnvironment {
   now(): number;
   refreshAgents(): Promise<void>;
@@ -52,6 +65,7 @@ export interface ControlToolEnvironment {
   dispatchAgent(task: string, agent: string | undefined, callId: string): Promise<Record<string, unknown>>;
   continueAgent(sessionId: string, text: string): Promise<Record<string, unknown>>;
   cancelExecution(id: string): Promise<Record<string, unknown>>;
+  manageSession?(request: ManageSessionRequest): Promise<Record<string, unknown>>;
   completionReviews?(): Promise<Record<string, unknown>>;
   toolScript?(args: Record<string, unknown>, callId: string): Promise<Record<string, unknown>>;
 }

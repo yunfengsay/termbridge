@@ -52,6 +52,7 @@ final class GlobalConversationViewModel: ObservableObject {
   @Published private(set) var sharedLinks: [SharedLinkCard] = []
   @Published private(set) var isPreparingAttachments = false
   @Published var attachmentError: String?
+  @Published private(set) var pendingOpenSession: BrainSessionNavigation?
   @Published var modelTier: BrainModelTier = .advanced
   @Published var draft = ""
 
@@ -70,6 +71,7 @@ final class GlobalConversationViewModel: ObservableObject {
   private var pendingAttachment: BrainImageAttachmentInfo?
   private var pendingAccepted = false
   private var consecutiveReconnectFailures = 0
+  private var handledNavigationIDs: Set<String> = []
   private var fatal = false
   var started = false
 
@@ -134,6 +136,7 @@ final class GlobalConversationViewModel: ObservableObject {
 
   func stop() {
     started = false
+    pendingOpenSession = nil
     call.stop()
     dictation.cancel()
     reconnectWork?.cancel()
@@ -142,6 +145,12 @@ final class GlobalConversationViewModel: ObservableObject {
     pollWork = nil
     client?.disconnect()
     client = nil
+  }
+
+  func consumePendingOpenSession(_ id: String) {
+    if pendingOpenSession?.id == id {
+      pendingOpenSession = nil
+    }
   }
 
   func toggleDictation() {
@@ -569,6 +578,13 @@ extension GlobalConversationViewModel: TermbridgeClientListener {
         if let result = message.brainVoiceToolResult() {
           timeline.applyToolResult(result)
           syncPublishedTimeline()
+        }
+
+      case BrainSilentProtocol.openSession:
+        if let nav = BrainSessionNavigation(message: message),
+          handledNavigationIDs.insert(nav.id).inserted
+        {
+          pendingOpenSession = nav
         }
 
       case "brain_voice_ready", "brain_voice_transcript", "brain_voice_text",

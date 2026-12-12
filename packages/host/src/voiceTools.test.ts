@@ -31,6 +31,7 @@ test('voice tools register optional native UI beside their execution behavior', 
       { name: 'phone_action', category: 'device', execution: 'direct' },
       { name: 'home_assistant', category: 'device', execution: 'direct' },
       { name: 'cancel_execution', category: 'agent', execution: 'direct' },
+      { name: 'manage_session', category: 'agent', execution: 'direct' },
       { name: 'continue_agent', category: 'agent', execution: 'worker' },
       { name: 'dispatch_agent', category: 'agent', execution: 'worker' },
     ],
@@ -103,8 +104,80 @@ function environment(): VoiceToolEnvironment {
     homeAssistant: async () => ({ ok: false, code: 'not_configured', retryable: false }),
     continueAgent: async (sessionId, text) => ({ ok: true, sessionId, text }),
     cancelExecution: async (id) => ({ ok: true, id, kind: 'worker_task', status: 'cancelled' }),
+    manageSession: async (req) => {
+      if (req.action === 'open') {
+        return { ok: true, action: 'open', sessionId: req.sessionId, name: 'TermBridge', source: 'herdr', navigated: true, status: 'opened' };
+      }
+      if (req.action === 'create') {
+        return { ok: true, action: 'create', sessionId: 'herdr:w9:p1', name: req.name || 'agy', agent: req.agent || 'agy', source: 'herdr', opened: Boolean(req.open), status: 'created' };
+      }
+      if (req.action === 'rename') {
+        return { ok: true, action: 'rename', sessionId: req.sessionId, previousName: 'agy', name: req.name, source: 'herdr', status: 'renamed' };
+      }
+      return {
+        ok: true,
+        action: 'close',
+        closedCount: req.sessionIds?.length ?? 0,
+        skippedCount: 0,
+        failedCount: 0,
+        results: (req.sessionIds ?? []).map((id) => ({ sessionId: id, name: id, source: 'herdr', ok: true, status: 'closed' })),
+      };
+    },
   };
 }
+
+test('manage_session supports open, create, rename, batch close, and safe receipt cards', async () => {
+  const env = environment();
+  const handle = createVoiceToolHandler(env);
+
+  const openCall = { callId: 'ms-open', name: 'manage_session', arguments: { action: 'open', sessionId: 'herdr:w1:p1' } };
+  const openOut = await handle(openCall);
+  assert.equal(JSON.parse(openOut).ok, true);
+  assert.equal(startVoiceToolProgress(openCall).summary, '正在打开会话…');
+  assert.equal(finishVoiceToolProgress(openCall, openOut).summary, '已打开 TermBridge');
+  const openView = createVoiceToolView(openCall, openOut);
+  assert.equal(openView?.kind, 'receipt');
+  assert.equal(openView?.items[0]?.sessionId, 'herdr:w1:p1');
+  assert.equal(openView?.items[0]?.status, 'opened');
+
+  const createCall = { callId: 'ms-create', name: 'manage_session', arguments: { action: 'create', agent: 'agy', name: '相机调研', open: true } };
+  const createOut = await handle(createCall);
+  assert.equal(JSON.parse(createOut).opened, true);
+  assert.equal(createVoiceToolView(createCall, createOut)?.items[0]?.status, 'opened');
+
+  const renameCall = { callId: 'ms-rename', name: 'manage_session', arguments: { action: 'rename', sessionId: 'herdr:w1:p1', name: '相机拍照' } };
+  const renameOut = await handle(renameCall);
+  assert.equal(finishVoiceToolProgress(renameCall, renameOut).summary, '已改名为 相机拍照');
+  assert.equal(createVoiceToolView(renameCall, renameOut)?.items[0]?.subtitle, '原名：agy');
+
+  // Batch close omits sessionId on closed items while keeping openable sessionId on skipped working items.
+  env.manageSession = async () => ({
+    ok: true,
+    action: 'close',
+    closedCount: 1,
+    skippedCount: 1,
+    failedCount: 0,
+    results: [
+      { sessionId: 'herdr:w1:p2', name: '空闲会话', source: 'herdr', ok: true, status: 'closed' },
+      { sessionId: 'herdr:w1:p1', name: '运行中会话', source: 'herdr', ok: false, skipped: true, status: 'working', error: '正在运行中' },
+    ],
+  });
+  const closeCall = { callId: 'ms-close', name: 'manage_session', arguments: { action: 'close', sessionIds: ['herdr:w1:p2', 'herdr:w1:p1'] } };
+  const closeOut = await handle(closeCall);
+  const closeView = createVoiceToolView(closeCall, closeOut);
+  assert.equal(closeView?.items.length, 2);
+  assert.equal(closeView?.items[0]?.sessionId, undefined, 'closed session receipt must not stay openable');
+  assert.equal(closeView?.items[1]?.sessionId, 'herdr:w1:p1', 'skipped working session remains openable');
+
+  // Validation rejects missing args or oversized batches.
+  const badClose = JSON.parse(await handle({
+    callId: 'ms-bad',
+    name: 'manage_session',
+    arguments: { action: 'close', sessionIds: Array.from({ length: 11 }, (_, i) => `herdr:w1:p${i}`) },
+  }));
+  assert.equal(badClose.ok, false);
+  assert.match(badClose.error, /At most 10/);
+});
 
 test('HA tool uses the shared text/voice result and receipt UI, with execution-side policy', async () => {
   let calls = 0;
@@ -133,7 +206,7 @@ test('voice Brain exposes one deep workspace reader plus explicit mutation tools
   assert.deepEqual(VOICE_BRAIN_TOOLS.map((tool) => tool.name), [
     'completion_reviews',
     'tool_script',
-    'inspect_images', 'inspect_workspace', 'search_web', 'workspace_files', 'brain_memory', 'phone_action', 'home_assistant', 'cancel_execution', 'continue_agent', 'dispatch_agent',
+    'inspect_images', 'inspect_workspace', 'search_web', 'workspace_files', 'brain_memory', 'phone_action', 'home_assistant', 'cancel_execution', 'manage_session', 'continue_agent', 'dispatch_agent',
   ]);
   const handle = createVoiceToolHandler(environment());
   const roster = JSON.parse(await handle({

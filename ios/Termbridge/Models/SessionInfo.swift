@@ -112,6 +112,28 @@ enum BrainSilentProtocol {
   static let cancelResult = "brain_cancel_result"
   static let textResult = "brain_text_result"
   static let textDelta = "brain_text_delta"
+  static let openSession = "brain_open_session"
+}
+
+struct BrainSessionNavigation: Equatable, Identifiable, Sendable {
+  let id: String
+  let requestID: String
+  let sessionID: String
+  let name: String
+  let source: String
+
+  init?(message: ControlMessage) {
+    guard message.type == BrainSilentProtocol.openSession,
+      let requestID = message.string("requestId")?.trimmedNonEmpty,
+      let sessionID = message.string("sessionId")?.trimmedNonEmpty
+    else { return nil }
+    self.requestID = requestID
+    self.sessionID = sessionID
+    self.name = message.string("name")?.trimmedNonEmpty ?? sessionID
+    self.source = message.string("source")?.trimmedNonEmpty
+      ?? (sessionID.hasPrefix("herdr:") ? "herdr" : "pty")
+    self.id = "\(requestID):\(sessionID)"
+  }
 }
 
 /// Optional protocol extension; iOS keeps legacy behavior unless explicitly requested.

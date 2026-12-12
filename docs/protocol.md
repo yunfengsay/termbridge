@@ -204,6 +204,7 @@ UI 保留已收到文字并标注中断，重建模型上下文时暂不把这�
 | `brain_voice_output_audio` | host → client | `requestId`,`data`,`sampleRate=24000` | Omni 原始 mono PCM16 增量，客户端用 `AudioTrack.MODE_STREAM` 播放 |
 | `brain_voice_status` | host → client | `requestId`,`status`,`toolName?`,`toolPhase?`,`toolSummary?`,`latencyMs?` | `responding` / `listening` / `tool` / `echo`；工具过程有 started/completed/failed 和可见摘要，`echo` 表示丢弃回灌转录；`responding.latencyMs` 是最终转写到回复开始的首响耗时 |
 | `brain_voice_tool_result` | host → client | `requestId`,`callId`,`toolName`,`view` | 当前 Call 的低延迟结果；Host 同时将相同内容写入 Global snapshot 的 `toolResults[]`。`view.kind` 仅允许 `agent_list` / `completion_list` / `task_list` / `agent` / `receipt`，最多 8 项；项可带 `sessionId` 和 `source` 供客户端打开 Terminal，不接受模型自定义 UI |
+| `brain_open_session` | host → client | `requestId`,`sessionId`,`name?`,`source?` | Global `manage_session(action=open|create)` 向发起请求的客户端发出的会话直达导航指令；客户端按 `requestId + sessionId` 去重后直接进入对应会话视图（保留当前语音 Call 状态），不影响 Host 本机 Herdr 焦点 |
 | `brain_voice_error` | host → client | `requestId`,`error` | 不含凭据/上游响应正文的安全错误 |
 | `brain_voice_stopped` | host → client | `requestId` | Host 已关闭云端会话 |
 | `phone_action_event` | registered app Peer → host | `eventId`,`actionId`,`requestId`,`callId`,`toolResultId`,`deviceId`,`action`,`state`,`summary`,`createdAt`,`data?`,`error?` | 手机授权或原生操作的异步结果。Host 以 `eventId` 去重，更新原 Global 对话的固定-schema 工具卡；`photo.count` 只返回统计，`photo.fetch`/`photo.edit` 的 `data.assets[]` 最多包含 3 个 24 小时随机句柄与有界元数据；`call.speaker.set(enabled)` 直接控制当前 Voice Call 路由并持久化偏好 |

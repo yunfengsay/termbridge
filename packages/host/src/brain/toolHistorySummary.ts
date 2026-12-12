@@ -140,6 +140,20 @@ function summarizeToolOutcome(
   if (toolName === 'search_web') {
     return `query="${String(args.query || '').slice(0, 80)}"`;
   }
+  if (toolName === 'manage_session') {
+    const action = String(parsed.action || args.action || '');
+    if (action === 'close') {
+      const closed = Number(parsed.closedCount ?? 0);
+      const skipped = Number(parsed.skippedCount ?? 0);
+      const entries = Array.isArray(parsed.results)
+        ? (parsed.results as Array<{ sessionId?: string; name?: string; ok?: boolean; status?: string }>)
+            .slice(0, 5)
+            .map((r) => `${r.name || r.sessionId}[${r.sessionId}](${r.ok ? 'closed' : r.status || 'failed'})`)
+        : [];
+      return `close (closed=${closed}, skipped=${skipped}): ${entries.join(', ')}`;
+    }
+    return `${action} ${String(parsed.name || parsed.sessionId || args.sessionId || '')}[${String(parsed.sessionId || args.sessionId || '')}]`;
+  }
   if (toolName === 'continue_agent') {
     return `sent to ${String(parsed.name || parsed.sessionId || args.sessionId || '')}`;
   }

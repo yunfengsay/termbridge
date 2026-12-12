@@ -17,8 +17,8 @@ import { ClientTraffic } from './clientTraffic.js';
 import { PeerRequests } from './peerRequests.js';
 import { randomUUID } from 'node:crypto';
 import { voiceExecutionRequestId } from './voiceExecution.js';
-import { existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
-import { basename, delimiter, join } from 'node:path';
+import { existsSync, mkdirSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { basename, delimiter, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { WebSocket } from 'ws';
 import {
   parseFrame,
@@ -879,6 +879,7 @@ interface GlobalExecutionForkInput {
   requestId: string;
   text: string;
   clientPlatform: string;
+  originClientId?: number;
   requestedAgent?: string;
   sourceSessionId?: string;
   voiceKey?: string;
@@ -1076,6 +1077,258 @@ async function runGlobalExecutionFork(input: GlobalExecutionForkInput) {
       );
     },
     cancelExecution: (id) => workerController.cancelExecutionById(id),
+    manageSession: async (req) => {
+      const sendOpenToOriginClients = (sessionId: string, name: string, source: 'pty' | 'herdr'): boolean => {
+        const targets = new Set<number>();
+        if (typeof input.voiceClientId === 'number' && clients.has(input.voiceClientId)) {
+          targets.add(input.voiceClientId);
+        }
+        if (typeof input.originClientId === 'number' && clients.has(input.originClientId)) {
+          targets.add(input.originClientId);
+        }
+        const waiters = brainRequestWaiters.get(input.requestId);
+        if (waiters) {
+          for (const waiterId of waiters) {
+            if (clients.has(waiterId)) targets.add(waiterId);
+          }
+        }
+        for (const targetClientId of targets) {
+          sendToClient(targetClientId, encodeControl({
+            t: 'brain_open_session',
+            requestId: input.requestId,
+            sessionId,
+            name,
+            source,
+          }));
+        }
+        return targets.size > 0;
+      };
+
+      const resolveManagedCreateCwd = (rawCwd?: string): string => {
+        const home = os.homedir();
+        const projectsRoot = process.env.TB_BRAIN_FILES_ROOT || join(home, 'code');
+        const defaultDir = existsSync(projectsRoot) ? projectsRoot : home;
+        if (!rawCwd) return defaultDir;
+        const expanded = rawCwd === '~'
+          ? home
+          : rawCwd.startsWith('~/')
+            ? resolve(home, rawCwd.slice(2))
+            : isAbsolute(rawCwd)
+              ? resolve(rawCwd)
+              : resolve(defaultDir, rawCwd);
+        const within = (root: string, candidate: string): boolean => {
+          const rel = relative(resolve(root), candidate);
+          return rel === '' || (rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel));
+        };
+        if (!within(home, expanded) && !within(projectsRoot, expanded)) {
+          throw new Error('Working directory must stay inside the user home or projects root');
+        }
+        if (!existsSync(expanded) || !statSync(expanded).isDirectory()) {
+          throw new Error(`Working directory does not exist: ${rawCwd}`);
+        }
+        return expanded;
+      };
+
+      if (req.action === 'open') {
+        const sid = req.sessionId!;
+        await refreshAgentContexts();
+        const herdrSession = herdr.sessions.get(sid);
+        const ptySession = mgr.sessions.get(sid);
+        if (!herdrSession && !ptySession) {
+          return { ok: false, action: 'open', sessionId: sid, error: `Agent session ${sid} is not available`, retryable: false };
+        }
+        const name = herdrSession ? herdrSession.name : ptySession!.label;
+        const source = herdrSession ? 'herdr' as const : 'pty' as const;
+        const navigated = sendOpenToOriginClients(sid, name, source);
+        return { ok: true, action: 'open', sessionId: sid, name, source, navigated, status: 'opened' };
+      }
+
+      if (req.action === 'create') {
+        const requestedAgent = req.agent || input.requestedAgent || agentRegistry.ids()[0] || 'shell';
+        const resolved = resolveAgent(config, requestedAgent);
+        if (!resolved) {
+          const known = Object.keys(config.agents).join(', ') || '(none)';
+          return { ok: false, action: 'create', error: `Unknown agent "${requestedAgent}". Known: ${known}`, retryable: false };
+        }
+        let targetCwd: string;
+        try {
+          targetCwd = resolveManagedCreateCwd(req.cwd);
+        } catch (error) {
+          return { ok: false, action: 'create', error: (error as Error).message, retryable: false };
+        }
+        const cleanLabel = req.name?.replace(/[\u0000-\u001f\u007f]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 80);
+        const herdrLaunch = resolveAgentShellCommand(config, requestedAgent);
+        if (herdrLaunch && herdr.canCreate) {
+          try {
+            const dirName = basename(targetCwd.replace(/[\\/]+$/, ''));
+            const label = cleanLabel || (dirName ? `${herdrLaunch.label} · ${dirName}` : herdrLaunch.label);
+            const created = await herdr.createSession({
+              label,
+              cwd: targetCwd,
+              shellCommand: herdrLaunch.shellCommand,
+              deferLaunch: false,
+            });
+            await refreshAgentContexts();
+            const finalName = created.name || label;
+            const opened = req.open === true ? sendOpenToOriginClients(created.id, finalName, 'herdr') : false;
+            return {
+              ok: true,
+              action: 'create',
+              sessionId: created.id,
+              name: finalName,
+              agent: requestedAgent,
+              cwd: targetCwd,
+              source: 'herdr',
+              opened,
+              status: 'created',
+            };
+          } catch (error) {
+            if (!(error instanceof HerdrCreateUnavailableError)) throw error;
+          }
+        }
+        const label = cleanLabel || requestedAgent;
+        const created = mgr.create({
+          command: resolved.command,
+          args: resolved.args,
+          cols: 100,
+          rows: 30,
+          cwd: targetCwd,
+          label,
+        });
+        await refreshAgentContexts();
+        const opened = req.open === true ? sendOpenToOriginClients(created.id, created.label, 'pty') : false;
+        return {
+          ok: true,
+          action: 'create',
+          sessionId: created.id,
+          name: created.label,
+          agent: requestedAgent,
+          cwd: targetCwd,
+          source: 'pty',
+          opened,
+          status: 'created',
+        };
+      }
+
+      if (req.action === 'rename') {
+        const sid = req.sessionId!;
+        const cleanName = (req.name || '').replace(/[\u0000-\u001f\u007f]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 80);
+        if (!cleanName) throw new Error('name must not be empty');
+        await refreshAgentContexts();
+        const herdrSession = herdr.sessions.get(sid);
+        if (herdrSession) {
+          const previousName = herdrSession.name;
+          const finalName = await herdr.rename(herdrSession, cleanName);
+          await refreshAgentContexts();
+          return {
+            ok: true,
+            action: 'rename',
+            sessionId: sid,
+            previousName,
+            name: finalName,
+            source: 'herdr',
+            status: 'renamed',
+          };
+        }
+        const ptySession = mgr.sessions.get(sid);
+        if (ptySession) {
+          const previousName = ptySession.label;
+          ptySession.label = cleanName;
+          await refreshAgentContexts();
+          return {
+            ok: true,
+            action: 'rename',
+            sessionId: sid,
+            previousName,
+            name: cleanName,
+            source: 'pty',
+            status: 'renamed',
+          };
+        }
+        return { ok: false, action: 'rename', sessionId: sid, error: `Agent session ${sid} is not available`, retryable: false };
+      }
+
+      // action === 'close'
+      const targetIds = req.sessionIds ?? [];
+      await refreshAgentContexts();
+      const results: Array<Record<string, unknown>> = [];
+      let closedCount = 0;
+      let skippedCount = 0;
+      let failedCount = 0;
+      for (const sid of targetIds) {
+        const herdrSession = herdr.sessions.get(sid);
+        if (herdrSession) {
+          const liveStatus = herdrSession.status !== 'working' && herdrSession.liveWorking
+            ? 'working'
+            : herdrSession.status;
+          if (liveStatus === 'working' && req.force !== true) {
+            skippedCount += 1;
+            results.push({
+              sessionId: sid,
+              name: herdrSession.name,
+              source: 'herdr',
+              ok: false,
+              skipped: true,
+              status: 'working',
+              error: '该会话正在运行中，已跳过；如需强制关闭请明确要求并传 force=true',
+            });
+            continue;
+          }
+          try {
+            const name = herdrSession.name;
+            await herdr.close(herdrSession);
+            closedCount += 1;
+            results.push({ sessionId: sid, name, source: 'herdr', ok: true, status: 'closed' });
+          } catch (error) {
+            failedCount += 1;
+            results.push({
+              sessionId: sid,
+              name: herdrSession.name,
+              source: 'herdr',
+              ok: false,
+              status: 'failed',
+              error: (error as Error).message,
+            });
+          }
+          continue;
+        }
+        const ptySession = mgr.sessions.get(sid);
+        if (ptySession) {
+          const liveStatus = ptySession.tracker.getSnapshot().status;
+          if (liveStatus === 'working' && req.force !== true) {
+            skippedCount += 1;
+            results.push({
+              sessionId: sid,
+              name: ptySession.label,
+              source: 'pty',
+              ok: false,
+              skipped: true,
+              status: 'working',
+              error: '该会话正在运行中，已跳过；如需强制关闭请明确要求并传 force=true',
+            });
+            continue;
+          }
+          const name = ptySession.label;
+          mgr.kill(ptySession);
+          closedCount += 1;
+          results.push({ sessionId: sid, name, source: 'pty', ok: true, status: 'closed' });
+          continue;
+        }
+        failedCount += 1;
+        results.push({ sessionId: sid, ok: false, status: 'not_found', error: `Agent session ${sid} is not available` });
+      }
+      if (closedCount > 0) await refreshAgentContexts();
+      return {
+        ok: closedCount > 0,
+        action: 'close',
+        closedCount,
+        skippedCount,
+        failedCount,
+        results,
+        ...(closedCount === 0 && skippedCount > 0 ? { error: '所有目标会话都在运行中，未强制关闭' } : {}),
+        ...(closedCount === 0 && skippedCount === 0 && failedCount > 0 ? { error: '未能关闭指定会话' } : {}),
+      };
+    },
     completionReviews: async () => ({ ok: !!completionSupervisor, reviews: completionSupervisor?.list().slice(0, 10).map(r => ({
       id: r.id, name: r.input.event.name, sessionId: r.input.event.sessionId, status: r.status,
       next: r.decision?.next, completedAt: r.input.event.completedAt, review: r.review, receipt: r.receipt,

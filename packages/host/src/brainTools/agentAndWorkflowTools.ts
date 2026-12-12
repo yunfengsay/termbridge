@@ -1,11 +1,17 @@
 import {
   inlineArgument,
+  isViewItem,
   MAX_TOOL_TEXT_CHARS,
+  MAX_VIEW_ITEMS,
+  objectArray,
   registerControlTool,
   sessionSource,
   stringArgument,
   viewText,
   type ControlToolRegistration,
+  type ManageSessionAction,
+  type VoiceToolView,
+  type VoiceToolViewItem,
 } from './types.js';
 
 export const COMPLETION_REVIEWS_TOOL: ControlToolRegistration = registerControlTool({
@@ -84,6 +90,185 @@ export const CANCEL_EXECUTION_TOOL: ControlToolRegistration = registerControlToo
         ...(viewText(result.sessionId, 128) ? { sessionId: viewText(result.sessionId, 128) } : {}),
       }],
     };
+  },
+});
+
+export const MANAGE_SESSION_TOOL: ControlToolRegistration = registerControlTool({
+  name: 'manage_session',
+  readOnly: false,
+  description: 'Directly manage TermBridge/Herdr Agent sessions: action=open navigates the user\'s app straight into an existing session; action=create creates a new interactive session (optionally named and opened immediately); action=rename renames an existing session; action=close closes one or more idle/done/unused sessions (pass sessionId or sessionIds up to 10; working sessions are protected unless force=true and the user explicitly requested force-closing a running session). Always use exact sessionIds returned by inspect_workspace.',
+  parameters: {
+    type: 'object',
+    properties: {
+      action: {
+        type: 'string',
+        enum: ['open', 'create', 'rename', 'close'],
+        description: 'Session lifecycle action: open, create, rename, or close.',
+      },
+      sessionId: {
+        type: 'string',
+        description: 'Exact session id returned by inspect_workspace (required for open and rename; optional single target for close).',
+      },
+      sessionIds: {
+        type: 'array',
+        items: { type: 'string' },
+        description: 'Exact session ids for batch close (1 to 10 targets).',
+      },
+      name: {
+        type: 'string',
+        description: 'New session display name (required for rename; optional label for create, max 80 chars).',
+      },
+      agent: {
+        type: 'string',
+        description: 'Optional configured Agent preset for create, such as agy, codex, claude, or shell.',
+      },
+      cwd: {
+        type: 'string',
+        description: 'Optional working directory path inside the user home/projects root for create.',
+      },
+      open: {
+        type: 'boolean',
+        description: 'Optional for create: when true, immediately navigate the client into the newly created session.',
+      },
+      force: {
+        type: 'boolean',
+        description: 'Optional for close (default false): set true only when the user explicitly asked to force-close a currently working session.',
+      },
+    },
+    required: ['action'],
+    additionalProperties: false,
+  },
+}, { label: 'Manage sessions', category: 'agent', execution: 'direct', approval: 'none' }, {
+  async execute(environment, call) {
+    if (!environment.manageSession) {
+      return { ok: false, error: 'Session management is unavailable on this Host', retryable: false };
+    }
+    const rawAction = stringArgument(call, 'action');
+    if (rawAction !== 'open' && rawAction !== 'create' && rawAction !== 'rename' && rawAction !== 'close') {
+      throw new Error('action must be open, create, rename, or close');
+    }
+    const action: ManageSessionAction = rawAction;
+    const sessionId = stringArgument(call, 'sessionId', false) || undefined;
+    const rawIds = Array.isArray(call.arguments.sessionIds)
+      ? call.arguments.sessionIds
+          .filter((value): value is string => typeof value === 'string' && value.trim().length > 0)
+          .map((value) => value.trim())
+      : [];
+    const sessionIds = [...new Set([...(sessionId ? [sessionId] : []), ...rawIds])];
+    const name = stringArgument(call, 'name', false) || undefined;
+    const agent = stringArgument(call, 'agent', false) || undefined;
+    const cwd = stringArgument(call, 'cwd', false) || undefined;
+    const open = call.arguments.open === true;
+    const force = call.arguments.force === true;
+
+    if (action === 'open' && !sessionId) throw new Error('sessionId is required for open');
+    if (action === 'rename') {
+      if (!sessionId) throw new Error('sessionId is required for rename');
+      if (!name) throw new Error('name is required for rename');
+    }
+    if (action === 'close') {
+      if (sessionIds.length === 0) throw new Error('sessionId or sessionIds is required for close');
+      if (sessionIds.length > 10) throw new Error('At most 10 sessions can be closed per call');
+    }
+    return environment.manageSession({
+      action,
+      ...(sessionId ? { sessionId } : {}),
+      ...(sessionIds.length > 0 ? { sessionIds } : {}),
+      ...(name ? { name } : {}),
+      ...(agent ? { agent } : {}),
+      ...(cwd ? { cwd } : {}),
+      ...(open ? { open: true } : {}),
+      ...(force ? { force: true } : {}),
+    });
+  },
+  progress: {
+    started: (call) => {
+      const action = inlineArgument(call.arguments.action);
+      if (action === 'open') return '正在打开会话…';
+      if (action === 'create') return '正在新建会话…';
+      if (action === 'rename') return '正在重命名会话…';
+      if (action === 'close') return '正在关闭会话…';
+      return '正在管理会话…';
+    },
+    completed: (_call, result) => {
+      const action = viewText(result.action, 32);
+      const name = inlineArgument(result.name);
+      if (action === 'open') return name ? `已打开 ${name}` : '已打开会话';
+      if (action === 'create') return name ? `已新建 ${name}` : '已新建会话';
+      if (action === 'rename') return name ? `已改名为 ${name}` : '已重命名会话';
+      if (action === 'close') {
+        const closed = typeof result.closedCount === 'number' ? result.closedCount : 1;
+        return `已关闭 ${closed} 个会话`;
+      }
+      return '会话操作已完成';
+    },
+    failed: '会话操作失败',
+  },
+  ui: (call, result): VoiceToolView | undefined => {
+    const action = viewText(result.action, 32) || viewText(call.arguments.action, 32);
+    if (action === 'close') {
+      const entries = objectArray(result.results).slice(0, MAX_VIEW_ITEMS);
+      const items: VoiceToolViewItem[] = entries.map((entry, idx) => {
+        const sid = viewText(entry.sessionId, 128);
+        const title = viewText(entry.name, 160) || sid || `Session ${idx + 1}`;
+        const closed = entry.ok === true;
+        const status = viewText(entry.status, 64) || (closed ? 'closed' : 'skipped');
+        const detail = viewText(entry.error, 240);
+        const source = sid ? sessionSource(entry.source, sid) : undefined;
+        return {
+          id: `${sid || idx}:${status}`.slice(0, 128),
+          title,
+          status,
+          ...(detail ? { detail } : {}),
+          // Only attach openable sessionId for sessions that remain open (e.g. skipped working sessions).
+          ...(!closed && sid ? { sessionId: sid, ...(source ? { source } : {}) } : {}),
+        };
+      }).filter(isViewItem);
+      if (items.length === 0) return undefined;
+      return { kind: 'receipt', title: '已管理会话', items };
+    }
+    const sessionId = viewText(result.sessionId, 128) || viewText(call.arguments.sessionId, 128);
+    if (!sessionId) return undefined;
+    const source = sessionSource(result.source, sessionId);
+    const name = viewText(result.name, 160) || sessionId;
+    if (action === 'open') {
+      return {
+        kind: 'receipt',
+        title: '已打开会话',
+        items: [{ id: `open:${sessionId}`.slice(0, 128), title: name, status: 'opened', sessionId, ...(source ? { source } : {}) }],
+      };
+    }
+    if (action === 'create') {
+      const agent = viewText(result.agent, 80);
+      return {
+        kind: 'receipt',
+        title: '已新建会话',
+        items: [{
+          id: `create:${sessionId}`.slice(0, 128),
+          title: name,
+          ...(agent ? { subtitle: agent } : {}),
+          status: result.opened === true ? 'opened' : 'created',
+          sessionId,
+          ...(source ? { source } : {}),
+        }],
+      };
+    }
+    if (action === 'rename') {
+      const previous = viewText(result.previousName, 160);
+      return {
+        kind: 'receipt',
+        title: '已重命名会话',
+        items: [{
+          id: `rename:${sessionId}`.slice(0, 128),
+          title: name,
+          ...(previous && previous !== name ? { subtitle: `原名：${previous}` } : {}),
+          status: 'renamed',
+          sessionId,
+          ...(source ? { source } : {}),
+        }],
+      };
+    }
+    return undefined;
   },
 });
 

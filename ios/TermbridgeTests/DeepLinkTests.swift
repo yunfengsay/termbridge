@@ -71,3 +71,56 @@ final class ReviewDeepLinkTests: XCTestCase {
     XCTAssertNil(ReviewDeepLink(url: try XCTUnwrap(URL(string: "https://example.com/review?id=a"))))
   }
 }
+
+final class BrainSessionNavigationTests: XCTestCase {
+  func testParsesValidOpenSessionMessage() throws {
+    let message = ControlMessage(fields: [
+      "t": .string(BrainSilentProtocol.openSession),
+      "requestId": .string("req-1"),
+      "sessionId": .string("herdr:w36:p7"),
+      "name": .string("AGY Camera"),
+      "source": .string("herdr"),
+    ])
+    let nav = try XCTUnwrap(BrainSessionNavigation(message: message))
+    XCTAssertEqual(nav.id, "req-1:herdr:w36:p7")
+    XCTAssertEqual(nav.requestID, "req-1")
+    XCTAssertEqual(nav.sessionID, "herdr:w36:p7")
+    XCTAssertEqual(nav.name, "AGY Camera")
+    XCTAssertEqual(nav.source, "herdr")
+  }
+
+  func testFallsBackNameAndSourceFromSessionID() throws {
+    let herdrNav = try XCTUnwrap(BrainSessionNavigation(message: ControlMessage(fields: [
+      "t": .string(BrainSilentProtocol.openSession),
+      "requestId": .string("req-2"),
+      "sessionId": .string("herdr:w1:p2"),
+    ])))
+    XCTAssertEqual(herdrNav.name, "herdr:w1:p2")
+    XCTAssertEqual(herdrNav.source, "herdr")
+
+    let ptyNav = try XCTUnwrap(BrainSessionNavigation(message: ControlMessage(fields: [
+      "t": .string(BrainSilentProtocol.openSession),
+      "requestId": .string("req-3"),
+      "sessionId": .string("pty-42"),
+    ])))
+    XCTAssertEqual(ptyNav.name, "pty-42")
+    XCTAssertEqual(ptyNav.source, "pty")
+  }
+
+  func testRejectsMissingRequiredFieldsOrWrongType() {
+    XCTAssertNil(BrainSessionNavigation(message: ControlMessage(fields: [
+      "t": .string("brain_text_result"),
+      "requestId": .string("req-1"),
+      "sessionId": .string("herdr:w1:p1"),
+    ])))
+    XCTAssertNil(BrainSessionNavigation(message: ControlMessage(fields: [
+      "t": .string(BrainSilentProtocol.openSession),
+      "sessionId": .string("herdr:w1:p1"),
+    ])))
+    XCTAssertNil(BrainSessionNavigation(message: ControlMessage(fields: [
+      "t": .string(BrainSilentProtocol.openSession),
+      "requestId": .string("req-1"),
+      "sessionId": .string("   "),
+    ])))
+  }
+}

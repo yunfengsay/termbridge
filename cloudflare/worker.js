@@ -7216,6 +7216,13 @@ var ControlMessageSchema = z.discriminatedUnion("t", [
     toolName: z.string().min(1).max(128),
     view: VoiceToolViewSchema
   }),
+  z.object({
+    t: z.literal("brain_open_session"),
+    requestId: z.string().min(1).max(128),
+    sessionId: z.string().min(1).max(256),
+    name: z.string().min(1).max(256).optional(),
+    source: z.enum(["pty", "herdr"]).optional()
+  }),
   z.object({ t: z.literal("brain_voice_stopped"), requestId: z.string() }),
   z.object({ t: z.literal("brain_voice_error"), requestId: z.string(), error: z.string() }),
   z.object({

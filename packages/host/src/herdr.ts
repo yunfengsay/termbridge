@@ -1289,10 +1289,24 @@ export class HerdrBridge {
     });
   }
 
+  /** Rename a pane (and its agent record when present) through Herdr itself. */
+  async rename(session: HerdrSession, rawLabel: string): Promise<string> {
+    const label = rawLabel.replace(/[\u0000-\u001f\u007f]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 80);
+    if (!label) throw new Error('Session name must not be empty');
+    if (session.agent) {
+      await this.request('agent.rename', { target: session.paneId, name: label }).catch(() => undefined);
+    }
+    await this.request('pane.rename', { pane_id: session.paneId, label });
+    session.name = label;
+    await this.refresh().catch(() => undefined);
+    return label;
+  }
+
   /** Close a pane through Herdr itself, preserving Herdr as lifecycle owner. */
   async close(session: HerdrSession): Promise<void> {
     await this.request('pane.close', { pane_id: session.paneId });
     this.inputTails.delete(session.id);
+    this.processSessionCache.delete(session.paneId);
     const prefix = `${session.id}\0`;
     for (const key of this.inputDecoders.keys()) {
       if (key.startsWith(prefix)) this.inputDecoders.delete(key);
