@@ -12,6 +12,7 @@ import {
   type MobileTranscriptSnapshot,
 } from './mobileTranscript.js';
 import { resolveLocalAgentTranscriptLinks, type TranscriptLink } from './agentTranscriptLinks.js';
+import { CodexSessionIndex } from './codexSessionIndex.js';
 
 // Protocol 22 (Herdr 0.9.3) was checked against `herdr api schema`: snapshot,
 // workspace.create, tab.create, tab.rename, pane.rename, pane.read,
@@ -21,6 +22,7 @@ import { resolveLocalAgentTranscriptLinks, type TranscriptLink } from './agentTr
 const HERDR_PROTOCOLS = { min: 19, max: 22 };
 export const TERMBRIDGE_HERDR_WORKSPACE = 'TermBridge';
 const PROCESS_INFO_SOURCE = 'herdr:process_info';
+const CODEX_INDEX_SOURCE = 'herdr:codex_index';
 const PROCESS_INFO_TTL_MS = 10_000;
 const PROCESS_INFO_TIMEOUT_MS = 1_500;
 const SESSION_ID_PATTERN = /^[0-9a-fA-F][0-9a-fA-F-]{19,79}$/;
@@ -117,6 +119,8 @@ export interface HerdrSession {
   workspace: string;
   /** Herdr's user-facing Agent name, falling back to its workspace label. */
   name: string;
+  /** Raw stripped terminal title reported by Herdr (e.g. Codex `<thread_name> | <cwd>`). */
+  terminalTitle?: string;
   command: string;
   cwd?: string;
   agent?: string;
@@ -175,6 +179,8 @@ export interface HerdrBridgeOptions {
   onTerminalOutput?: (session: HerdrSession, viewer: HerdrViewer, data: Buffer) => void;
   onTerminalClose?: (session: HerdrSession, viewer: HerdrViewer, reason: string) => void;
   socketPath?: string;
+  /** Overridable home directory for tests (used by Codex session index lookup). */
+  home?: string;
   onOutput: (session: HerdrSession, screens: HerdrScreens) => void;
   onExit: (session: HerdrSession) => void;
   log?: (message: string) => void;
@@ -231,6 +237,10 @@ function isUnsupportedMethodRpcError(error: unknown): boolean {
 
 function isValidExplicitSessionId(value: string | undefined): value is string {
   return typeof value === 'string' && SESSION_ID_PATTERN.test(value) && !value.includes('..');
+}
+
+function isDerivedSessionSource(source: string | undefined): boolean {
+  return source === PROCESS_INFO_SOURCE || source === CODEX_INDEX_SOURCE;
 }
 
 function commandBasename(token: string | undefined): string {
@@ -697,7 +707,8 @@ export class HerdrBridge {
   private pollingAnnounced = false;
   private readonly inputTails = new Map<string, Promise<void>>();
   private readonly inputDecoders = new Map<string, TerminalInputDecoder>();
-  private readonly processSessionCache = new Map<string, { agent: string; session?: HerdrAgentSessionInfo; at: number }>();
+  private readonly processSessionCache = new Map<string, { agent: string; terminalTitle?: string; session?: HerdrAgentSessionInfo; at: number }>();
+  private readonly codexIndex: CodexSessionIndex;
   private processInfoSupported = true;
   private createTail: Promise<void> = Promise.resolve();
   private readonly resolveTranscriptLinks: (session: HerdrSession) => Promise<TranscriptLink[]>;
@@ -707,6 +718,7 @@ export class HerdrBridge {
 
   constructor(private readonly opts: HerdrBridgeOptions) {
     this.socketPath = opts.socketPath || defaultSocketPath();
+    this.codexIndex = new CodexSessionIndex(opts.home);
     this.resolveTranscriptLinks = opts.resolveTranscriptLinks ?? resolveLocalAgentTranscriptLinks;
     this.shellReadyTimeoutMs = opts.shellReadyTimeoutMs ?? DEFAULT_SHELL_READY_TIMEOUT_MS;
     this.shellReadyPollMs = opts.shellReadyPollMs ?? DEFAULT_SHELL_READY_POLL_MS;
@@ -766,21 +778,27 @@ export class HerdrBridge {
       const explicitName = agentInfo?.name || pane.title || pane.label || undefined;
       const agent = pane.display_agent || pane.agent || agentInfo?.agent || undefined;
       const normalizedAgent = agent?.trim().toLowerCase();
-      const hookAgentSession = agentInfo?.agent_session || pane.agent_session || undefined;
+      const terminalTitle = pane.terminal_title_stripped || pane.title || undefined;
+      const rawHookAgentSession = agentInfo?.agent_session || pane.agent_session || undefined;
+      const hookContradicted = normalizedAgent === 'codex'
+        && rawHookAgentSession?.value
+        && rawHookAgentSession.kind !== 'path'
+        && await this.codexIndex.contradictsPaneTitle(rawHookAgentSession.value, terminalTitle);
+      const hookAgentSession = hookContradicted ? undefined : rawHookAgentSession;
       let agentSession: HerdrAgentSessionInfo | undefined = hookAgentSession;
       let needsProcessProbe = false;
       if (hookAgentSession) {
         this.processSessionCache.delete(pane.pane_id);
-      } else if (
-        this.processInfoSupported
-        && (normalizedAgent === 'codex' || normalizedAgent === 'claude' || normalizedAgent === 'agy')
-      ) {
+      } else if (normalizedAgent === 'codex' || normalizedAgent === 'claude' || normalizedAgent === 'agy') {
         const cached = this.processSessionCache.get(pane.pane_id);
-        if (cached && cached.agent === normalizedAgent && now - cached.at < PROCESS_INFO_TTL_MS) {
+        const titleMatches = cached?.terminalTitle === terminalTitle;
+        if (cached && cached.agent === normalizedAgent && titleMatches && now - cached.at < PROCESS_INFO_TTL_MS) {
           agentSession = cached.session;
         } else {
-          if (cached && cached.agent === normalizedAgent) agentSession = cached.session;
-          needsProcessProbe = true;
+          if (cached && cached.agent === normalizedAgent && titleMatches) agentSession = cached.session;
+          if (this.processInfoSupported || normalizedAgent === 'codex') {
+            needsProcessProbe = true;
+          }
         }
       } else {
         this.processSessionCache.delete(pane.pane_id);
@@ -830,6 +848,7 @@ export class HerdrBridge {
       session.terminalId = pane.terminal_id;
       session.workspace = workspace;
       session.name = name;
+      session.terminalTitle = terminalTitle;
       session.command = `${workspace} · ${explicitName || agent || terminal}`;
       session.cwd = cwd;
       session.agent = agent;
@@ -856,7 +875,15 @@ export class HerdrBridge {
     }
 
     if (toProbe.length > 0) {
-      await Promise.allSettled(toProbe.map((session) => this.probeAgentSession(session)));
+      // Phase 1: probe explicit process argv (`resume <uuid>`) for all panes first so
+      // resumed panes claim their exact session IDs before Phase 2 checks session_index.
+      await Promise.allSettled(toProbe.map((session) => this.probeAgentSessionFromProcess(session)));
+      const unresolvedCodex = toProbe.filter(
+        (session) => session.agent?.trim().toLowerCase() === 'codex' && !session.agentSessionId,
+      );
+      if (unresolvedCodex.length > 0) {
+        await Promise.allSettled(unresolvedCodex.map((session) => this.probeCodexSessionFromIndex(session)));
+      }
     }
 
     if (!this.announced) {
@@ -869,26 +896,69 @@ export class HerdrBridge {
   }
 
   /**
-   * Probe Herdr's `pane.process_info` for one pane when hook-based `agent_session`
-   * is absent (for example after a reboot restores `codex resume <uuid>`).
+   * Probe Herdr's `pane.process_info` (and, for Codex, `session_index.jsonl` +
+   * rollout `session_meta`) when hook-based `agent_session` is absent or
+   * contradicted by a shared Codex `app-server` daemon firing hooks for another pane.
    */
   async probeAgentSession(session: HerdrSession): Promise<HerdrAgentSessionInfo | undefined> {
-    if (!this.processInfoSupported || !this.enabled || !existsSync(this.socketPath)) return undefined;
-    if (session.agentSessionRef && session.agentSessionRef.source !== PROCESS_INFO_SOURCE) {
-      return session.agentSessionRef;
-    }
+    if (!this.enabled || !existsSync(this.socketPath)) return undefined;
     const normalizedAgent = session.agent?.trim().toLowerCase();
     if (normalizedAgent !== 'codex' && normalizedAgent !== 'claude' && normalizedAgent !== 'agy') {
       return undefined;
     }
+    if (await this.hasTrustedAuthoritativeSession(session, normalizedAgent)) {
+      return session.agentSessionRef;
+    }
+    if (session.agentSessionRef && !isDerivedSessionSource(session.agentSessionRef.source)) {
+      session.agentSessionId = undefined;
+      session.agentSessionRef = undefined;
+    }
+    const fromProcess = await this.probeAgentSessionFromProcess(session);
+    if (fromProcess) return fromProcess;
+    if (normalizedAgent === 'codex') {
+      return this.probeCodexSessionFromIndex(session);
+    }
+    return undefined;
+  }
+
+  private async hasTrustedAuthoritativeSession(session: HerdrSession, normalizedAgent: string): Promise<boolean> {
+    const ref = session.agentSessionRef;
+    if (!ref || isDerivedSessionSource(ref.source)) return false;
+    if (normalizedAgent === 'codex' && ref.value && ref.kind !== 'path') {
+      if (await this.codexIndex.contradictsPaneTitle(ref.value, session.terminalTitle)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  private async probeAgentSessionFromProcess(session: HerdrSession): Promise<HerdrAgentSessionInfo | undefined> {
+    if (!this.processInfoSupported || !this.enabled || !existsSync(this.socketPath)) return undefined;
+    const normalizedAgent = session.agent?.trim().toLowerCase();
+    if (normalizedAgent !== 'codex' && normalizedAgent !== 'claude' && normalizedAgent !== 'agy') {
+      return undefined;
+    }
+    if (session.agentSessionRef && !isDerivedSessionSource(session.agentSessionRef.source)) {
+      return session.agentSessionRef;
+    }
     try {
       const response = await this.request('pane.process_info', { pane_id: session.paneId }, PROCESS_INFO_TIMEOUT_MS);
       const info = response.result?.process_info as HerdrPaneProcessInfo | undefined;
-      const derived = extractAgentSessionFromProcesses(normalizedAgent, info?.foreground_processes);
-      this.processSessionCache.set(session.paneId, { agent: normalizedAgent, session: derived, at: Date.now() });
+      let derived = extractAgentSessionFromProcesses(normalizedAgent, info?.foreground_processes);
+      if (normalizedAgent === 'codex' && derived?.value) {
+        if (await this.codexIndex.contradictsPaneTitle(derived.value, session.terminalTitle)) {
+          derived = undefined;
+        }
+      }
+      this.processSessionCache.set(session.paneId, {
+        agent: normalizedAgent,
+        terminalTitle: session.terminalTitle,
+        session: derived,
+        at: Date.now(),
+      });
       if (
         this.sessions.get(session.id) === session
-        && (!session.agentSessionRef || session.agentSessionRef.source === PROCESS_INFO_SOURCE)
+        && (!session.agentSessionRef || isDerivedSessionSource(session.agentSessionRef.source))
       ) {
         session.agentSessionId = derived?.value;
         session.agentSessionRef = derived;
@@ -900,6 +970,42 @@ export class HerdrBridge {
       }
       return undefined;
     }
+  }
+
+  private async probeCodexSessionFromIndex(session: HerdrSession): Promise<HerdrAgentSessionInfo | undefined> {
+    if (session.agent?.trim().toLowerCase() !== 'codex') return undefined;
+    if (session.agentSessionRef && !isDerivedSessionSource(session.agentSessionRef.source)) {
+      return session.agentSessionRef;
+    }
+    const excludeIds = new Set<string>();
+    for (const other of this.sessions.values()) {
+      if (other.id === session.id || !other.agentSessionId) continue;
+      if (other.agent?.trim().toLowerCase() === 'codex') {
+        excludeIds.add(other.agentSessionId);
+      }
+    }
+    const resolvedId = await this.codexIndex.resolveUniqueByTitle({
+      terminalTitle: session.terminalTitle,
+      cwd: session.cwd,
+      excludeIds,
+    });
+    const derived: HerdrAgentSessionInfo | undefined = resolvedId
+      ? { agent: 'codex', kind: 'id', source: CODEX_INDEX_SOURCE, value: resolvedId }
+      : undefined;
+    this.processSessionCache.set(session.paneId, {
+      agent: 'codex',
+      terminalTitle: session.terminalTitle,
+      session: derived,
+      at: Date.now(),
+    });
+    if (
+      this.sessions.get(session.id) === session
+      && (!session.agentSessionRef || isDerivedSessionSource(session.agentSessionRef.source))
+    ) {
+      session.agentSessionId = derived?.value;
+      session.agentSessionRef = derived;
+    }
+    return derived;
   }
 
   async addViewer(

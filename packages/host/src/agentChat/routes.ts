@@ -125,7 +125,7 @@ export function createAgentChatRouter(options: AgentChatRouterOptions): AgentCha
     async describe(conversationId) {
       await refreshStatus();
       const session = herdr.sessions.get(conversationId);
-      if (session && session.agent && !session.agentSessionId) {
+      if (session && session.agent && (!session.agentSessionId || session.agent.trim().toLowerCase() === 'codex')) {
         await herdr.probeAgentSession(session).catch(() => undefined);
       }
       return session ? describeSession(session) : undefined;

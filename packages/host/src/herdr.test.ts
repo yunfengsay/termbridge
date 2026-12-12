@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { after, before, describe, it } from 'node:test';
 import net from 'node:net';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { HerdrScrollback } from './herdrScrollback.js';
@@ -1147,6 +1147,131 @@ describe('HerdrBridge pane.process_info session identity fallback', () => {
 
       await bridge.refresh();
       assert.equal(processInfoCalls, 1, 'must stop probing after method_not_found');
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('heals daemon-hijacked Codex hook sessions and resolves fresh codex panes via session_index.jsonl', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'termbridge-herdr-codex-daemon-'));
+    const home = join(dir, 'home');
+    const repo = join(home, 'code', 'canvas-three-gpu');
+    const socketPath = join(dir, 'herdr.sock');
+    const UUID_CLEANUP = '01a1feec-413f-79b2-8b4b-f1bb95372ebd';
+    const UUID_GLASS = '01a268e2-cccd-7f91-8704-b9be3793563e';
+    const UUID_NEW = '01a268f5-0000-7000-8000-000000000005';
+
+    mkdirSync(repo, { recursive: true });
+    mkdirSync(join(home, '.codex', 'sessions', '2026', '11', '21'), { recursive: true });
+    mkdirSync(join(home, '.codex', 'sessions', '2026', '12', '11'), { recursive: true });
+    writeFileSync(
+      join(home, '.codex', 'sessions', '2026', '11', '21', `rollout-2026-11-21T08-24-18-${UUID_CLEANUP}.jsonl`),
+      `${JSON.stringify({ type: 'session_meta', payload: { id: UUID_CLEANUP, cwd: repo } })}\n`,
+    );
+    writeFileSync(
+      join(home, '.codex', 'sessions', '2026', '12', '11', `rollout-2026-12-11T22-13-43-${UUID_GLASS}.jsonl`),
+      `${JSON.stringify({ type: 'session_meta', payload: { id: UUID_GLASS, cwd: repo } })}\n`,
+    );
+    writeFileSync(
+      join(home, '.codex', 'sessions', '2026', '12', '11', `rollout-2026-12-11T23-00-00-${UUID_NEW}.jsonl`),
+      `${JSON.stringify({ type: 'session_meta', payload: { id: UUID_NEW, cwd: repo } })}\n`,
+    );
+    writeFileSync(join(home, '.codex', 'session_index.jsonl'), [
+      JSON.stringify({ id: UUID_CLEANUP, thread_name: '清理磁盘', updated_at: '2026-11-21T16:24:40Z' }),
+      JSON.stringify({ id: UUID_GLASS, thread_name: 'Review macOS 玻璃体验', updated_at: '2026-12-12T06:14:40Z' }),
+      JSON.stringify({ id: UUID_NEW, thread_name: '新开的会话', updated_at: '2026-12-12T07:00:00Z' }),
+    ].join('\n') + '\n');
+
+    let pane1Title = '清理磁盘 | canvas-three-gpu';
+    const server = net.createServer((connection) => {
+      let input = '';
+      connection.on('data', (chunk) => {
+        input += chunk.toString('utf8');
+        const newline = input.indexOf('\n');
+        if (newline === -1) return;
+        const req = JSON.parse(input.slice(0, newline)) as { id: string; method: string; params?: { pane_id?: string } };
+        if (req.method === 'session.snapshot') {
+          connection.end(JSON.stringify({
+            id: req.id,
+            result: {
+              type: 'session_snapshot',
+              snapshot: {
+                version: '0.9.3',
+                protocol: 22,
+                workspaces: [
+                  { workspace_id: 'w1', label: '清理磁盘' },
+                  { workspace_id: 'w2', label: '产品设计' },
+                ],
+                tabs: [],
+                layouts: [{ panes: [
+                  { pane_id: 'w1:p1', rect: { width: 120, height: 40 } },
+                  { pane_id: 'w2:p3', rect: { width: 120, height: 40 } },
+                ] }],
+                panes: [
+                  {
+                    pane_id: 'w1:p1', workspace_id: 'w1', tab_id: 'w1:t1',
+                    agent: 'codex', agent_status: 'idle', cwd: repo, revision: 12,
+                    terminal_title_stripped: pane1Title,
+                    agent_session: { agent: 'codex', kind: 'id', source: 'herdr:codex', value: UUID_GLASS },
+                  },
+                  {
+                    pane_id: 'w2:p3', workspace_id: 'w2', tab_id: 'w2:t1',
+                    agent: 'codex', agent_status: 'working', cwd: repo, revision: 480,
+                    terminal_title_stripped: 'Review macOS 玻璃体验 | canvas-three-gpu',
+                  },
+                ],
+                agents: [
+                  {
+                    pane_id: 'w1:p1', agent: 'codex', agent_status: 'idle', cwd: repo,
+                    agent_session: { agent: 'codex', kind: 'id', source: 'herdr:codex', value: UUID_GLASS },
+                  },
+                  { pane_id: 'w2:p3', agent: 'codex', agent_status: 'working', cwd: repo },
+                ],
+              },
+            },
+          }) + '\n');
+          return;
+        }
+        if (req.method === 'pane.process_info') {
+          const isPane1 = req.params?.pane_id === 'w1:p1';
+          connection.end(JSON.stringify({
+            id: req.id,
+            result: {
+              type: 'pane_process_info',
+              process_info: {
+                pane_id: req.params?.pane_id,
+                foreground_processes: isPane1
+                  ? [{ pid: 20117, name: 'codex', argv: ['codex', '--yolo', 'resume', UUID_CLEANUP] }]
+                  : [{ pid: 78437, name: 'codex', argv: ['codex', '--yolo'] }],
+              },
+            },
+          }) + '\n');
+          return;
+        }
+        connection.end(JSON.stringify({ id: req.id, result: { type: 'ok' } }) + '\n');
+      });
+    });
+
+    await new Promise<void>((resolve, reject) => {
+      server.once('error', reject);
+      server.listen(socketPath, resolve);
+    });
+
+    try {
+      const bridge = new HerdrBridge({ socketPath, home, onOutput() {}, onExit() {} });
+      await bridge.refresh();
+
+      const p1 = bridge.sessions.get('herdr:w1:p1')!;
+      const p2 = bridge.sessions.get('herdr:w2:p3')!;
+      assert.equal(p1.agentSessionId, UUID_CLEANUP, 'hijacked w1:p1 must heal back to its real resumed session');
+      assert.equal(p2.agentSessionId, UUID_GLASS, 'fresh w2:p3 must bind to its verified session_index thread');
+      assert.equal(p2.agentSessionRef?.source, 'herdr:codex_index');
+
+      // If w1:p1 switches threads via `/new`, its stale `resume UUID_CLEANUP` argv is ignored in favor of the new title.
+      pane1Title = '新开的会话 | canvas-three-gpu';
+      await bridge.refresh();
+      assert.equal(bridge.sessions.get('herdr:w1:p1')?.agentSessionId, UUID_NEW);
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));
       rmSync(dir, { recursive: true, force: true });
