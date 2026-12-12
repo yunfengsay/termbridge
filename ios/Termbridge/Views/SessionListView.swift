@@ -25,14 +25,13 @@ struct SessionListView: View {
         .navigationSplitViewColumnWidth(min: 220, ideal: 260, max: 320)
     } detail: {
       NavigationStack(path: $terminalPath) {
-        Group {
+        ZStack {
           if sidebarItem == .global {
             GlobalConversationView(
               callPresentationID: callPresentationID,
               phoneActions: model.phoneActions
             ) { sessionID, displayName, source in
-              terminalPath.append(
-                TerminalRoute.attach(sessionID: sessionID, displayName: displayName, source: source))
+              openSessionFromGlobal(sessionID: sessionID, displayName: displayName, source: source)
             }
             .id(model.activeProfile.profileID)
           } else {
@@ -57,8 +56,7 @@ struct SessionListView: View {
             callPresentationID: nil,
             phoneActions: model.phoneActions
           ) { sessionID, displayName, source in
-            terminalPath.append(
-              TerminalRoute.attach(sessionID: sessionID, displayName: displayName, source: source))
+            openSessionFromGlobal(sessionID: sessionID, displayName: displayName, source: source)
           }
           .id(route.profileID)
         }
@@ -395,6 +393,19 @@ struct SessionListView: View {
     guard selectProfile(hostID: deepLink.hostID) else { return }
     dismissActiveModals()
     push(deepLink.route)
+  }
+
+  private func openSessionFromGlobal(sessionID: String, displayName: String, source: String) {
+    UIApplication.shared.sendAction(
+      #selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+    let route: TerminalRoute
+    if let existing = model.sessions.first(where: { $0.sessionID == sessionID }) {
+      route = TerminalRoute.attach(existing)
+    } else {
+      route = TerminalRoute.attach(
+        sessionID: sessionID, displayName: displayName, source: source)
+    }
+    terminalPath.append(route)
   }
 
   private func openSession(_ deepLink: SessionDeepLink) {

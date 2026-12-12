@@ -635,6 +635,15 @@ private struct MarkdownCodeBlockView: View {
   }
 }
 
+private struct TappableCardButtonStyle: ButtonStyle {
+  func makeBody(configuration: Configuration) -> some View {
+    configuration.label
+      .opacity(configuration.isPressed ? 0.72 : 1.0)
+      .scaleEffect(configuration.isPressed ? 0.99 : 1.0)
+      .animation(.easeOut(duration: 0.12), value: configuration.isPressed)
+  }
+}
+
 private struct BrainToolResultCard: View {
   let result: BrainToolResultInfo
   let isExpanded: Bool
@@ -643,63 +652,100 @@ private struct BrainToolResultCard: View {
 
   var body: some View {
     let display = BrainTimelineState.visibleToolRows(for: result.view, expanded: isExpanded)
-    VStack(alignment: .leading, spacing: 8) {
-      Button(action: toggleExpand) {
-        HStack(spacing: 8) {
-          Image(systemName: iconName)
-            .font(.caption.weight(.semibold))
-            .foregroundStyle(.secondary)
-          Text(result.view.title)
-            .font(.footnote.weight(.semibold))
-            .foregroundStyle(.primary)
-            .lineLimit(1)
-          Spacer(minLength: 4)
-          if result.view.items.count > BrainTimelineState.maxCollapsedToolRows {
-            Text("\(result.view.items.count)")
-              .font(.caption2.monospacedDigit())
-              .foregroundStyle(.secondary)
-            Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
-              .font(.caption2)
-              .foregroundStyle(.tertiary)
-          }
-        }
-        .contentShape(Rectangle())
-      }
-      .buttonStyle(.plain)
+    let isExpandable = result.view.items.count > BrainTimelineState.maxCollapsedToolRows
+    let singleOpenableRow: VoiceToolViewItemInfo? =
+      (!isExpandable && display.rows.count == 1 && display.rows[0].isOpenable)
+      ? display.rows[0] : nil
 
-      if !display.rows.isEmpty {
-        VStack(alignment: .leading, spacing: 6) {
-          ForEach(display.rows) { row in
-            if row.isOpenable {
-              Button { openItem(row) } label: {
-                toolRowContent(row, openable: true)
+    if let row = singleOpenableRow {
+      Button { openItem(row) } label: {
+        VStack(alignment: .leading, spacing: 8) {
+          headerRow(isExpandable: false)
+          toolRowContent(row, openable: true)
+            .padding(.vertical, 2)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(12)
+        .background(
+          Color(.secondarySystemGroupedBackground),
+          in: RoundedRectangle(cornerRadius: 14, style: .continuous)
+        )
+        .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+      }
+      .buttonStyle(TappableCardButtonStyle())
+    } else {
+      VStack(alignment: .leading, spacing: 8) {
+        if isExpandable {
+          Button(action: toggleExpand) {
+            headerRow(isExpandable: true)
+              .contentShape(Rectangle())
+          }
+          .buttonStyle(.plain)
+        } else {
+          headerRow(isExpandable: false)
+        }
+
+        if !display.rows.isEmpty {
+          VStack(alignment: .leading, spacing: 4) {
+            ForEach(display.rows) { row in
+              if row.isOpenable {
+                Button { openItem(row) } label: {
+                  toolRowContent(row, openable: true)
+                    .padding(.vertical, 6)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(TappableCardButtonStyle())
+              } else {
+                toolRowContent(row, openable: false)
+                  .padding(.vertical, 2)
               }
-              .buttonStyle(.plain)
-            } else {
-              toolRowContent(row, openable: false)
             }
           }
         }
-      }
 
-      if display.hiddenCount > 0 {
-        Button(action: toggleExpand) {
-          Text("展开其余 \(display.hiddenCount) 项")
-            .font(.caption2.weight(.medium))
-            .foregroundStyle(Color.accentColor)
+        if display.hiddenCount > 0 {
+          Button(action: toggleExpand) {
+            Text("展开其余 \(display.hiddenCount) 项")
+              .font(.caption2.weight(.medium))
+              .foregroundStyle(Color.accentColor)
+              .padding(.vertical, 4)
+              .contentShape(Rectangle())
+          }
+          .buttonStyle(.plain)
         }
-        .buttonStyle(.plain)
+      }
+      .padding(12)
+      .background(
+        Color(.secondarySystemGroupedBackground),
+        in: RoundedRectangle(cornerRadius: 14, style: .continuous)
+      )
+    }
+  }
+
+  private func headerRow(isExpandable: Bool) -> some View {
+    HStack(spacing: 8) {
+      Image(systemName: iconName)
+        .font(.caption.weight(.semibold))
+        .foregroundStyle(.secondary)
+      Text(result.view.title)
+        .font(.footnote.weight(.semibold))
+        .foregroundStyle(.primary)
+        .lineLimit(1)
+      Spacer(minLength: 4)
+      if isExpandable {
+        Text("\(result.view.items.count)")
+          .font(.caption2.monospacedDigit())
+          .foregroundStyle(.secondary)
+        Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
+          .font(.caption2)
+          .foregroundStyle(.tertiary)
       }
     }
-    .padding(12)
-    .background(
-      Color(.secondarySystemGroupedBackground),
-      in: RoundedRectangle(cornerRadius: 14, style: .continuous)
-    )
   }
 
   private func toolRowContent(_ row: VoiceToolViewItemInfo, openable: Bool) -> some View {
-    HStack(alignment: .firstTextBaseline, spacing: 8) {
+    HStack(alignment: .center, spacing: 8) {
       VStack(alignment: .leading, spacing: 2) {
         HStack(spacing: 6) {
           Text(row.title)
@@ -726,6 +772,7 @@ private struct BrainToolResultCard: View {
           .foregroundStyle(.tertiary)
       }
     }
+    .frame(maxWidth: .infinity, alignment: .leading)
   }
 
   private var iconName: String {
@@ -850,13 +897,15 @@ private struct BrainTaskCard: View {
             .foregroundStyle(.tertiary)
         }
       }
+      .frame(maxWidth: .infinity, alignment: .leading)
       .padding(12)
       .background(
         Color(.secondarySystemGroupedBackground),
         in: RoundedRectangle(cornerRadius: 14, style: .continuous)
       )
+      .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
     }
-    .buttonStyle(.plain)
+    .buttonStyle(TappableCardButtonStyle())
     .disabled(task.sessionID == nil)
   }
 
@@ -924,11 +973,13 @@ private struct BrainDeliverableCard: View {
           .foregroundStyle(.tertiary)
       }
     }
+    .frame(maxWidth: .infinity, alignment: .leading)
     .padding(12)
     .background(
       Color(.secondarySystemGroupedBackground),
       in: RoundedRectangle(cornerRadius: 14, style: .continuous)
     )
+    .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
   }
 
   private var symbol: String {
