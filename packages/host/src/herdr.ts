@@ -140,6 +140,7 @@ export interface HerdrSession {
   completionSeq?: number;
   scrollMaxOffset?: number;
   liveWorking?: boolean;
+  lastScreenCheckAt?: number;
   viewers: HerdrViewer[];
   watching: boolean;
   lastScreen?: string;
@@ -376,9 +377,14 @@ export function herdrSessionId(paneId: string): string {
   return `herdr:${paneId}`;
 }
 
+/** Return live-corrected session status so Herdr quiet-pause flickers never show active panes as done. */
+export function effectiveHerdrStatus(session: Pick<HerdrSession, 'status' | 'liveWorking'>): string {
+  return session.status !== 'working' && session.liveWorking ? 'working' : session.status;
+}
+
 const CLAUDE_TOOL_LINE = /^(?:Update|Read|Write|Edit|Bash|Glob|Grep|Search|Task|TodoWrite|WebFetch|WebSearch|EnterPlanMode|ExitPlanMode|Used|Ran|Agent|Searched|Explored|Edited|Called|Waiting|Running|Thought|Checked|Listed|Killed)\b/i;
 const AGY_TOOL_OR_PROGRESS_LINE = /\(ctrl\+o to expand\)\s*$|^\[\d{2}:\d{2}:\d{2}\]\s+.*\brunning\s*$|\b(?:Working|Reading file|Running)\s*·\s*\d+[smh]/i;
-const BRAILLE_SPINNER_LINE = /^[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏⢿⣻⣽⣾⣷⣯⣟⡿⣿]\s+\S/;
+const BRAILLE_SPINNER_LINE = /^[\u2801-\u28ff]\s+\S/;
 const AGY_CHROME_LINE = /^(?:[─━═]{4,}|[>›❯](?:\s.*)?$|ctx\s+[█▓▒░·]|esc to (?:cancel|interrupt)\b|\?\s+for shortcuts\b|…\s+\d+\s+more actions\b|[▸○●]\s*(?:Thought for|Running\s*\(|Used\b|Ran\s*\(|Explored\b|Edited\b|Agent\(|Checked\b|Listed\b|Killed\b)|[⎿✓✔◻○●]\s+|\d+\/\d+\s+steps\b)/i;
 const CODEX_EVENT_LINE = /^(?:Ran|Read|Searched|Explored|Edited|Updated Plan|Called|Used|Waiting|You have)\b/i;
 const TERMINAL_CHROME = /^(?:[›❯]|[─━═]{8,}|\d+ tasks?\b|[◻✔✻✳⏵]|Jump to bottom\b|new task\?|gpt-[\w.-]+\b|ctx\s+[█▓▒░·]|esc to (?:cancel|interrupt)\b)/i;
@@ -409,10 +415,11 @@ export function detectPaneWorkingStatus(text: string): boolean {
       break;
     }
   }
-  const aboveComposer = lines.slice(Math.max(0, composerIndex - 10), composerIndex);
+  const aboveComposer = lines.slice(Math.max(0, composerIndex - 20), composerIndex);
   return aboveComposer.some((line) =>
     BRAILLE_SPINNER_LINE.test(line)
     || /^[○●]\s+Running\s*\(/i.test(line)
+    || /^[○●]\s+(?:Using|Exploring|Editing|Reading|Searching|Checking)\s+\S.*\(ctrl\+o to expand\)\s*$/i.test(line)
     || /^[●○]?\s*Agent\([^)]*\)\s*·.*\b(?:Working|Reading file|Running|Thinking|Searching)\s*·\s*\d+[smh]/i.test(line),
   );
 }
@@ -1330,9 +1337,18 @@ export class HerdrBridge {
     return `${session.revision}:${session.stateChangeSeq ?? ''}:${session.completionSeq ?? ''}:${session.scrollMaxOffset ?? ''}:${session.status}`;
   }
 
+  private shouldReuseCachedScreen(session: HerdrSession, cachedFingerprint: string | undefined, fingerprint: string): boolean {
+    if (cachedFingerprint !== fingerprint) return false;
+    if (session.status === 'working' || session.liveWorking) return false;
+    // Periodically re-check `done` panes so in-place spinners/tool runs started after
+    // a Herdr quiet-pause are caught even when scrollMaxOffset and revision do not move.
+    if (session.status === 'done' && Date.now() - (session.lastScreenCheckAt ?? 0) >= 10_000) return false;
+    return true;
+  }
+
   async getPreview(session: HerdrSession): Promise<string | undefined> {
     const fingerprint = this.activityFingerprint(session);
-    if (session.previewFingerprint === fingerprint && session.status !== 'working') return session.preview;
+    if (this.shouldReuseCachedScreen(session, session.previewFingerprint, fingerprint)) return session.preview;
     try {
       const response = await this.request('pane.read', {
         pane_id: session.paneId,
@@ -1346,6 +1362,7 @@ export class HerdrBridge {
       if (!read) return session.preview;
       const text = read.text || '';
       session.liveWorking = detectPaneWorkingStatus(text);
+      session.lastScreenCheckAt = Date.now();
       session.preview = extractPanePreview(text);
       session.previewRevision = typeof read.revision === 'number' && read.revision > 0 ? read.revision : session.revision;
       session.previewFingerprint = fingerprint;
@@ -1358,7 +1375,7 @@ export class HerdrBridge {
   /** Capture the current viewport without driving the running Agent's UI. */
   async getContext(session: HerdrSession): Promise<string | undefined> {
     const fingerprint = this.activityFingerprint(session);
-    if (session.contextFingerprint === fingerprint && session.status !== 'working') return session.context;
+    if (this.shouldReuseCachedScreen(session, session.contextFingerprint, fingerprint)) return session.context;
     try {
       const response = await this.request('pane.read', {
         pane_id: session.paneId,
@@ -1371,6 +1388,7 @@ export class HerdrBridge {
       const rawText = read.text || '';
       const text = rawText.trim();
       session.liveWorking = detectPaneWorkingStatus(rawText);
+      session.lastScreenCheckAt = Date.now();
       session.context = text.length <= 16_000 ? text : text.slice(text.length - 16_000);
       session.contextRevision = typeof read.revision === 'number' && read.revision > 0 ? read.revision : session.revision;
       session.contextFingerprint = fingerprint;

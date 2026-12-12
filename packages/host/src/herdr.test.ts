@@ -76,6 +76,7 @@ describe('compatible terminal scroll lifecycle', () => {
 import {
   decodeTerminalInput,
   detectPaneWorkingStatus,
+  effectiveHerdrStatus,
   extractPanePreview,
   extractAgentSessionFromProcesses,
   HerdrBridge,
@@ -640,6 +641,42 @@ ctx █████░········· 35.1% · -- tok/s · gemini-weekly 88.9
 ctx ██████········· 40.0% · -- tok/s · gemini-weekly 38.8% (1d15h)
 `;
     assert.equal(detectPaneWorkingStatus(idleWithDaemonScreen), false);
+
+    // 12-step update_steps checklist pushes the active spinner >10 lines above the composer.
+    const longChecklistWorkingScreen = `
+⣻  11/12 steps · Running command... 18s
+  ⎿  ✓ Step 1
+     ✓ Step 2
+     ✓ Step 3
+     ✓ Step 4
+     ✓ Step 5
+     ✓ Step 6
+     ✓ Step 7
+     ✓ Step 8
+     ✓ Step 9
+     ✓ Step 10
+     ● Step 11 in progress
+     ○ Step 12 pending
+────────────────────────────────────────────────────────────────────────────────
+>
+────────────────────────────────────────────────────────────────────────────────
+ctx ███████░······· 49.7% · -- tok/s · gemini-weekly 9.7% (10h35m)
+`;
+    assert.equal(detectPaneWorkingStatus(longChecklistWorkingScreen), true);
+
+    const activeToolOnlyScreen = `
+● Using McpAgy-fastFastRunChecks (Executing final macOS Swift typecheck...) (ctrl+o to expand)
+────────────────────────────────────────────────────────────────────────────────
+>
+────────────────────────────────────────────────────────────────────────────────
+ctx ████··········· 27.6% · -- tok/s · gemini-weekly 9.7% (10h36m)
+`;
+    assert.equal(detectPaneWorkingStatus(activeToolOnlyScreen), true);
+
+    assert.equal(effectiveHerdrStatus({ status: 'done', liveWorking: true }), 'working');
+    assert.equal(effectiveHerdrStatus({ status: 'done', liveWorking: false }), 'done');
+    assert.equal(effectiveHerdrStatus({ status: 'idle', liveWorking: true }), 'working');
+    assert.equal(effectiveHerdrStatus({ status: 'working', liveWorking: false }), 'working');
     assert.equal(
       extractPanePreview(`
   正在处理请求。

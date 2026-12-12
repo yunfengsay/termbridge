@@ -95,6 +95,7 @@ import { buildPrefill } from './clientContext.js';
 import {
   HerdrBridge,
   HerdrCreateUnavailableError,
+  effectiveHerdrStatus,
   pasteAndSubmit,
   shouldUseNativeHerdrOnCreate,
   type HerdrSession,
@@ -801,9 +802,7 @@ function refreshAgentContexts(): Promise<void> {
         };
       }),
       ...herdrSessions.map((session, index) => {
-        const effectiveStatus = session.status !== 'working' && session.liveWorking
-          ? 'working'
-          : session.status;
+        const effectiveStatus = effectiveHerdrStatus(session);
         const effectiveCompletedAt = effectiveStatus === 'working' ? undefined : session.completedAt;
         const effectiveRevision = session.stateChangeSeq ?? session.revision;
         return {
@@ -829,7 +828,9 @@ function refreshAgentContexts(): Promise<void> {
     notifyRealtimeVoiceOfCompletions(previousContext);
     publishBackgroundSessions();
     let brainChanged = false;
-    for (const event of existingAgentDispatches.evaluate(herdrSessions)) {
+    for (const event of existingAgentDispatches.evaluate(
+      herdrSessions.map((session) => ({ ...session, status: effectiveHerdrStatus(session) })),
+    )) {
       if (event.type === 'missing') {
         brainChanged = Boolean(brain.failTask(event.taskId, `Agent ${event.sessionId} is no longer available`)) || brainChanged;
         continue;
@@ -1258,9 +1259,7 @@ async function runGlobalExecutionFork(input: GlobalExecutionForkInput) {
       for (const sid of targetIds) {
         const herdrSession = herdr.sessions.get(sid);
         if (herdrSession) {
-          const liveStatus = herdrSession.status !== 'working' && herdrSession.liveWorking
-            ? 'working'
-            : herdrSession.status;
+          const liveStatus = effectiveHerdrStatus(herdrSession);
           if (liveStatus === 'working' && req.force !== true) {
             skippedCount += 1;
             results.push({
@@ -2095,6 +2094,7 @@ async function handleClientControl(clientId: number, msg: ControlMessage): Promi
       );
       for (const s of herdrSessions) {
         const indexed = indexedContexts.get(s.id);
+        const effectiveStatus = effectiveHerdrStatus(s);
         sessions.push({
           sessionId: s.id,
           command: s.command,
@@ -2107,9 +2107,9 @@ async function handleClientControl(clientId: number, msg: ControlMessage): Promi
           workspace: s.workspace,
           paneId: s.paneId,
           agent: s.agent,
-          status: s.status,
+          status: effectiveStatus,
           ...(s.cwd ? { cwd: s.cwd } : {}),
-          completedAt: indexed?.completedAt ?? s.completedAt,
+          completedAt: effectiveStatus === 'working' ? undefined : (indexed?.completedAt ?? s.completedAt),
           preview: indexed?.preview,
         });
       }
