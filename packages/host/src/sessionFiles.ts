@@ -195,6 +195,18 @@ async function resolveSessionPath(
     if (target) break;
   }
 
+  // Fallback for safe home dot-directories emitted without a leading `~/` (e.g. `.gemini/antigravity-cli/brain/...`).
+  let resolvedFromSafeHomeRelative = false;
+  if (!target && isNotFoundError(lastError) && options.allowSafeHomePaths && isSafeHomeDotRelative(cleanPath)) {
+    const normalized = posix.normalize(cleanPath.replace(/^\.\//, ''));
+    try {
+      target = await realpath(resolve(homeDir, normalized));
+      resolvedFromSafeHomeRelative = true;
+    } catch (error) {
+      lastError = error;
+    }
+  }
+
   // Fallback for shortened relative links emitted by Agents (e.g. `timeline.css:42` or `features/timeline/timeline.css`).
   if (!target && isNotFoundError(lastError) && isSafeRelativeSuffixQuery(cleanPath)) {
     const matched = await findByRelativeSuffix(roots, cleanPath);
@@ -208,7 +220,7 @@ async function resolveSessionPath(
     return local !== '..' && !local.startsWith(`..${sep}`) && !isAbsolute(local);
   });
   let fromSafeHome = false;
-  if (!rootPath && options.allowSafeHomePaths && (cleanPath.startsWith('~/') || isAbsolute(cleanPath))) {
+  if (!rootPath && options.allowSafeHomePaths && (cleanPath.startsWith('~/') || isAbsolute(cleanPath) || resolvedFromSafeHomeRelative)) {
     const homeReal = await realpath(homeDir).catch(() => undefined);
     const safeRoot = homeReal ? resolveSafeHomeRoot(homeReal, target, options.forDirectory === true) : undefined;
     if (safeRoot) {
@@ -258,6 +270,18 @@ function resolveSafeHomeRoot(homeReal: string, targetReal: string, forDirectory 
 
 function isNotFoundError(error: unknown): boolean {
   return Boolean(error && typeof error === 'object' && 'code' in error && (error as { code?: string }).code === 'ENOENT');
+}
+
+function isSafeHomeDotRelative(value: string): boolean {
+  if (!value || isAbsolute(value) || value.startsWith('~/')) return false;
+  const normalized = posix.normalize(value.replace(/^\.\//, ''));
+  if (!normalized || normalized === '.' || normalized === '..' || normalized.startsWith('../') || normalized.includes('/../')) {
+    return false;
+  }
+  const segments = normalized.split('/').filter(Boolean);
+  return SAFE_HOME_DOT_PREFIXES.some((prefix) =>
+    segments.length > prefix.length && prefix.every((part, idx) => segments[idx] === part),
+  );
 }
 
 function isSafeRelativeSuffixQuery(value: string): boolean {

@@ -98,3 +98,24 @@ test('mobile transcript patch replaces only a mutable status tail', () => {
     after: [plain('working 20%')],
   });
 });
+
+test('mobile transcript reconstructs wrapped underlined and plain file paths across hanging indents on the Host', () => {
+  const ansi = [
+    '  \x1b[4;34m.gemini/antigravity-cli/brain/1a87b129-d00e-49d3-a928-6f392308f4a5/screenshots_v60/v60_01_look_arc\x1b[0m',
+    '  \x1b[4;34m_air_clear.png\x1b[0m 与',
+    '  \x1b[4;34m.gemini/antigravity-cli/brain/1a87b129-d00e-49d3-a928-6f392308f4a5/screenshots_v60/v60_02_look_arc\x1b[0m',
+    '  \x1b[4;34m_original.png\x1b[0m。',
+    '  详见 ~/artifacts/long-name-',
+    '  preview.png，完成。',
+  ].join('\n');
+
+  const lines = parseMobileTranscript(ansi);
+  const expected1 = '.gemini/antigravity-cli/brain/1a87b129-d00e-49d3-a928-6f392308f4a5/screenshots_v60/v60_01_look_arc_air_clear.png';
+  const expected2 = '.gemini/antigravity-cli/brain/1a87b129-d00e-49d3-a928-6f392308f4a5/screenshots_v60/v60_02_look_arc_original.png';
+  assert.equal(lines[0].spans[1].file, expected1);
+  assert.equal(lines[1].spans[1].file, expected1);
+  assert.equal(lines[2].spans[1].file, expected2);
+  assert.equal(lines[3].spans[1].file, expected2);
+  assert.equal(lines[4].spans.find((s) => s.file)?.file, '~/artifacts/long-name-preview.png');
+  assert.equal(lines[5].spans.find((s) => s.file)?.file, '~/artifacts/long-name-preview.png');
+});

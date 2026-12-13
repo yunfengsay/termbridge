@@ -63,3 +63,36 @@ test('linkWrappedUnderlinedFilePaths joins multi-line wrapped underlined file pa
   assert.equal(lines[4].spans[0].file, expectedKt);
   assert.equal(lines[5].spans[0].file, expectedKt);
 });
+
+test('linkWrappedUnderlinedFilePaths joins Agy CLI hanging-indent wrapped paths and plain wrapped paths', () => {
+  const u = 'color:#79A8D8;text-decoration:underline';
+  const lines = linkWrappedUnderlinedFilePaths([
+    { spans: [{ text: '  ' }, { text: '.gemini/antigravity-cli/brain/1a87b129-d00e-49d3-a928-6f392308f4a5/screenshots_v60/v60_01_look_arc', style: u }] },
+    { spans: [{ text: '  ' }, { text: '_air_clear.png', style: u }, { text: ' 与' }] },
+    { spans: [{ text: '  ' }, { text: '.gemini/antigravity-cli/brain/1a87b129-d00e-49d3-a928-6f392308f4a5/screenshots_v60/v60_02_look_arc', style: u }] },
+    { spans: [{ text: '  ' }, { text: '_original.png', style: u }, { text: '。' }] },
+    // Plain (non-underlined) wrapped path with hanging indent
+    { spans: [{ text: '  详见 .gemini/antigravity-cli/brain/abc/screenshots/v60_03_look_' }] },
+    { spans: [{ text: '  arc_plain.png，完成。' }] },
+    // Wrapped underlined HTTPS URL with hanging indent
+    { spans: [{ text: '  ' }, { text: 'https://example.com/docs/very-long-', style: u }] },
+    { spans: [{ text: '  ' }, { text: 'guide/page.html', style: u }, { text: '。' }] },
+  ]);
+
+  const expected1 = '.gemini/antigravity-cli/brain/1a87b129-d00e-49d3-a928-6f392308f4a5/screenshots_v60/v60_01_look_arc_air_clear.png';
+  const expected2 = '.gemini/antigravity-cli/brain/1a87b129-d00e-49d3-a928-6f392308f4a5/screenshots_v60/v60_02_look_arc_original.png';
+  assert.equal(lines[0].spans[1].file, expected1);
+  assert.equal(lines[1].spans[1].file, expected1);
+  assert.equal(lines[1].spans[0].file, undefined);
+  assert.equal(lines[1].spans[2].file, undefined);
+  assert.equal(lines[2].spans[1].file, expected2);
+  assert.equal(lines[3].spans[1].file, expected2);
+
+  const expectedPlain = '.gemini/antigravity-cli/brain/abc/screenshots/v60_03_look_arc_plain.png';
+  assert.equal(lines[4].spans.find((s) => s.file)?.file, expectedPlain);
+  assert.equal(lines[5].spans.find((s) => s.file)?.file, expectedPlain);
+  assert.equal(lines[5].spans.find((s) => s.file)?.text, 'arc_plain.png');
+
+  assert.equal(lines[6].spans[1].href, 'https://example.com/docs/very-long-guide/page.html');
+  assert.equal(lines[7].spans[1].href, 'https://example.com/docs/very-long-guide/page.html');
+});

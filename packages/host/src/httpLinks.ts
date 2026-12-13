@@ -6,6 +6,8 @@ export interface HttpLinkRange {
 }
 
 const WEB_URL = /https?:\/\/[^\s<>"'`]+/giu;
+const LINE_LOCATOR_END = /(?::\d+(?::\d+)?(?:-\d+(?::\d+)?)?|#L\d+(?:C\d+)?(?:-L?\d+(?:C\d+)?)?)$/iu;
+const KNOWN_FILE_EXTENSION = /\.(?:png|jpe?g|webp|gif|bmp|ico|heic|heif|avif|svgz?|pdf|mp4|webm|mov|m4v|mkv|mp3|wav|m4a|ogg|aac|flac|md|markdown|txt|log|json|ya?ml|toml|xml|html?|css|scss|less|ts|tsx|js|jsx|mjs|cjs|kt|kts|java|swift|m|mm|h|hpp|c|cc|cpp|rs|go|py|rb|sh|zsh|bash|gradle|plist|ini|conf|cfg|sql|csv|docx?|xlsx?|pptx?|apk|ipa|dmg|zip|tar|gz|lock|env|proto|d2|wgsl|metal|glsl)$/i;
 const SIMPLE_TRAILING_PUNCTUATION = /[.,;:!?，。；：！？、]$/u;
 const CLOSING_TO_OPENING: Record<string, string> = {
   ')': '(',
@@ -45,8 +47,40 @@ export function safeSessionFileTarget(value: string): string | undefined {
     }
   }
   if (trimmed.startsWith('//') || trimmed.startsWith('#')) return undefined;
-  if (/^[A-Za-z][A-Za-z0-9+.-]*:/.test(trimmed)) return undefined;
+  const withoutLocator = trimmed.replace(LINE_LOCATOR_END, '');
+  if (/^[A-Za-z][A-Za-z0-9+.-]*:/.test(withoutLocator)) return undefined;
   return trimmed;
+}
+
+export function hasKnownFileExtension(value: string): boolean {
+  const safe = safeSessionFileTarget(value);
+  if (!safe) return false;
+  const clean = safe.replace(LINE_LOCATOR_END, '');
+  return KNOWN_FILE_EXTENSION.test(clean);
+}
+
+export function looksLikeFilePath(value: string): boolean {
+  const safe = safeSessionFileTarget(value);
+  if (!safe) return false;
+  const hasLocator = LINE_LOCATOR_END.test(safe);
+  const clean = safe.replace(LINE_LOCATOR_END, '');
+  if (clean.endsWith('/')) return false;
+  if (!clean.includes('/')) {
+    return hasLocator && KNOWN_FILE_EXTENSION.test(clean);
+  }
+  if (clean.startsWith('~/') || clean.startsWith('./') || clean.startsWith('../')) {
+    return KNOWN_FILE_EXTENSION.test(clean) || clean.split('/').filter(Boolean).length >= 2;
+  }
+  if (clean.startsWith('/')) {
+    return KNOWN_FILE_EXTENSION.test(clean) && clean.split('/').filter(Boolean).length >= 2;
+  }
+  return KNOWN_FILE_EXTENSION.test(clean);
+}
+
+export function trimLinkCandidate(value: string): string {
+  let candidate = value.trim();
+  while (candidate && shouldTrimLastCharacter(candidate)) candidate = candidate.slice(0, -1);
+  return candidate;
 }
 
 export function findExternalHttpLinks(text: string): HttpLinkRange[] {

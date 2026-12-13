@@ -1,4 +1,11 @@
-import { findExternalHttpLinks, safeExternalHttpUrl, safeSessionFileTarget } from './httpLinks.js';
+import {
+  findExternalHttpLinks,
+  hasKnownFileExtension,
+  looksLikeFilePath,
+  safeExternalHttpUrl,
+  safeSessionFileTarget,
+  trimLinkCandidate,
+} from './httpLinks.js';
 import type { TranscriptLink } from './agentTranscriptLinks.js';
 
 const ANSI_SEQUENCE_SOURCE = String.raw`\x1b(?:\[([0-?]*)([ -/]*)([@-~])|\][^\x07]*(?:\x07|\x1b\\))`;
@@ -71,7 +78,163 @@ export function parseMobileTranscript(
   knownLinks: readonly TranscriptLink[] = [],
 ): MobileTranscriptLine[] {
   const state: ParserState = { style: defaultStyle() };
-  return compactMobilePaneLines(text).map((line) => applyKnownLinks(parseAnsiLine(line, state), knownLinks));
+  const parsed = compactMobilePaneLines(text).map((line) => applyKnownLinks(parseAnsiLine(line, state), knownLinks));
+  return linkWrappedTranscriptLinks(parsed);
+}
+
+/**
+ * Reconstruct wrapped file paths and HTTP(S) URLs across adjacent lines on the Host before
+ * diffing patches, so hanging continuation indents (e.g. Agy CLI 2-space indents) and patch
+ * boundaries never break tap targets on any mobile client version.
+ */
+function linkWrappedTranscriptLinks(lines: MobileTranscriptLine[]): MobileTranscriptLine[] {
+  const isHorizontalSpaces = (text: string): boolean => /^[ \t]+$/.test(text);
+  const isUnderlinedCandidate = (span: MobileTranscriptSpan | undefined): boolean =>
+    Boolean(span && !span.href && !span.file && span.style?.includes('text-decoration:underline') && span.text.trim().length > 0);
+  const lastNonBlankSpanIndex = (spans: readonly MobileTranscriptSpan[]): number => {
+    for (let i = spans.length - 1; i >= 0; i -= 1) {
+      if (spans[i].text.trim().length > 0) return i;
+      if (!isHorizontalSpaces(spans[i].text)) return -1;
+    }
+    return -1;
+  };
+  const firstNonBlankSpanIndex = (spans: readonly MobileTranscriptSpan[]): number => {
+    let indentLen = 0;
+    for (let i = 0; i < spans.length; i += 1) {
+      const text = spans[i].text;
+      if (text.trim().length > 0) return i;
+      if (!isHorizontalSpaces(text)) return -1;
+      indentLen += text.length;
+      if (indentLen > 16) return -1;
+    }
+    return -1;
+  };
+  const hasTrailingNonBlank = (spans: readonly MobileTranscriptSpan[], index: number): boolean =>
+    spans.slice(index + 1).some((span) => span.text.trim().length > 0);
+
+  let lineIndex = 0;
+  while (lineIndex < lines.length) {
+    const spans = lines[lineIndex].spans;
+    const lastIndex = lastNonBlankSpanIndex(spans);
+    if (lastIndex < 0 || !isUnderlinedCandidate(spans[lastIndex])) {
+      lineIndex += 1;
+      continue;
+    }
+    const run: Array<{ line: number; span: number }> = [{ line: lineIndex, span: lastIndex }];
+    const pieces: string[] = [spans[lastIndex].text.trimStart()];
+    let cursor = lineIndex + 1;
+    while (cursor < lines.length) {
+      const nextSpans = lines[cursor].spans;
+      const headIndex = firstNonBlankSpanIndex(nextSpans);
+      if (headIndex < 0 || !isUnderlinedCandidate(nextSpans[headIndex])) break;
+      run.push({ line: cursor, span: headIndex });
+      pieces.push(nextSpans[headIndex].text);
+      if (hasTrailingNonBlank(nextSpans, headIndex)) break;
+      cursor += 1;
+    }
+    if (run.length > 1) {
+      const rawCandidate = trimLinkCandidate(pieces.join(''));
+      const noIndentCandidate = trimLinkCandidate(
+        pieces.map((piece, idx) => (idx === 0 ? piece.trimStart() : piece.replace(/^[ \t]+/, ''))).join(''),
+      );
+      const href = safeExternalHttpUrl(rawCandidate) ?? safeExternalHttpUrl(noIndentCandidate);
+      const file = !href
+        ? (looksLikeFilePath(rawCandidate)
+          ? safeSessionFileTarget(rawCandidate)
+          : looksLikeFilePath(noIndentCandidate)
+            ? safeSessionFileTarget(noIndentCandidate)
+            : undefined)
+        : undefined;
+      if (href) {
+        for (const ref of run) lines[ref.line].spans[ref.span].href = href;
+      } else if (file) {
+        for (const ref of run) lines[ref.line].spans[ref.span].file = file;
+      }
+      const endRef = run[run.length - 1];
+      const endLast = lastNonBlankSpanIndex(lines[endRef.line].spans);
+      lineIndex = endLast > endRef.span ? endRef.line : endRef.line + 1;
+    } else {
+      lineIndex += 1;
+    }
+  }
+
+  const TAIL_PATH_FRAGMENT = /(?:^|[\s([{"'（【：:，,、])((?:(?:~\/|\.{1,2}\/|\/)(?:[A-Za-z0-9._+-]+\/)*|(?:[A-Za-z0-9._+-]+\/)+)[A-Za-z0-9._+-]*)$/;
+  const HEAD_PATH_CONTINUATION = /^([ \t]{0,16})([A-Za-z0-9._:/#+-]+)/;
+  let plainLineIndex = 0;
+  while (plainLineIndex < lines.length - 1) {
+    const spans = lines[plainLineIndex].spans;
+    const tailIndex = lastNonBlankSpanIndex(spans);
+    if (tailIndex < 0 || spans[tailIndex].href || spans[tailIndex].file) {
+      plainLineIndex += 1;
+      continue;
+    }
+    const tailSpanText = spans[tailIndex].text;
+    const trimmedTailText = tailSpanText.replace(/[ \t]+$/, '');
+    const tailMatch = TAIL_PATH_FRAGMENT.exec(trimmedTailText);
+    const tailToken = tailMatch?.[1];
+    if (!tailToken || !tailToken.includes('/') || hasKnownFileExtension(trimLinkCandidate(tailToken))) {
+      plainLineIndex += 1;
+      continue;
+    }
+    const tailStart = trimmedTailText.length - tailToken.length;
+    const tailEnd = trimmedTailText.length;
+
+    const slices: Array<{ line: number; span: number; start: number; end: number }> = [
+      { line: plainLineIndex, span: tailIndex, start: tailStart, end: tailEnd },
+    ];
+    let joined = tailToken;
+    let cursor = plainLineIndex + 1;
+    while (cursor < lines.length) {
+      const nextSpans = lines[cursor].spans;
+      const headIndex = firstNonBlankSpanIndex(nextSpans);
+      if (headIndex < 0 || nextSpans[headIndex].href || nextSpans[headIndex].file) break;
+      const headText = nextSpans[headIndex].text;
+      const headMatch = HEAD_PATH_CONTINUATION.exec(headText);
+      if (!headMatch) break;
+      if (headIndex > 0 && headMatch[1].length > 0) break;
+      const start = headMatch[1].length;
+      const chunk = headMatch[2];
+      const end = start + chunk.length;
+      slices.push({ line: cursor, span: headIndex, start, end });
+      joined += chunk;
+      const reachesLineEnd = headText.slice(end).trim().length === 0 && !hasTrailingNonBlank(nextSpans, headIndex);
+      if (!reachesLineEnd || hasKnownFileExtension(trimLinkCandidate(joined))) break;
+      cursor += 1;
+    }
+    if (slices.length > 1) {
+      const candidate = trimLinkCandidate(joined);
+      const file = hasKnownFileExtension(candidate) && looksLikeFilePath(candidate) ? safeSessionFileTarget(candidate) : undefined;
+      if (file) {
+        const trimDelta = joined.length - candidate.length;
+        if (trimDelta > 0) {
+          const lastSlice = slices[slices.length - 1];
+          lastSlice.end = Math.max(lastSlice.start, lastSlice.end - trimDelta);
+        }
+        for (const slice of slices) {
+          if (slice.end <= slice.start) continue;
+          const targetSpans = lines[slice.line].spans;
+          const orig = targetSpans[slice.span];
+          const replacement: MobileTranscriptSpan[] = [];
+          if (slice.start > 0) {
+            replacement.push({ text: orig.text.slice(0, slice.start), ...(orig.style ? { style: orig.style } : {}) });
+          }
+          replacement.push({
+            text: orig.text.slice(slice.start, slice.end),
+            ...(orig.style ? { style: orig.style } : {}),
+            file,
+          });
+          if (slice.end < orig.text.length) {
+            replacement.push({ text: orig.text.slice(slice.end), ...(orig.style ? { style: orig.style } : {}) });
+          }
+          targetSpans.splice(slice.span, 1, ...replacement);
+        }
+        plainLineIndex = slices[slices.length - 1].line + 1;
+        continue;
+      }
+    }
+    plainLineIndex += 1;
+  }
+  return lines;
 }
 
 /** Keep the same mobile compaction rules for legacy redraw and structured patches. */

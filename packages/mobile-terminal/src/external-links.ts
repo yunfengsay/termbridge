@@ -70,6 +70,13 @@ export function safeSessionFilePath(value: string): string | undefined {
   return trimmed;
 }
 
+export function hasKnownFileExtension(value: string): boolean {
+  const safe = safeSessionFilePath(value);
+  if (!safe) return false;
+  const clean = safe.replace(LINE_LOCATOR_END, '');
+  return KNOWN_FILE_EXTENSION.test(clean);
+}
+
 /** Whether a string looks like a clickable file path (used for wrapped-span and bare-text detection). */
 export function looksLikeFilePath(value: string): boolean {
   const safe = safeSessionFilePath(value);
@@ -119,6 +126,12 @@ export function findFilePathLinks(text: string): FilePathLink[] {
     links.push({ text: candidate, file, start, end });
   }
   return links;
+}
+
+export function trimLinkCandidate(value: string): string {
+  let candidate = value.trim();
+  while (candidate && shouldTrimLastCharacter(candidate)) candidate = candidate.slice(0, -1);
+  return candidate;
 }
 
 function shouldTrimLastCharacter(value: string): boolean {

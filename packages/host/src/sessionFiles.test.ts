@@ -205,6 +205,9 @@ test('safe home path preview allows agent skills, rules, prompts and root guides
     assert.equal((await readSessionFile(cwd, { path: '~/.gemini/GEMINI.md', offset: 0 }, [], opts)).data.toString(), '# Gemini Global');
     assert.equal((await readSessionFile(cwd, { path: '~/.gemini/antigravity-cli/builtin/skills/tdd/SKILL.md', offset: 0 }, [], opts)).data.toString(), '# Builtin TDD');
     assert.equal((await readSessionFile(cwd, { path: '~/.gemini/config/plugins/agy-fast/rules/AGENTS.md', offset: 0 }, [], opts)).data.toString(), '# Plugin Rule');
+    // Relative safe-home dot path emitted without leading `~/` (e.g. `.gemini/antigravity-cli/builtin/...`)
+    assert.equal((await readSessionFile(cwd, { path: '.gemini/antigravity-cli/builtin/skills/tdd/SKILL.md', offset: 0 }, [], opts)).data.toString(), '# Builtin TDD');
+    await assert.rejects(readSessionFile(cwd, { path: '.gemini/oauth_creds.json', offset: 0 }, [], opts), /ENOENT|outside/);
 
     // Directory listing works inside allowlisted skill roots (and surfaces .system under .codex/skills),
     // while hiding private files and rejecting sensitive root dot-directories and $HOME itself.

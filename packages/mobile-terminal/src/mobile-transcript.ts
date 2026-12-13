@@ -2,9 +2,11 @@ import { applyRevisionedTranscriptPatch, type TranscriptPatch } from './transcri
 import { activateTranscriptSnapshot, updateTranscriptNodes } from './transcript-reconcile.js';
 import {
   findFilePathLinks,
+  hasKnownFileExtension,
   looksLikeFilePath,
   safeExternalHttpUrl,
   safeSessionFilePath,
+  trimLinkCandidate,
 } from './external-links.js';
 
 interface TranscriptSpan {
@@ -109,48 +111,160 @@ export function createMobileTranscriptController(
 }
 
 /**
- * Reconstruct long file paths that Herdr/Codex/Claude wrapped across adjacent lines
- * with ANSI underline styling (works even when the Host is older and omits `span.file`).
+ * Reconstruct long file paths and URLs that Herdr/Codex/Claude/Agy wrapped across adjacent lines
+ * (both ANSI-underlined runs with optional hanging indentation and bare incomplete path fragments).
  */
 export function linkWrappedUnderlinedFilePaths(lines: readonly TranscriptLine[]): TranscriptLine[] {
   const cloned: TranscriptLine[] = lines.map((line) => ({
     spans: line.spans.map((span) => ({ ...span })),
   }));
+  const isHorizontalSpaces = (text: string): boolean => /^[ \t]+$/.test(text);
   const isUnderlinedCandidate = (span: TranscriptSpan | undefined): boolean =>
-    Boolean(span && !span.href && !span.file && span.style?.includes('text-decoration:underline') && span.text.length > 0);
+    Boolean(span && !span.href && !span.file && span.style?.includes('text-decoration:underline') && span.text.trim().length > 0);
+  const lastNonBlankSpanIndex = (spans: readonly TranscriptSpan[]): number => {
+    for (let i = spans.length - 1; i >= 0; i -= 1) {
+      if (spans[i].text.trim().length > 0) return i;
+      if (!isHorizontalSpaces(spans[i].text)) return -1;
+    }
+    return -1;
+  };
+  const firstNonBlankSpanIndex = (spans: readonly TranscriptSpan[]): number => {
+    let indentLen = 0;
+    for (let i = 0; i < spans.length; i += 1) {
+      const text = spans[i].text;
+      if (text.trim().length > 0) return i;
+      if (!isHorizontalSpaces(text)) return -1;
+      indentLen += text.length;
+      if (indentLen > 16) return -1;
+    }
+    return -1;
+  };
+  const hasTrailingNonBlank = (spans: readonly TranscriptSpan[], index: number): boolean =>
+    spans.slice(index + 1).some((span) => span.text.trim().length > 0);
 
+  // Pass 1: wrapped ANSI-underlined file paths and HTTP(S) URLs (tolerates hanging continuation indents).
   let lineIndex = 0;
   while (lineIndex < cloned.length) {
     const spans = cloned[lineIndex].spans;
-    const lastIndex = spans.length - 1;
+    const lastIndex = lastNonBlankSpanIndex(spans);
     if (lastIndex < 0 || !isUnderlinedCandidate(spans[lastIndex])) {
       lineIndex += 1;
       continue;
     }
     const run: Array<{ line: number; span: number }> = [{ line: lineIndex, span: lastIndex }];
-    let joined = spans[lastIndex].text;
+    const pieces: string[] = [spans[lastIndex].text.trimStart()];
     let cursor = lineIndex + 1;
     while (cursor < cloned.length) {
       const nextSpans = cloned[cursor].spans;
-      if (!nextSpans.length || !isUnderlinedCandidate(nextSpans[0])) break;
-      run.push({ line: cursor, span: 0 });
-      joined += nextSpans[0].text;
-      // If this line has more spans after index 0, the wrapped underline ended on this line.
-      if (nextSpans.length > 1) break;
+      const headIndex = firstNonBlankSpanIndex(nextSpans);
+      if (headIndex < 0 || !isUnderlinedCandidate(nextSpans[headIndex])) break;
+      run.push({ line: cursor, span: headIndex });
+      pieces.push(nextSpans[headIndex].text);
+      if (hasTrailingNonBlank(nextSpans, headIndex)) break;
       cursor += 1;
     }
     if (run.length > 1) {
-      const candidate = joined.trim();
-      const file = looksLikeFilePath(candidate) ? safeSessionFilePath(candidate) : undefined;
-      if (file) {
+      const rawCandidate = trimLinkCandidate(pieces.join(''));
+      const noIndentCandidate = trimLinkCandidate(
+        pieces.map((piece, idx) => (idx === 0 ? piece.trimStart() : piece.replace(/^[ \t]+/, ''))).join(''),
+      );
+      const href = safeExternalHttpUrl(rawCandidate) ?? safeExternalHttpUrl(noIndentCandidate);
+      const file = !href
+        ? (looksLikeFilePath(rawCandidate)
+          ? safeSessionFilePath(rawCandidate)
+          : looksLikeFilePath(noIndentCandidate)
+            ? safeSessionFilePath(noIndentCandidate)
+            : undefined)
+        : undefined;
+      if (href) {
+        for (const ref of run) cloned[ref.line].spans[ref.span].href = href;
+      } else if (file) {
         for (const ref of run) cloned[ref.line].spans[ref.span].file = file;
       }
-      lineIndex = run[run.length - 1].line;
-      // If the ending line has another underlined span at its tail, let the loop re-check that line.
-      if (cloned[lineIndex].spans.length <= 1) lineIndex += 1;
+      const endRef = run[run.length - 1];
+      const endLast = lastNonBlankSpanIndex(cloned[endRef.line].spans);
+      lineIndex = endLast > endRef.span ? endRef.line : endRef.line + 1;
     } else {
       lineIndex += 1;
     }
+  }
+
+  // Pass 2: wrapped plain/colored (non-underlined) incomplete file paths across adjacent lines.
+  const TAIL_PATH_FRAGMENT = /(?:^|[\s([{"'（【：:，,、])((?:(?:~\/|\.{1,2}\/|\/)(?:[A-Za-z0-9._+-]+\/)*|(?:[A-Za-z0-9._+-]+\/)+)[A-Za-z0-9._+-]*)$/;
+  const HEAD_PATH_CONTINUATION = /^([ \t]{0,16})([A-Za-z0-9._:/#+-]+)/;
+  let plainLineIndex = 0;
+  while (plainLineIndex < cloned.length - 1) {
+    const spans = cloned[plainLineIndex].spans;
+    const tailIndex = lastNonBlankSpanIndex(spans);
+    if (tailIndex < 0 || spans[tailIndex].href || spans[tailIndex].file) {
+      plainLineIndex += 1;
+      continue;
+    }
+    const tailSpanText = spans[tailIndex].text;
+    const trimmedTailText = tailSpanText.replace(/[ \t]+$/, '');
+    const tailMatch = TAIL_PATH_FRAGMENT.exec(trimmedTailText);
+    const tailToken = tailMatch?.[1];
+    if (!tailToken || !tailToken.includes('/') || hasKnownFileExtension(trimLinkCandidate(tailToken))) {
+      plainLineIndex += 1;
+      continue;
+    }
+    const tailStart = trimmedTailText.length - tailToken.length;
+    const tailEnd = trimmedTailText.length;
+
+    const slices: Array<{ line: number; span: number; start: number; end: number }> = [
+      { line: plainLineIndex, span: tailIndex, start: tailStart, end: tailEnd },
+    ];
+    let joined = tailToken;
+    let cursor = plainLineIndex + 1;
+    while (cursor < cloned.length) {
+      const nextSpans = cloned[cursor].spans;
+      const headIndex = firstNonBlankSpanIndex(nextSpans);
+      if (headIndex < 0 || nextSpans[headIndex].href || nextSpans[headIndex].file) break;
+      const headText = nextSpans[headIndex].text;
+      const headMatch = HEAD_PATH_CONTINUATION.exec(headText);
+      if (!headMatch) break;
+      if (headIndex > 0 && headMatch[1].length > 0) break;
+      const start = headMatch[1].length;
+      const chunk = headMatch[2];
+      const end = start + chunk.length;
+      slices.push({ line: cursor, span: headIndex, start, end });
+      joined += chunk;
+      const reachesLineEnd = headText.slice(end).trim().length === 0 && !hasTrailingNonBlank(nextSpans, headIndex);
+      if (!reachesLineEnd || hasKnownFileExtension(trimLinkCandidate(joined))) break;
+      cursor += 1;
+    }
+    if (slices.length > 1) {
+      const candidate = trimLinkCandidate(joined);
+      const file = hasKnownFileExtension(candidate) && looksLikeFilePath(candidate) ? safeSessionFilePath(candidate) : undefined;
+      if (file) {
+        const trimDelta = joined.length - candidate.length;
+        if (trimDelta > 0) {
+          const lastSlice = slices[slices.length - 1];
+          lastSlice.end = Math.max(lastSlice.start, lastSlice.end - trimDelta);
+        }
+        for (const slice of slices) {
+          if (slice.end <= slice.start) continue;
+          const targetSpans = cloned[slice.line].spans;
+          const orig = targetSpans[slice.span];
+          const replacement: TranscriptSpan[] = [];
+          if (slice.start > 0) {
+            replacement.push({ text: orig.text.slice(0, slice.start), ...(orig.style ? { style: orig.style } : {}) });
+          }
+          replacement.push({
+            text: orig.text.slice(slice.start, slice.end),
+            ...(orig.style ? { style: orig.style } : {}),
+            file,
+          });
+          if (slice.end < orig.text.length) {
+            replacement.push({ text: orig.text.slice(slice.end), ...(orig.style ? { style: orig.style } : {}) });
+          }
+          targetSpans.splice(slice.span, 1, ...replacement);
+        }
+        plainLineIndex = slices[slices.length - 1].line + 1;
+        continue;
+      }
+    }
+    plainLineIndex += 1;
   }
   return cloned;
 }
