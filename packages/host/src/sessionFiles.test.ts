@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict';
+import { randomBytes } from 'node:crypto';
 import { test } from 'node:test';
 import { mkdtemp, mkdir, writeFile, symlink, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { execFileSync } from 'node:child_process';
+import { gunzipSync } from 'node:zlib';
 import { GitReviewService } from '@termbridge/review';
 import { readSessionFile, readSessionRevision, listSessionDirectory, stripFileLocationSuffix, FILE_CHUNK_BYTES, FILE_MAX_BYTES } from './sessionFiles.js';
 
@@ -230,5 +232,63 @@ test('safe home path preview allows agent skills, rules, prompts and root guides
     await assert.rejects(readSessionFile(cwd, { path: '~/.codex/config.toml', offset: 0 }, [], opts), /outside/);
     await assert.rejects(readSessionFile(cwd, { path: '~/.gemini/oauth_creds.json', offset: 0 }, [], opts), /outside/);
     await assert.rejects(readSessionFile(cwd, { path: '~/.gemini/antigravity-cli/antigravity-oauth-token', offset: 0 }, [], opts), /outside/);
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
+
+test('readSessionFile supports 512 KiB chunks, lossless gzip compression, and ifNoneMatchVersion revalidation', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'termbridge-file-gzip-'));
+  try {
+    const bigText = Buffer.from('export const demo = "compressible text line";\n'.repeat(8000)); // ~368 KiB
+    await writeFile(join(root, 'big.ts'), bigText);
+    const randomBin = randomBytes(200 * 1024); // incompressible
+    await writeFile(join(root, 'random.bin'), randomBin);
+
+    // 512 KiB chunk + gzip shrinks highly compressible text into a single tiny gzip chunk.
+    const gzipped = await readSessionFile(root, {
+      path: 'big.ts',
+      offset: 0,
+      chunkSize: 512 * 1024,
+      acceptEncoding: 'gzip',
+    });
+    assert.equal(gzipped.eof, true);
+    assert.equal(gzipped.encoding, 'gzip');
+    assert.equal(gzipped.rawLength, bigText.length);
+    assert.ok(gzipped.data.length < bigText.length * 0.1, `expected strong gzip compression, got ${gzipped.data.length}/${bigText.length}`);
+    assert.deepEqual(gunzipSync(gzipped.data), bigText);
+
+    // Conditional revalidation returns 0 bytes + notModified=true when unchanged.
+    const cached = await readSessionFile(root, {
+      path: 'big.ts',
+      offset: 0,
+      ifNoneMatchVersion: gzipped.version,
+      acceptEncoding: 'gzip',
+    });
+    assert.equal(cached.notModified, true);
+    assert.equal(cached.eof, true);
+    assert.equal(cached.data.length, 0);
+    assert.equal(cached.version, gzipped.version);
+
+    // Mismatched ifNoneMatchVersion falls through and delivers fresh chunk 0 immediately.
+    const stale = await readSessionFile(root, {
+      path: 'big.ts',
+      offset: 0,
+      ifNoneMatchVersion: 'stale-version',
+      chunkSize: 512 * 1024,
+      acceptEncoding: 'gzip',
+    });
+    assert.equal(stale.notModified, undefined);
+    assert.equal(stale.encoding, 'gzip');
+    assert.deepEqual(gunzipSync(stale.data), bigText);
+
+    // Incompressible binary payloads skip gzip automatically (zero bloat) while still honoring 512 KiB chunks.
+    const rawBin = await readSessionFile(root, {
+      path: 'random.bin',
+      offset: 0,
+      chunkSize: 512 * 1024,
+      acceptEncoding: 'gzip',
+    });
+    assert.equal(rawBin.eof, true);
+    assert.equal(rawBin.encoding, undefined);
+    assert.deepEqual(rawBin.data, randomBin);
   } finally { await rm(root, { recursive: true, force: true }); }
 });

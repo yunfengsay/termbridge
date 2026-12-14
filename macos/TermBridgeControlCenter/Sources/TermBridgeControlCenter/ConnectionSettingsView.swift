@@ -38,6 +38,9 @@ struct ConnectionSettingsView: View {
     @AppStorage(GlobalHotKeyPreset.defaultsKey) private var globalHotKeyPreset = GlobalHotKeyPreset.optionShiftSpace.rawValue
     @AppStorage(GlobalAgentLaunchMode.defaultsKey) private var globalLaunchMode = GlobalAgentLaunchMode.floating.rawValue
     @AppStorage(GlobalAgentPermissionMode.defaultsKey) private var globalPermissionMode = GlobalAgentPermissionMode.yolo.rawValue
+    @AppStorage(MacTerminalAppearanceSettings.presetDefaultsKey) private var terminalThemePreset = MacTerminalThemePreset.auto.rawValue
+    @AppStorage(MacTerminalAppearanceSettings.translucentDefaultsKey) private var terminalLiquidGlass = true
+    @AppStorage(MacTerminalAppearanceSettings.opacityDefaultsKey) private var terminalOpacity = MacTerminalOpacityLevel.balanced.rawValue
     @Environment(\.colorScheme) private var colorScheme
 
     private struct SidebarDestination: Identifiable {
@@ -738,6 +741,50 @@ struct ConnectionSettingsView: View {
                     }
                     .labelsHidden()
                     .frame(width: 150)
+                }
+                SettingsRowDivider(leadingInset: 56)
+                SettingsFormRow(
+                    "终端外观主题",
+                    subtitle: "即时切换所有会话窗口配色，「跟随系统」在浅色模式下与侧栏保持一致",
+                    icon: "paintbrush"
+                ) {
+                    Picker("终端外观主题", selection: $terminalThemePreset) {
+                        ForEach(MacTerminalThemePreset.allCases) { preset in
+                            Text(preset.label).tag(preset.rawValue)
+                        }
+                    }
+                    .labelsHidden()
+                    .frame(width: 150)
+                    .onChange(of: terminalThemePreset) { _ in
+                        NotificationCenter.default.post(name: MacTerminalAppearanceSettings.changedNotification, object: nil)
+                    }
+                }
+                SettingsRowDivider(leadingInset: 56)
+                SettingsFormRow(
+                    "液态半透明玻璃",
+                    subtitle: "开启窗口背后毛玻璃透传，柔和呈现终端背景",
+                    icon: "sparkles.rectangle.stack"
+                ) {
+                    HStack(spacing: 10) {
+                        if terminalLiquidGlass {
+                            Picker("背景透明度", selection: $terminalOpacity) {
+                                ForEach(MacTerminalOpacityLevel.allCases.filter { $0 != .solid }) { level in
+                                    Text(level.label).tag(level.rawValue)
+                                }
+                            }
+                            .labelsHidden()
+                            .frame(width: 112)
+                            .onChange(of: terminalOpacity) { _ in
+                                NotificationCenter.default.post(name: MacTerminalAppearanceSettings.changedNotification, object: nil)
+                            }
+                        }
+                        Toggle("", isOn: $terminalLiquidGlass)
+                            .labelsHidden()
+                            .toggleStyle(.switch)
+                            .onChange(of: terminalLiquidGlass) { _ in
+                                NotificationCenter.default.post(name: MacTerminalAppearanceSettings.changedNotification, object: nil)
+                            }
+                    }
                 }
             }
 

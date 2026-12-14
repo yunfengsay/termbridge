@@ -1,3 +1,4 @@
+import Compression
 import Foundation
 
 /// Relay-authored, bounded online topology. Device labels are display hints, not credentials.
@@ -1508,10 +1509,84 @@ struct HostNetworkPolicyInfo: Equatable {
   let proxyDetected: Bool
 }
 
-/// Bounded sequential file chunks shared with the macOS preview client.
+/// Decodes RFC 1952 gzip payloads using Apple's native Compression framework with strict output bounds.
+enum GzipCodec {
+  static func decompress(_ gzipData: Data, expectedLength: Int? = nil, maxLength: Int) -> Data? {
+    let bytes = [UInt8](gzipData)
+    // Minimum valid gzip stream: 10-byte header + 8-byte trailer.
+    guard bytes.count >= 18, bytes[0] == 0x1f, bytes[1] == 0x8b, bytes[2] == 0x08 else { return nil }
+    let flags = bytes[3]
+    // Reserved flag bits must be zero per RFC 1952.
+    guard (flags & 0xe0) == 0 else { return nil }
+    var pos = 10
+    if (flags & 0x04) != 0 { // FEXTRA
+      guard pos + 2 <= bytes.count - 8 else { return nil }
+      let xlen = Int(bytes[pos]) | (Int(bytes[pos + 1]) << 8)
+      pos += 2 + xlen
+    }
+    if (flags & 0x08) != 0 { // FNAME
+      while pos < bytes.count - 8 && bytes[pos] != 0 { pos += 1 }
+      guard pos < bytes.count - 8 else { return nil }
+      pos += 1
+    }
+    if (flags & 0x10) != 0 { // FCOMMENT
+      while pos < bytes.count - 8 && bytes[pos] != 0 { pos += 1 }
+      guard pos < bytes.count - 8 else { return nil }
+      pos += 1
+    }
+    if (flags & 0x02) != 0 { // FHCRC
+      pos += 2
+    }
+    let trailerStart = bytes.count - 8
+    guard pos <= trailerStart else { return nil }
+    let trailerSize = UInt32(bytes[trailerStart + 4])
+      | (UInt32(bytes[trailerStart + 5]) << 8)
+      | (UInt32(bytes[trailerStart + 6]) << 16)
+      | (UInt32(bytes[trailerStart + 7]) << 24)
+    let targetLimit: Int
+    if let expectedLength {
+      guard expectedLength >= 0, expectedLength <= maxLength else { return nil }
+      guard UInt32(truncatingIfNeeded: expectedLength) == trailerSize else { return nil }
+      targetLimit = expectedLength
+    } else {
+      guard trailerSize <= UInt32(maxLength) else { return nil }
+      targetLimit = Int(trailerSize)
+    }
+    if targetLimit == 0 {
+      return Data()
+    }
+    // Allocate 1 extra byte to detect unexpectedly oversized output (zip-bomb guard).
+    let capacity = min(maxLength + 1, max(targetLimit + 1, 64))
+    var output = [UInt8](repeating: 0, count: capacity)
+    let deflatedCount = trailerStart - pos
+    let decodedCount: Int = bytes.withUnsafeBytes { rawBuf in
+      guard let srcBase = rawBuf.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return 0 }
+      return output.withUnsafeMutableBufferPointer { dstBuf in
+        guard let dstBase = dstBuf.baseAddress else { return 0 }
+        return compression_decode_buffer(
+          dstBase,
+          capacity,
+          srcBase.advanced(by: pos),
+          deflatedCount,
+          nil,
+          COMPRESSION_ZLIB
+        )
+      }
+    }
+    guard decodedCount > 0, decodedCount <= maxLength else { return nil }
+    if let expectedLength, decodedCount != expectedLength { return nil }
+    guard UInt32(truncatingIfNeeded: decodedCount) == trailerSize else { return nil }
+    return Data(output[0..<decodedCount])
+  }
+}
+
+/// Bounded sequential or pipelined file chunks shared with the macOS preview client.
 struct SessionFileChunk {
     /// Reserved read-only Global preview scope: the Host's configured projects root.
     static let globalSessionID = "@global"
+    static let defaultChunkBytes = 128 * 1024
+    static let maxChunkBytes = 512 * 1024
+    static let encodingGzip = "gzip"
   let path: String?
   let rootPath: String?
   let name: String
@@ -1520,6 +1595,7 @@ struct SessionFileChunk {
   let offset: Int
   let data: Data
   let eof: Bool
+  let notModified: Bool
   init?(message: ControlMessage) {
     guard message.type == "session_file_result", let name = message.string("name"),
       !name.isEmpty, name != ".", name != "..", !name.contains("/"), !name.contains("\\"),
@@ -1527,12 +1603,38 @@ struct SessionFileChunk {
       let size = message.int("size"), (0...200 * 1024 * 1024).contains(size),
       let version = message.string("version"), !version.isEmpty, version.utf8.count <= 256,
       let offset = message.int("offset"), (0...size).contains(offset),
-      let data = message.data("data"), data.count <= 128 * 1024, data.count <= size - offset,
-      let eof = message.bool("eof"), eof == (offset + data.count == size), eof || !data.isEmpty
+      let wireData = message.data("data"),
+      let eof = message.bool("eof")
+    else { return nil }
+    let notModified = message.bool("notModified") == true
+    if notModified {
+      guard offset == 0, eof, wireData.isEmpty else { return nil }
+      self.path = message.string("path"); self.rootPath = message.string("rootPath")
+      self.name = name; self.size = size; self.version = version
+      self.offset = 0; self.data = Data(); self.eof = true; self.notModified = true
+      return
+    }
+    let decodedData: Data
+    if let encoding = message.string("encoding") {
+      guard encoding == Self.encodingGzip else { return nil }
+      let rawLength = message.int("rawLength")
+      guard let inflated = GzipCodec.decompress(
+        wireData,
+        expectedLength: rawLength,
+        maxLength: Self.maxChunkBytes
+      ) else { return nil }
+      decodedData = inflated
+    } else {
+      decodedData = wireData
+    }
+    guard decodedData.count <= Self.maxChunkBytes,
+      decodedData.count <= size - offset,
+      eof == (offset + decodedData.count == size),
+      eof || !decodedData.isEmpty
     else { return nil }
     self.path = message.string("path"); self.rootPath = message.string("rootPath")
     self.name = name; self.size = size; self.version = version
-    self.offset = offset; self.data = data; self.eof = eof
+    self.offset = offset; self.data = decodedData; self.eof = eof; self.notModified = false
   }
 }
 

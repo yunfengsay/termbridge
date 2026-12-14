@@ -101,6 +101,8 @@ final class SessionNavigatorController: NSWindowController, NSWindowDelegate, NS
         window.titlebarAppearsTransparent = true
         window.titlebarSeparatorStyle = .none
         window.toolbarStyle = .unifiedCompact
+        window.isOpaque = false
+        window.backgroundColor = .clear
         super.init(window: window)
         window.delegate = self
         let sidebar = NSHostingController(rootView: SessionNavigatorSidebar(state: state))
@@ -124,7 +126,19 @@ final class SessionNavigatorController: NSWindowController, NSWindowDelegate, NS
         if !window.setFrameUsingName(Self.frameName) { window.center() }
         window.setFrameAutosaveName(Self.frameName)
         bind(model)
+        applyWindowAppearance()
+        NotificationCenter.default.publisher(for: MacTerminalAppearanceSettings.changedNotification)
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in self?.applyWindowAppearance() }
+            .store(in: &observations)
         updateTitle()
+    }
+
+    private func applyWindowAppearance() {
+        let settings = MacTerminalAppearanceSettings.load()
+        window?.appearance = settings.preset.windowAppearance
+        window?.isOpaque = !settings.isTranslucent
+        window?.backgroundColor = settings.isTranslucent ? .clear : .windowBackgroundColor
     }
 
     required init?(coder: NSCoder) { nil }
@@ -510,6 +524,7 @@ struct SessionNavigatorSidebar: View {
                 .buttonStyle(.borderless)
                 .help(activeOnly ? "显示全部会话" : "仅看工作中或待处理会话")
                 .accessibilityLabel(activeOnly ? "显示全部会话" : "仅看活跃会话")
+                MacTerminalThemeMenuButton()
                 Button(action: state.refresh) { Image(systemName: "arrow.clockwise") }
                     .buttonStyle(.borderless)
                     .help("刷新会话列表")
@@ -631,7 +646,7 @@ struct SessionNavigatorPlaceholderView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(Color(nsColor: .windowBackgroundColor))
+        .background(.ultraThinMaterial)
     }
 
     private func message(icon: String, title: String, detail: String) -> some View {

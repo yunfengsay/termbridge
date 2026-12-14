@@ -47,7 +47,7 @@ struct TerminalAttachmentBar: View {
                 }
             }
         }.padding(.horizontal, 12).frame(height: 76)
-            .background(Color(white: 0.065))
+            .background(Color.clear)
     }
 }
 
@@ -66,7 +66,7 @@ final class TerminalAttachmentComposer: NSView, NSTextViewDelegate {
         input.isRichText = false; input.isAutomaticQuoteSubstitutionEnabled = false
         input.isAutomaticDashSubstitutionEnabled = false; input.isAutomaticTextReplacementEnabled = false
         input.font = .systemFont(ofSize: 13); input.textColor = .labelColor
-        input.backgroundColor = NSColor(white: 0.13, alpha: 1)
+        input.backgroundColor = NSColor.controlBackgroundColor.withAlphaComponent(0.72)
         input.insertionPointColor = .labelColor
         input.textContainerInset = NSSize(width: 8, height: 7)
         input.isVerticallyResizable = true; input.isHorizontallyResizable = false

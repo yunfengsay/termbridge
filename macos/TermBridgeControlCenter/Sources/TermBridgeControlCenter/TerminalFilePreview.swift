@@ -706,7 +706,9 @@ final class TerminalFilePreview: NSWindowController, NSWindowDelegate, NSOutline
     private func requestChunk(_ download: Download) {
         var fields: [String: MessagePackValue] = ["t": .string("session_file_read"),
             "requestId": .string(download.id), "sessionId": .string(sessionID),
-            "path": .string(download.path), "offset": .int(Int64(download.data.count))]
+            "path": .string(download.path), "offset": .int(Int64(download.data.count)),
+            "chunkSize": .int(Int64(SessionFileChunk.maxChunkBytes)),
+            "acceptEncoding": .string(SessionFileChunk.encodingGzip)]
         if let version = download.version { fields["version"] = .string(version) }
         if let revision = download.revision { fields["revision"] = .string(revision) }
         download.timeout?.cancel()

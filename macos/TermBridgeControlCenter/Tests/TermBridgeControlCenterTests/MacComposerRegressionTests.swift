@@ -115,13 +115,23 @@ final class MacComposerRegressionTests: XCTestCase {
     @MainActor
     func testWindowChromeMatchesTerminalAndRestoresSystemAppearanceForChat() throws {
         _ = NSApplication.shared
+        let previousTheme = MacTerminalAppearanceSettings.load()
+        defer { MacTerminalAppearanceSettings.save(previousTheme) }
+        MacTerminalAppearanceSettings.save(MacTerminalAppearanceSettings(preset: .mistDark, translucent: true, opacity: 0.78))
         let agent = AgentRecord(sessionId: "fixture:theme", source: "herdr", name: "Fixture", workspace: nil,
             paneId: nil, agent: nil, status: "ready", preview: nil, lastSeenAt: 0, statusChangedAt: 0, present: true)
         let profile = ConnectionSettings(relayURL: "ws://127.0.0.1:1", hostID: "fixture", secret: "", tlsFingerprint: "")
         let controller = TerminalWindowController(agent: agent, launch: nil, chatConnection: profile)
         defer { controller.close() }
-        XCTAssertEqual(controller.window?.backgroundColor, controller.terminal.nativeBackgroundColor)
         XCTAssertEqual(controller.window?.appearance?.name, .darkAqua)
+        XCTAssertEqual(controller.window?.isOpaque, false)
+        XCTAssertEqual(controller.window?.backgroundColor, .clear)
+        // Switching theme preset updates live terminal & window appearance immediately.
+        MacTerminalAppearanceSettings.save(MacTerminalAppearanceSettings(preset: .frostedLight, translucent: false, opacity: 1.0))
+        controller.session.applyTerminalTheme()
+        XCTAssertEqual(controller.window?.appearance?.name, .aqua)
+        XCTAssertEqual(controller.window?.isOpaque, true)
+        XCTAssertEqual(controller.window?.backgroundColor, controller.terminal.nativeBackgroundColor)
         controller.selectChat(true)
         XCTAssertEqual(controller.window?.backgroundColor, NSColor.windowBackgroundColor)
         XCTAssertNil(controller.window?.appearance)

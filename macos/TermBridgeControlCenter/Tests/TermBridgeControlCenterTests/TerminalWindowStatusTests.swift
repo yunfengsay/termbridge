@@ -40,8 +40,8 @@ final class TerminalWindowStatusTests: XCTestCase {
         try await until { controller.connectionStatus.title.stringValue == "终端连接中断" }
         XCTAssertFalse(controller.connectionStatus.isHidden)
         XCTAssertFalse(controller.connectionStatus.detail.stringValue.isEmpty)
-        XCTAssertEqual(controller.window?.appearance?.name, .darkAqua, "terminal chrome must match its canvas")
-        XCTAssertEqual(controller.terminalContainer.appearance?.name, .darkAqua)
+        XCTAssertEqual(controller.window?.appearance?.name, controller.session.preferredWindowAppearance?.name, "terminal chrome must match its canvas")
+        XCTAssertEqual(controller.terminalContainer.appearance?.name, controller.session.preferredWindowAppearance?.name)
         try await capture(controller, "connection-error")
     }
 
@@ -66,8 +66,12 @@ final class TerminalWindowStatusTests: XCTestCase {
         let launch = try TerminalLaunch(herdrExecutable: executable.path, agentPaneId: "test:p1")
         let controller = TerminalWindowController(agent: agent(), launch: launch)
         controller.present(); defer { controller.close() }
-        XCTAssertEqual(controller.terminal.getTerminal().ansi256PaletteStrategy, .xterm)
-        XCTAssertEqual(controller.window?.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]), .darkAqua)
+        XCTAssertEqual(
+            controller.terminal.getTerminal().ansi256PaletteStrategy,
+            controller.session.prefersDarkChrome ? .xterm : .base16LabHarmonious
+        )
+        let expectedAppearance: NSAppearance.Name = controller.session.prefersDarkChrome ? .darkAqua : .aqua
+        XCTAssertEqual(controller.window?.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]), expectedAppearance)
         try await until { controller.connectionStatus.isHidden }
         controller.terminal.send(source: controller.terminal.getTerminal(), data: Array("终端输入正常\r".utf8)[...])
         try await until {

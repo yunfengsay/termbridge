@@ -124,3 +124,55 @@ final class BrainSessionNavigationTests: XCTestCase {
     ])))
   }
 }
+
+final class SessionFileChunkGzipTests: XCTestCase {
+  func testDecodesGzipCompressedChunkAndRevalidation() throws {
+    let expectedText = String(repeating: "hello termbridge gzip payload ", count: 24)
+    let expectedData = Data(expectedText.utf8)
+    let gzData = try XCTUnwrap(Data(base64Encoded: "H4sIAAAAAAAEE8tIzcnJVyhJLcpNKspMSU9VSK/KLFAoSKzMyU9MUcgYlR0NjSGVNgCktkUB0AIAAA=="))
+
+    let chunk = try XCTUnwrap(SessionFileChunk(message: ControlMessage(fields: [
+      "t": .string("session_file_result"),
+      "name": .string("notes.md"),
+      "size": .int(Int64(expectedData.count)),
+      "version": .string("1:2:720:10:10"),
+      "offset": .int(0),
+      "data": .binary(gzData),
+      "eof": .bool(true),
+      "encoding": .string(SessionFileChunk.encodingGzip),
+      "rawLength": .int(Int64(expectedData.count)),
+    ])))
+    XCTAssertFalse(chunk.notModified)
+    XCTAssertEqual(chunk.data, expectedData)
+    XCTAssertTrue(chunk.eof)
+
+    // Conditional 304 revalidation chunk (empty data + notModified = true)
+    let cached = try XCTUnwrap(SessionFileChunk(message: ControlMessage(fields: [
+      "t": .string("session_file_result"),
+      "name": .string("notes.md"),
+      "size": .int(Int64(expectedData.count)),
+      "version": .string("1:2:720:10:10"),
+      "offset": .int(0),
+      "data": .binary(Data()),
+      "eof": .bool(true),
+      "notModified": .bool(true),
+    ])))
+    XCTAssertTrue(cached.notModified)
+    XCTAssertTrue(cached.data.isEmpty)
+    XCTAssertTrue(cached.eof)
+
+    // Rejects mismatched rawLength or corrupted gzip payload
+    XCTAssertNil(SessionFileChunk(message: ControlMessage(fields: [
+      "t": .string("session_file_result"),
+      "name": .string("notes.md"),
+      "size": .int(Int64(expectedData.count)),
+      "version": .string("1:2:720:10:10"),
+      "offset": .int(0),
+      "data": .binary(gzData),
+      "eof": .bool(true),
+      "encoding": .string(SessionFileChunk.encodingGzip),
+      "rawLength": .int(100),
+    ])))
+    XCTAssertNil(GzipCodec.decompress(Data([0x00, 0x01, 0x02]), maxLength: 1024))
+  }
+}

@@ -603,7 +603,7 @@ export const ControlMessageSchema = z.discriminatedUnion('t', [
     t: z.literal('session_scroll_result'), sid: z.number().int().min(0).max(65535),
     ok: z.boolean(), error: z.string().max(256).optional(),
   }),
-  // A user-selected workspace file, read in bounded sequential chunks.
+  // A user-selected workspace file, read in bounded sequential or pipelined chunks.
   z.object({
     t: z.literal('session_file_read'),
     // @global is rooted at TB_BRAIN_FILES_ROOT (default ~/code), without extra preview roots.
@@ -615,6 +615,12 @@ export const ControlMessageSchema = z.discriminatedUnion('t', [
     revision: z.literal('HEAD').optional(),
     // Explicit streaming download lifts the 20 MiB in-memory preview cap up to 200 MiB.
     download: z.boolean().optional(),
+    // Optional chunk size up to 512 KiB (legacy clients omit and receive 128 KiB).
+    chunkSize: z.number().int().min(4096).max(512 * 1024).optional(),
+    // Opt-in lossless gzip transport compression per chunk (used only when smaller).
+    acceptEncoding: z.literal('gzip').optional(),
+    // Conditional revalidation on offset=0: Host returns notModified=true with 0 bytes when unchanged.
+    ifNoneMatchVersion: z.string().min(1).max(256).optional(),
   }),
   z.object({
     t: z.literal('session_file_result'),
@@ -623,6 +629,9 @@ export const ControlMessageSchema = z.discriminatedUnion('t', [
     name: z.string().max(4096).optional(), size: z.number().int().min(0).max(200 * 1024 * 1024).optional(),
     version: z.string().max(256).optional(), offset: z.number().int().min(0).optional(),
     data: z.instanceof(Uint8Array).optional(), eof: z.boolean().optional(),
+    encoding: z.literal('gzip').optional(),
+    rawLength: z.number().int().min(0).max(512 * 1024).optional(),
+    notModified: z.boolean().optional(),
     error: z.string().max(1000).optional(),
   }),
 

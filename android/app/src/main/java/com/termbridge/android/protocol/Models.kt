@@ -1235,7 +1235,9 @@ object SessionFileProtocol {
     const val RESULT = "session_file_result"
     /** `revision` value that reads the committed file instead of the working copy. */
     const val REVISION_HEAD = "HEAD"
-    const val MAX_CHUNK_BYTES = 128 * 1024
+    const val DEFAULT_CHUNK_BYTES = 128 * 1024
+    const val MAX_CHUNK_BYTES = 512 * 1024
+    const val ENCODING_GZIP = "gzip"
     const val MAX_FILE_BYTES = 20 * 1024 * 1024
     const val MAX_DOWNLOAD_BYTES = 200 * 1024 * 1024
 }
@@ -1243,6 +1245,7 @@ data class SessionFileChunk(
     val requestId: String, val sessionId: String, val name: String,
     val size: Long, val version: String, val offset: Long, val data: ByteArray, val eof: Boolean,
     val path: String? = null, val rootPath: String? = null,
+    val encoding: String? = null, val rawLength: Int? = null, val notModified: Boolean = false,
 )
 
 data class SessionDirectoryEntry(val name: String, val directory: Boolean)

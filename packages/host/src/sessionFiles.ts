@@ -4,6 +4,7 @@ import { open, opendir, realpath, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, delimiter, isAbsolute, join, normalize, posix, relative, resolve, sep } from 'node:path';
 import { promisify } from 'node:util';
+import { gzipSync } from 'node:zlib';
 import { isPrivateName, isPrivatePath } from '@termbridge/review';
 
 const execFileAsync = promisify(execFile);
@@ -21,9 +22,51 @@ export function stripFileLocationSuffix(rawPath: string): string {
 }
 
 export const FILE_CHUNK_BYTES = 128 * 1024;
+export const FILE_MIN_CHUNK_BYTES = 4 * 1024;
+export const FILE_MAX_CHUNK_BYTES = 512 * 1024;
 export const FILE_MAX_BYTES = 20 * 1024 * 1024;
 export const FILE_DOWNLOAD_MAX_BYTES = 200 * 1024 * 1024;
-export interface SessionFileRequest { path: string; offset: number; version?: string; download?: boolean }
+export interface SessionFileRequest {
+  path: string;
+  offset: number;
+  version?: string;
+  download?: boolean;
+  chunkSize?: number;
+  acceptEncoding?: 'gzip';
+  ifNoneMatchVersion?: string;
+}
+
+export interface SessionFileChunkResult {
+  name: string;
+  path: string;
+  rootPath: string;
+  size: number;
+  version: string;
+  offset: number;
+  data: Buffer;
+  eof: boolean;
+  encoding?: 'gzip';
+  rawLength?: number;
+  notModified?: boolean;
+}
+
+function resolveChunkBytes(requested?: number): number {
+  if (typeof requested !== 'number' || !Number.isSafeInteger(requested)) return FILE_CHUNK_BYTES;
+  return Math.max(FILE_MIN_CHUNK_BYTES, Math.min(FILE_MAX_CHUNK_BYTES, requested));
+}
+
+function maybeGzipChunk(
+  data: Buffer,
+  acceptEncoding?: 'gzip',
+): { data: Buffer; encoding?: 'gzip'; rawLength?: number } {
+  if (acceptEncoding !== 'gzip' || data.length < 256) return { data };
+  const compressed = gzipSync(data, { level: 1 });
+  // Only use gzip when it meaningfully shrinks the chunk (avoids bloating PNG/JPEG/HEIC/MP4).
+  if (compressed.length < Math.floor(data.length * 0.92)) {
+    return { data: compressed, encoding: 'gzip', rawLength: data.length };
+  }
+  return { data };
+}
 
 /** The two Git operations a committed read needs, supplied by the review service. */
 export interface CommittedFiles {
@@ -84,7 +127,7 @@ const SAFE_ROOT_DOC_EXT = /\.(?:md|markdown|txt)$/i;
 /** Explicit file clicks: bounded reads rooted in this session, never arbitrary shell/HTTP. */
 export async function readSessionFile(cwd: string, request: SessionFileRequest,
   extraRoots = (process.env.TB_FILE_PREVIEW_ROOTS || '').split(delimiter).filter(Boolean),
-  options: SessionFileOptions = {}) {
+  options: SessionFileOptions = {}): Promise<SessionFileChunkResult> {
   const { path, offset, download } = request;
   const maxBytes = download === true ? FILE_DOWNLOAD_MAX_BYTES : FILE_MAX_BYTES;
   const limitMessage = download === true ? 'File exceeds the 200 MiB download limit' : 'File exceeds the 20 MiB preview limit';
@@ -103,11 +146,22 @@ export async function readSessionFile(cwd: string, request: SessionFileRequest,
     const version = `${metadata.dev}:${metadata.ino}:${metadata.size}:${metadata.mtimeNs}:${metadata.ctimeNs}`;
     if (size > maxBytes || offset > size || (offset > 0 && !request.version) ||
         (request.version !== undefined && request.version !== version)) throw new Error('File changed; reopen its preview');
-    const data = Buffer.alloc(Math.min(FILE_CHUNK_BYTES, size - offset));
+    if (offset === 0 && request.ifNoneMatchVersion && request.ifNoneMatchVersion === version) {
+      return {
+        name: basename(target), path: target, rootPath, size, version,
+        offset: 0, data: Buffer.alloc(0), eof: true, notModified: true,
+      };
+    }
+    const chunkBytes = resolveChunkBytes(request.chunkSize);
+    const data = Buffer.alloc(Math.min(chunkBytes, size - offset));
     const { bytesRead } = await file.read(data, 0, data.length, offset);
     const after = await file.stat({ bigint: true });
     if (bytesRead !== data.length || after.size !== metadata.size || after.mtimeNs !== metadata.mtimeNs || after.ctimeNs !== metadata.ctimeNs) throw new Error('File changed; reopen its preview');
-    return { name: basename(target), path: target, rootPath, size, version, offset, data, eof: offset + bytesRead === size };
+    const encoded = maybeGzipChunk(data, request.acceptEncoding);
+    return {
+      name: basename(target), path: target, rootPath, size, version, offset,
+      ...encoded, eof: offset + bytesRead === size,
+    };
   } finally { await file.close(); }
 }
 
@@ -117,7 +171,7 @@ export async function readSessionFile(cwd: string, request: SessionFileRequest,
  * the blob: if HEAD moves between chunks, the read restarts instead of mixing.
  */
 export async function readSessionRevision(cwd: string, request: SessionFileRequest, git: CommittedFiles,
-  extraRoots = (process.env.TB_FILE_PREVIEW_ROOTS || '').split(delimiter).filter(Boolean)) {
+  extraRoots = (process.env.TB_FILE_PREVIEW_ROOTS || '').split(delimiter).filter(Boolean)): Promise<SessionFileChunkResult> {
   const { path: rawPath, offset } = request;
   if (typeof rawPath !== 'string' || !rawPath || rawPath.length > 4096 || /[\x00-\x1f\x7f]/.test(rawPath) ||
       !Number.isSafeInteger(offset) || offset < 0 || offset > FILE_MAX_BYTES) throw new Error('Invalid file request');
@@ -141,8 +195,19 @@ export async function readSessionRevision(cwd: string, request: SessionFileReque
   if (size > FILE_MAX_BYTES) throw new Error('File exceeds the 20 MiB preview limit');
   if (offset > size || (offset > 0 && !request.version) ||
       (request.version !== undefined && request.version !== version)) throw new Error('File changed; reopen its preview');
-  const data = Buffer.from(blob.data.subarray(offset, Math.min(size, offset + FILE_CHUNK_BYTES)));
-  return { name: basename(target), path: target, rootPath, size, version, offset, data, eof: offset + data.length === size };
+  if (offset === 0 && request.ifNoneMatchVersion && request.ifNoneMatchVersion === version) {
+    return {
+      name: basename(target), path: target, rootPath, size, version,
+      offset: 0, data: Buffer.alloc(0), eof: true, notModified: true,
+    };
+  }
+  const chunkBytes = resolveChunkBytes(request.chunkSize);
+  const raw = Buffer.from(blob.data.subarray(offset, Math.min(size, offset + chunkBytes)));
+  const encoded = maybeGzipChunk(raw, request.acceptEncoding);
+  return {
+    name: basename(target), path: target, rootPath, size, version, offset,
+    ...encoded, eof: offset + raw.length === size,
+  };
 }
 
 function expandHome(value: string, homeDir = homedir()): string {

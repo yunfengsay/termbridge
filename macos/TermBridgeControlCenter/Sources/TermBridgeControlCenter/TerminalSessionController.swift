@@ -41,8 +41,18 @@ final class TerminalSessionController: NSObject, @preconcurrency LocalProcessTer
     let connectionStatus = TerminalStatusView(frame: .zero)
     private let statusDot = NSView()
     private var connectionTimeout: Task<Void, Never>?
-    /// Fixed dark: a terminal looks like a terminal whatever the system does.
+    /// Theme-aware translucent terminal surface (follows user preset & macOS Liquid Glass).
     let terminalContainer = NSView()
+    private let terminalBackdrop = MacTerminalGlassBackdropView(frame: .zero)
+    private lazy var terminalViewport = TerminalViewportHostView(terminal: terminal)
+    private let footerBackdrop = NSVisualEffectView()
+    private let footerTintView = NSView()
+    private let footerSeparator = NSView()
+    private let attachmentSeparator = NSView()
+    private var attachmentBarView: NSView?
+    private var themeObserver: NSObjectProtocol?
+    private var appearanceObservation: NSKeyValueObservation?
+    private var resolvedTheme: ResolvedMacTerminalTheme = MacTerminalAppearanceSettings.load().resolved(for: nil)
     private(set) var chatSession: MacAgentChatSession?
     private(set) var chatView: MacAgentChatView?
     /// Why this session refuses, when it does. Shown by whichever view is up
@@ -117,23 +127,23 @@ final class TerminalSessionController: NSObject, @preconcurrency LocalProcessTer
         terminal.processDelegate = self
         if connection != nil { terminal.terminalDelegate = self }
         terminal.font = .monospacedSystemFont(ofSize: 14, weight: .regular)
-        terminal.appearance = NSAppearance(named: .darkAqua)
-        terminalContainer.appearance = NSAppearance(named: .darkAqua)
-        terminal.nativeForegroundColor = NSColor(white: 0.88, alpha: 1)
-        terminal.nativeBackgroundColor = NSColor(white: 0.065, alpha: 1)
         // SwiftTerm 1.20 defaults to a LAB-derived palette, which recolours ANSI
         // backgrounds supplied by remote TUIs. Preserve the historical colours.
         terminal.getTerminal().ansi256PaletteStrategy = .xterm
-        terminalContainer.wantsLayer = true
-        terminalContainer.layer?.backgroundColor = terminal.nativeBackgroundColor.cgColor
-        terminal.caretColor = .systemGreen
         terminal.setAccessibilityLabel("TermBridge interactive terminal")
-        terminal.translatesAutoresizingMaskIntoConstraints = false
+        terminalContainer.wantsLayer = true
+        terminalBackdrop.translatesAutoresizingMaskIntoConstraints = false
         reconnect.target = self
         reconnect.action = #selector(reconnectClient)
+        let themeButton = NSButton(title: "", target: self, action: #selector(showThemeMenu(_:)))
         let paste = NSButton(title: "粘贴", target: self, action: #selector(pasteInput))
         let attach = NSButton(title: "图片", target: self, action: #selector(addImages))
         let changes = NSButton(title: "改动", target: self, action: #selector(openChanges))
+        themeButton.image = NSImage(systemSymbolName: "paintbrush", accessibilityDescription: "切换终端主题与半透明效果")
+        themeButton.bezelStyle = .rounded
+        themeButton.controlSize = .regular
+        themeButton.toolTip = "切换终端主题与液态半透明效果"
+        themeButton.setAccessibilityLabel("切换终端主题")
         for (button, symbol, hint) in [(changes, "plusminus.circle", "查看这次对话改动的仓库与文件 · ⇧⌘G"),
                                         (attach, "paperclip", "添加图片"),
                                         (paste, "doc.on.clipboard", "粘贴文字或图片 · ⌘V"),
@@ -151,13 +161,19 @@ final class TerminalSessionController: NSObject, @preconcurrency LocalProcessTer
         statusDot.translatesAutoresizingMaskIntoConstraints = false
         let spacer = NSView()
         spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
-        let footer = NSStackView(views: [statusDot, status, spacer, changes, attach, paste, reconnect])
-        footer.spacing = 12
+        let footer = NSStackView(views: [statusDot, status, spacer, themeButton, changes, attach, paste, reconnect])
+        footer.spacing = 10
         footer.translatesAutoresizingMaskIntoConstraints = false
-        let footerBackground = NSView()
-        footerBackground.wantsLayer = true
-        footerBackground.layer?.backgroundColor = NSColor(white: 0.105, alpha: 1).cgColor
-        footerBackground.translatesAutoresizingMaskIntoConstraints = false
+        footerBackdrop.blendingMode = .withinWindow
+        footerBackdrop.state = .active
+        footerBackdrop.translatesAutoresizingMaskIntoConstraints = false
+        footerTintView.wantsLayer = true
+        footerTintView.translatesAutoresizingMaskIntoConstraints = false
+        footerSeparator.wantsLayer = true
+        footerSeparator.translatesAutoresizingMaskIntoConstraints = false
+        attachmentSeparator.wantsLayer = true
+        attachmentSeparator.translatesAutoresizingMaskIntoConstraints = false
+        let footerBackground = footerBackdrop
         let content = terminalContainer
         content.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(content)
@@ -191,8 +207,11 @@ final class TerminalSessionController: NSObject, @preconcurrency LocalProcessTer
             view.isHidden = !showingChat; content.isHidden = showingChat
             view.load()
         }
-        content.addSubview(terminal)
+        content.addSubview(terminalBackdrop)
+        content.addSubview(terminalViewport)
         content.addSubview(footerBackground)
+        content.addSubview(footerTintView)
+        content.addSubview(footerSeparator)
         content.addSubview(footer)
         connectionStatus.translatesAutoresizingMaskIntoConstraints = false
         content.addSubview(connectionStatus)
@@ -201,12 +220,13 @@ final class TerminalSessionController: NSObject, @preconcurrency LocalProcessTer
         }, focusTerminal: { [weak self] in
             guard let self else { return }
             self.focus()
-        }).preferredColorScheme(.dark))
-        attachmentBar.appearance = NSAppearance(named: .darkAqua)
+        }))
+        attachmentBarView = attachmentBar
         attachmentBar.translatesAutoresizingMaskIntoConstraints = false
         let attachmentArea = NSView()
         attachmentArea.translatesAutoresizingMaskIntoConstraints = false
         content.addSubview(attachmentArea)
+        attachmentArea.addSubview(attachmentSeparator)
         attachmentArea.addSubview(attachmentBar)
         attachmentComposer.translatesAutoresizingMaskIntoConstraints = false
         attachmentArea.addSubview(attachmentComposer)
@@ -221,6 +241,14 @@ final class TerminalSessionController: NSObject, @preconcurrency LocalProcessTer
             self.scheduleAttachmentSubmission()
         }
         NSLayoutConstraint.activate([
+            terminalBackdrop.topAnchor.constraint(equalTo: content.topAnchor),
+            terminalBackdrop.leadingAnchor.constraint(equalTo: content.leadingAnchor),
+            terminalBackdrop.trailingAnchor.constraint(equalTo: content.trailingAnchor),
+            terminalBackdrop.bottomAnchor.constraint(equalTo: footerBackground.topAnchor),
+            attachmentSeparator.topAnchor.constraint(equalTo: attachmentArea.topAnchor),
+            attachmentSeparator.leadingAnchor.constraint(equalTo: attachmentArea.leadingAnchor),
+            attachmentSeparator.trailingAnchor.constraint(equalTo: attachmentArea.trailingAnchor),
+            attachmentSeparator.heightAnchor.constraint(equalToConstant: 1),
             attachmentBar.topAnchor.constraint(equalTo: attachmentArea.topAnchor),
             attachmentBar.leadingAnchor.constraint(equalTo: attachmentArea.leadingAnchor),
             attachmentBar.trailingAnchor.constraint(equalTo: attachmentArea.trailingAnchor),
@@ -229,10 +257,10 @@ final class TerminalSessionController: NSObject, @preconcurrency LocalProcessTer
             attachmentComposer.leadingAnchor.constraint(equalTo: attachmentArea.leadingAnchor),
             attachmentComposer.trailingAnchor.constraint(equalTo: attachmentArea.trailingAnchor),
             attachmentComposer.bottomAnchor.constraint(equalTo: attachmentArea.bottomAnchor),
-            terminal.topAnchor.constraint(equalTo: content.topAnchor, constant: 8),
-            terminal.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 12),
-            terminal.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -12),
-            terminal.bottomAnchor.constraint(equalTo: attachmentArea.topAnchor),
+            terminalViewport.topAnchor.constraint(equalTo: content.topAnchor, constant: 8),
+            terminalViewport.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 12),
+            terminalViewport.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -12),
+            terminalViewport.bottomAnchor.constraint(equalTo: attachmentArea.topAnchor),
             attachmentArea.leadingAnchor.constraint(equalTo: content.leadingAnchor),
             attachmentArea.trailingAnchor.constraint(equalTo: content.trailingAnchor),
             attachmentArea.bottomAnchor.constraint(equalTo: footerBackground.topAnchor),
@@ -245,11 +273,19 @@ final class TerminalSessionController: NSObject, @preconcurrency LocalProcessTer
             footerBackground.bottomAnchor.constraint(equalTo: content.bottomAnchor),
             footerBackground.leadingAnchor.constraint(equalTo: content.leadingAnchor),
             footerBackground.trailingAnchor.constraint(equalTo: content.trailingAnchor),
+            footerTintView.topAnchor.constraint(equalTo: footerBackground.topAnchor),
+            footerTintView.leadingAnchor.constraint(equalTo: footerBackground.leadingAnchor),
+            footerTintView.trailingAnchor.constraint(equalTo: footerBackground.trailingAnchor),
+            footerTintView.bottomAnchor.constraint(equalTo: footerBackground.bottomAnchor),
+            footerSeparator.topAnchor.constraint(equalTo: footerBackground.topAnchor),
+            footerSeparator.leadingAnchor.constraint(equalTo: footerBackground.leadingAnchor),
+            footerSeparator.trailingAnchor.constraint(equalTo: footerBackground.trailingAnchor),
+            footerSeparator.heightAnchor.constraint(equalToConstant: 1),
             statusDot.widthAnchor.constraint(equalToConstant: 6), statusDot.heightAnchor.constraint(equalToConstant: 6),
-            connectionStatus.topAnchor.constraint(equalTo: terminal.topAnchor),
-            connectionStatus.bottomAnchor.constraint(equalTo: terminal.bottomAnchor),
-            connectionStatus.leadingAnchor.constraint(equalTo: terminal.leadingAnchor),
-            connectionStatus.trailingAnchor.constraint(equalTo: terminal.trailingAnchor),
+            connectionStatus.topAnchor.constraint(equalTo: terminalViewport.topAnchor),
+            connectionStatus.bottomAnchor.constraint(equalTo: terminalViewport.bottomAnchor),
+            connectionStatus.leadingAnchor.constraint(equalTo: terminalViewport.leadingAnchor),
+            connectionStatus.trailingAnchor.constraint(equalTo: terminalViewport.trailingAnchor),
         ])
         view.addSubview(findBar)
         NSLayoutConstraint.activate([
@@ -275,10 +311,64 @@ final class TerminalSessionController: NSObject, @preconcurrency LocalProcessTer
             scrollMonitor = NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) { [weak self] event in
                 // A session off screen has no window and never takes the event.
                 guard let self, !self.showingChat, let window = self.window, event.window === window,
-                      self.terminal.bounds.contains(self.terminal.convert(event.locationInWindow, from: nil)) else { return event }
+                      self.terminalViewport.bounds.contains(self.terminalViewport.convert(event.locationInWindow, from: nil)) else { return event }
                 return self.terminal.handleRemoteScroll(event) ? nil : event
             }
         }
+        themeObserver = NotificationCenter.default.addObserver(
+            forName: MacTerminalAppearanceSettings.changedNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in self?.applyTerminalTheme() }
+        }
+        if let app = NSApp {
+            appearanceObservation = app.observe(\.effectiveAppearance, options: [.new]) { [weak self] _, _ in
+                Task { @MainActor in self?.applyTerminalTheme() }
+            }
+        }
+        applyTerminalTheme()
+    }
+
+    @objc private func showThemeMenu(_ sender: NSButton) {
+        let menu = MacTerminalThemeMenuHandler.shared.makeMenu()
+        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: sender.bounds.height + 4), in: sender)
+    }
+
+    func applyTerminalTheme() {
+        let settings = MacTerminalAppearanceSettings.load()
+        let theme = settings.resolved(for: NSApp?.effectiveAppearance)
+        resolvedTheme = theme
+
+        terminal.appearance = theme.surfaceAppearance
+        terminalContainer.appearance = theme.surfaceAppearance
+        attachmentBarView?.appearance = theme.surfaceAppearance
+        if !showingChat {
+            findBar.appearance = theme.surfaceAppearance
+        }
+        terminal.nativeForegroundColor = theme.foregroundColor
+        terminal.nativeBackgroundColor = theme.effectiveBackgroundColor
+        terminal.backgroundOpacity = theme.backgroundOpacity
+        // Keep exact xterm 256-color grays on dark themes; use harmonious LAB ramp on light themes
+        // so dark-TUI background strips (e.g. SGR 48;5;237) adapt to light surfaces with AAA contrast.
+        terminal.getTerminal().ansi256PaletteStrategy = theme.isDark ? .xterm : .base16LabHarmonious
+        terminal.caretColor = theme.caretColor
+        terminal.caretTextColor = theme.backgroundBase
+        terminal.installColors(theme.ansi16)
+        terminal.suppressLayerBackground = theme.isTranslucent
+        terminalViewport.needsLayout = true
+
+        terminalContainer.layer?.backgroundColor = theme.isTranslucent
+            ? NSColor.clear.cgColor
+            : theme.backgroundBase.cgColor
+        terminalBackdrop.apply(theme)
+        footerBackdrop.isHidden = !theme.isTranslucent
+        footerBackdrop.appearance = theme.surfaceAppearance
+        footerBackdrop.material = theme.isDark ? .hudWindow : .underWindowBackground
+        footerTintView.layer?.backgroundColor = theme.footerTint.cgColor
+        footerSeparator.layer?.backgroundColor = theme.dividerColor.cgColor
+        attachmentSeparator.layer?.backgroundColor = theme.dividerColor.cgColor
+        onSurfaceChange?()
     }
 
     /// Starts whichever view is showing, once `view` is in its container's
@@ -300,7 +390,7 @@ final class TerminalSessionController: NSObject, @preconcurrency LocalProcessTer
     }
 
     func showFindBar() {
-        findBar.appearance = showingChat ? nil : NSAppearance(named: .darkAqua)
+        findBar.appearance = showingChat ? nil : resolvedTheme.surfaceAppearance
         let selected = showingChat ? nil : terminal.getSelection()?.trimmingCharacters(in: .newlines)
         let initial = (selected?.isEmpty == false && (selected?.count ?? 0) <= 120) ? selected : nil
         findBar.present(initialQuery: initial)
@@ -346,6 +436,8 @@ final class TerminalSessionController: NSObject, @preconcurrency LocalProcessTer
     /// the session itself running.
     func close() {
         if let scrollMonitor { NSEvent.removeMonitor(scrollMonitor); self.scrollMonitor = nil }
+        if let themeObserver { NotificationCenter.default.removeObserver(themeObserver); self.themeObserver = nil }
+        appearanceObservation?.invalidate(); appearanceObservation = nil
         chatSession?.stop(); disconnect()
     }
 
@@ -353,10 +445,12 @@ final class TerminalSessionController: NSObject, @preconcurrency LocalProcessTer
     /// would turn it into "结果未知", so a navigator keeps such a session connected.
     var holdsUnconfirmedSend: Bool { chatSession?.composer.pending == true || attachments.pendingSubmission != nil }
 
-    /// The chrome a container should give this session: the terminal is fixed
-    /// dark, the conversation follows the system.
-    var prefersDarkChrome: Bool { !showingChat }
-    var surfaceBackground: NSColor { showingChat ? .windowBackgroundColor : terminal.nativeBackgroundColor }
+    /// The chrome a container should give this session, following the active
+    /// terminal theme preset (and restoring system appearance for chat).
+    var prefersDarkChrome: Bool { !showingChat && resolvedTheme.isDark }
+    var prefersTranslucentSurface: Bool { !showingChat && resolvedTheme.isTranslucent }
+    var preferredWindowAppearance: NSAppearance? { showingChat ? nil : resolvedTheme.surfaceAppearance }
+    var surfaceBackground: NSColor { showingChat ? .windowBackgroundColor : resolvedTheme.effectiveBackgroundColor }
 
     /// The only way into the chat view. A rejected notification target refuses
     /// here exactly as `startClient` refuses on the terminal side.

@@ -135,7 +135,7 @@ struct ArtifactPreviewView: View {
         PDFDocumentPreview(data: file.data)
 
       case .image:
-        if let image = UIImage(data: file.data) {
+        if let image = file.predecodedImage ?? UIImage(data: file.data) {
           ZoomableImageView(image: image)
         } else {
           binaryFallbackView(file)

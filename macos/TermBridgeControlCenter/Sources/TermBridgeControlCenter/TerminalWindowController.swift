@@ -103,10 +103,12 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
     }
 
     private func applySurfaceAppearance() {
-        // Scope fixed dark to the complete terminal surface, including the title
-        // bar and margins. Chat restores the inherited system appearance.
-        window?.appearance = session.prefersDarkChrome ? NSAppearance(named: .darkAqua) : nil
-        window?.backgroundColor = session.surfaceBackground
+        // Match the window chrome and behind-window liquid translucency to the
+        // active terminal theme; chat restores the inherited system appearance.
+        window?.appearance = session.preferredWindowAppearance
+        let translucent = session.prefersTranslucentSurface
+        window?.isOpaque = !translucent
+        window?.backgroundColor = translucent ? .clear : session.surfaceBackground
     }
 
     func windowDidBecomeKey(_ notification: Notification) { session.focus() }

@@ -1695,10 +1695,12 @@ function clientHasSession(clientId: number, sessionId: string): boolean {
   return [...(clients.get(clientId)?.sidToSession.values() || [])].includes(sessionId);
 }
 
-async function reviewCwd(sessionId: string): Promise<string | undefined> {
+async function reviewCwd(sessionId: string, allowCached = false): Promise<string | undefined> {
   const pty = mgr.sessions.get(sessionId);
   if (pty) return pty.cwd;
   if (sessionId.startsWith('herdr:')) {
+    const cachedCwd = herdr.sessions.get(sessionId)?.cwd;
+    if (allowCached && cachedCwd) return cachedCwd;
     try {
       await herdr.refresh();
     } catch (error) {
@@ -2142,7 +2144,7 @@ async function handleClientControl(clientId: number, msg: ControlMessage): Promi
     case 'session_file_read': {
       try {
         const global = msg.sessionId === '@global';
-        const cwd = global ? process.env.TB_BRAIN_FILES_ROOT || join(os.homedir(), 'code') : await reviewCwd(msg.sessionId);
+        const cwd = global ? process.env.TB_BRAIN_FILES_ROOT || join(os.homedir(), 'code') : await reviewCwd(msg.sessionId, true);
         if (!cwd) throw new Error('This session does not expose a working directory');
         if (global && msg.revision) throw new Error('Committed versions are read from a session');
         const roots = global ? [] : await sessionPreviewRoots(msg.sessionId);

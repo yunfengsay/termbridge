@@ -85,6 +85,51 @@ struct TerminalImage: Sendable {
 
 @MainActor
 final class AttachmentTerminalView: LocalProcessTerminalView {
+    private var layerBackgroundObservation: NSKeyValueObservation?
+
+    /// When true, the surrounding `MacTerminalGlassBackdropView` owns the uniform translucent
+    /// background tint across margins, terminal grid, and sub-row gap without double-compositing.
+    var suppressLayerBackground = false {
+        didSet {
+            installLayerBackgroundGuardIfNeeded()
+            if suppressLayerBackground {
+                layer?.backgroundColor = NSColor.clear.cgColor
+            } else {
+                layer?.backgroundColor = nativeBackgroundColor.cgColor
+            }
+            needsDisplay = true
+        }
+    }
+
+    private func installLayerBackgroundGuardIfNeeded() {
+        guard suppressLayerBackground else {
+            layerBackgroundObservation?.invalidate()
+            layerBackgroundObservation = nil
+            return
+        }
+        guard layerBackgroundObservation == nil, let backingLayer = layer else { return }
+        layerBackgroundObservation = backingLayer.observe(\.backgroundColor, options: [.new]) { layer, _ in
+            if let color = layer.backgroundColor, color.alpha > 0.001 {
+                layer.backgroundColor = NSColor.clear.cgColor
+            }
+        }
+    }
+
+    /// Exact row cell height matching SwiftTerm's internal CoreGraphics grid metric.
+    func measuredCellHeight() -> CGFloat {
+        let rows = getTerminal().rows
+        if rows > 0 {
+            let optimalHeight = getOptimalFrameSize().height
+            if optimalHeight > 0 {
+                return optimalHeight / CGFloat(rows)
+            }
+        }
+        let ctFont = font as CTFont
+        let raw = ceil(CTFontGetAscent(ctFont) + CTFontGetDescent(ctFont) + CTFontGetLeading(ctFont))
+        let scale = max(1, window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0)
+        return max(1, ceil(raw * scale) / scale)
+    }
+
     func stopLocalProcess() {
         if process.running || process.childfd >= 0 { terminate() }
     }

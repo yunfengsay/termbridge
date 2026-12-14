@@ -306,7 +306,7 @@ final class SessionNavigatorTests: XCTestCase {
         defer { window.close() }
         XCTAssertTrue(session.view.window === window.window)
         XCTAssertEqual(session.terminal.process.shellPid, pid)
-        XCTAssertEqual(window.window?.appearance?.name, .darkAqua, "the standalone window applies the terminal chrome again")
+        XCTAssertEqual(window.window?.appearance?.name, session.preferredWindowAppearance?.name, "the standalone window applies the terminal chrome again")
         XCTAssertTrue(window.window?.firstResponder === session.terminal)
     }
 
