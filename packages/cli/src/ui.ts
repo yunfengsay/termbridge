@@ -29,7 +29,7 @@ export interface SessionRow {
   sessionId: string;
   command: string; // display label (agent name / command)
   viewers: number;
-  source?: 'pty' | 'herdr';
+  source?: 'pty' | 'herdr' | 'rex';
   paneId?: string;
   status?: string;
 }
@@ -38,9 +38,13 @@ export interface SessionRow {
 export function renderSessions(sessions: SessionRow[]): string {
   const t = table(['#', 'session', 'source', 'id', 'viewers', 'status']);
   for (const s of sessions) {
-    const n = s.source === 'herdr' ? (s.paneId || s.sessionId.replace(/^herdr:/, '')) : s.sessionId.replace(/^sess-/, '');
+    const n = s.source === 'herdr'
+      ? (s.paneId || s.sessionId.replace(/^herdr:/, ''))
+      : s.source === 'rex'
+        ? (s.paneId || s.sessionId.replace(/^rex:/, '')).replace(/^block:/, '').slice(0, 8)
+        : s.sessionId.replace(/^sess-/, '');
     const active = s.viewers > 0;
-    const status = s.source === 'herdr'
+    const status = (s.source === 'herdr' || s.source === 'rex')
       ? s.status || 'unknown'
       : active
         ? 'active'
@@ -48,7 +52,7 @@ export function renderSessions(sessions: SessionRow[]): string {
     t.push([
       pc.bold(n),
       pc.cyan(s.command),
-      s.source === 'herdr' ? pc.magenta('Herdr') : pc.dim('PTY'),
+      s.source === 'herdr' ? pc.magenta('Herdr') : s.source === 'rex' ? pc.cyan('Rex') : pc.dim('PTY'),
       pc.dim(s.sessionId),
       active ? String(s.viewers) : pc.dim('0'),
       status === 'working' || status === 'active'

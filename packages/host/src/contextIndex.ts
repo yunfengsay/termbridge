@@ -14,7 +14,7 @@ const MAX_PROMPT_CHARS = 14_000;
 
 export interface AgentContextObservation {
   sessionId: string;
-  source: 'herdr' | 'pty';
+  source: 'herdr' | 'rex' | 'pty';
   name?: string;
   workspace?: string;
   paneId?: string;
@@ -58,7 +58,7 @@ export interface AgentContextSnapshot {
 
 export interface AgentUserMessageEvent {
   sessionId: string;
-  source: 'herdr' | 'pty';
+  source: 'herdr' | 'rex' | 'pty';
   name?: string;
   workspace?: string;
   paneId?: string;
@@ -73,7 +73,7 @@ export interface RecordAgentUserMessage {
   sessionId: string;
   text: string;
   clientPlatform?: string;
-  source?: 'herdr' | 'pty';
+  source?: 'herdr' | 'rex' | 'pty';
   name?: string;
   workspace?: string;
   paneId?: string;
@@ -83,7 +83,7 @@ export interface RecordAgentUserMessage {
 
 export interface AgentCompletionEvent {
   sessionId: string;
-  source: 'herdr' | 'pty';
+  source: 'herdr' | 'rex' | 'pty';
   name?: string;
   workspace?: string;
   agent?: string;
@@ -673,7 +673,7 @@ function validUserMessage(value: unknown): value is AgentUserMessageEvent {
   if (!value || typeof value !== 'object') return false;
   const candidate = value as Partial<AgentUserMessageEvent>;
   return typeof candidate.sessionId === 'string'
-    && (candidate.source === 'herdr' || candidate.source === 'pty')
+    && (candidate.source === 'herdr' || candidate.source === 'rex' || candidate.source === 'pty')
     && typeof candidate.command === 'string'
     && typeof candidate.text === 'string'
     && typeof candidate.sentAt === 'number';

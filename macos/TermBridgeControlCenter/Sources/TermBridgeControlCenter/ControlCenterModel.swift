@@ -416,7 +416,11 @@ final class ControlCenterModel: ObservableObject, @preconcurrency TermbridgeClie
                 self.liveLocalAgents = AgentRecord.prioritized(ptys)
                 if self.activeProfileID == nil {
                     self.agents = self.liveLocalAgents
-                    self.generatedAt = nil; self.state = .error(error.localizedDescription)
+                    if !self.liveLocalAgents.isEmpty {
+                        self.generatedAt = Date(); self.state = .ready
+                    } else {
+                        self.generatedAt = nil; self.state = .error(error.localizedDescription)
+                    }
                 }
             }
         }

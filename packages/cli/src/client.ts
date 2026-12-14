@@ -393,6 +393,10 @@ export function runKill(host: string, sessionId: string): void {
     fail(`${sessionId} is owned by Herdr; termbridge will not close it`);
     process.exit(1);
   }
+  if (sessionId.startsWith('rex:')) {
+    fail(`${sessionId} is owned by Rex; termbridge will not close it`);
+    process.exit(1);
+  }
   const ws = dial();
   handshake(ws, host, (ws) => {
     ws.send(encodeControl({ t: 'kill', sessionId }));

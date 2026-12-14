@@ -52,9 +52,9 @@ interface BridgeOpts {
   screen?: (op: string, args: Record<string, unknown>) => Promise<ToolResponse>;
 }
 
-/** Herdr agents may reach only the phone's allowlisted native tool surface. */
+/** External terminal agents (Herdr/Rex) may reach only the phone's allowlisted native tool surface. */
 export function isHerdrDeviceToolCall(sessionId: string, op: string): boolean {
-  return /^herdr:[^\s:]+:[^\s:]+$/.test(sessionId) && isDeviceToolOp(op);
+  return (/^herdr:[^\s:]+:[^\s:]+$/.test(sessionId) || /^rex:[^\s]+$/.test(sessionId)) && isDeviceToolOp(op);
 }
 
 /** Owner-only host socket shortcut for native app management outside a Terminal. */
@@ -63,7 +63,7 @@ export function isAppDeviceToolCall(sessionId: string, op: string): boolean {
 }
 
 export function isHerdrDesktopToolCall(sessionId: string, op: string, isKnown: (id: string) => boolean): boolean {
-  return /^herdr:[^\s:]+:[^\s:]+$/.test(sessionId) && isDesktopToolOp(op) && isKnown(sessionId);
+  return (/^herdr:[^\s:]+:[^\s:]+$/.test(sessionId) || /^rex:[^\s]+$/.test(sessionId)) && isDesktopToolOp(op) && isKnown(sessionId);
 }
 
 /** MessagePack may decode uint64 values as BigInt, while the local peer socket uses JSON lines. */

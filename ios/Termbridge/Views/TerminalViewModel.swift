@@ -495,7 +495,7 @@ extension TerminalViewModel: TermbridgeClientListener {
         "cols": .int(Int64(cols)),
         "rows": .int(Int64(rows)),
       ]
-      if source == "herdr" {
+      if source == "herdr" || source == "rex" {
         fields["presentation"] = .string("mobile")
         fields["mobilePatches"] = .bool(true)
       }

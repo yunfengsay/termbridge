@@ -53,7 +53,7 @@ export interface BrainToolViewItem {
   status?: string;
   timestamp?: number;
   sessionId?: string;
-  source?: 'pty' | 'herdr';
+  source?: 'pty' | 'herdr' | 'rex';
 }
 
 export interface BrainToolView {
@@ -942,7 +942,7 @@ function cleanToolResult(input: BrainToolResult): BrainToolResult | undefined {
       ? { timestamp: Math.floor(item.timestamp) }
       : {}),
     ...(item.sessionId ? { sessionId: compactText(item.sessionId).slice(0, 128) } : {}),
-    ...(item.source === 'pty' || item.source === 'herdr' ? { source: item.source } : {}),
+    ...(item.source === 'pty' || item.source === 'herdr' || item.source === 'rex' ? { source: item.source } : {}),
   })).filter((item) => item.id && item.title);
   return {
     id,

@@ -143,7 +143,8 @@ data class SessionInfo(
     val preview: String? = null,
 ) {
     val isActive: Boolean get() = viewers > 0
-    val isHerdr: Boolean get() = source == "herdr"
+    val isHerdr: Boolean get() = source == "herdr" || source == "rex"
+    val isRex: Boolean get() = source == "rex"
     val displayName: String get() = name?.takeIf(String::isNotBlank) ?: workspace?.takeIf(String::isNotBlank) ?: command
 
     companion object {
@@ -1003,7 +1004,7 @@ data class VoiceToolViewItemInfo(
         fun fromMap(map: Map<String, Any?>): VoiceToolViewItemInfo? {
             val id = map.boundedString("id", 128) ?: return null
             val title = map.boundedString("title", 160) ?: return null
-            val source = map.boundedString("source", 16)?.takeIf { it == "pty" || it == "herdr" }
+            val source = map.boundedString("source", 16)?.takeIf { it == "pty" || it == "herdr" || it == "rex" }
             return VoiceToolViewItemInfo(
                 id = id,
                 title = title,

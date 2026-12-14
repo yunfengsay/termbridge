@@ -8,6 +8,7 @@
 
 import { encodeControl, type AgentChatKey, type ControlMessage } from '@termbridge/protocol';
 import { pasteAndSubmit, type HerdrBridge, type HerdrSession } from '../herdr.js';
+import type { RexBridge, RexSession } from '../rex.js';
 import {
   AgentChatDeliveryUnknown,
   AgentChatService,
@@ -69,6 +70,7 @@ function keyBytes(key: AgentChatKey): string | undefined {
 export interface AgentChatRouterOptions {
   hostId: string;
   herdr: HerdrBridge;
+  rex?: RexBridge;
   send(clientId: number, frame: Buffer): void;
   log?: (message: string) => void;
 }
@@ -98,14 +100,21 @@ export interface AgentChatRouter {
 const STATUS_REFRESH_FLOOR_MS = 2_000;
 
 export function createAgentChatRouter(options: AgentChatRouterOptions): AgentChatRouter {
-  const { herdr, send } = options;
+  const { herdr, rex, send } = options;
   let refreshedAt = 0;
   let refreshing: Promise<void> | undefined;
+
+  async function refreshAll(): Promise<void> {
+    await Promise.allSettled([
+      herdr.refresh(),
+      rex ? rex.refresh() : Promise.resolve([]),
+    ]);
+  }
 
   /** Refresh at most once per floor, sharing one call across conversations. */
   function refreshStatus(): Promise<void> {
     if (Date.now() - refreshedAt < STATUS_REFRESH_FLOOR_MS) return Promise.resolve();
-    refreshing ??= herdr.refresh()
+    refreshing ??= refreshAll()
       .then(() => undefined, () => undefined)
       .finally(() => { refreshedAt = Date.now(); refreshing = undefined; });
     return refreshing;
@@ -113,32 +122,50 @@ export function createAgentChatRouter(options: AgentChatRouterOptions): AgentCha
 
   const backend: AgentChatBackend = {
     async list() {
-      // Herdr's snapshot is the authority for which panes exist at all.
+      // Herdr and Rex snapshots are the authority for which external panes/blocks exist.
       try {
-        await herdr.refresh();
+        await refreshAll();
         refreshedAt = Date.now();
       } catch {
         // A stale snapshot still lists real panes; availability is per-entry.
       }
-      return [...herdr.sessions.values()].map(describeSession);
+      return [
+        ...[...herdr.sessions.values()].map(describeSession),
+        ...[...(rex?.sessions.values() ?? [])].map(describeSession),
+      ];
     },
     async describe(conversationId) {
       await refreshStatus();
-      const session = herdr.sessions.get(conversationId);
-      if (session && session.agent && (!session.agentSessionId || session.agent.trim().toLowerCase() === 'codex')) {
-        await herdr.probeAgentSession(session).catch(() => undefined);
+      const herdrSession = herdr.sessions.get(conversationId);
+      if (herdrSession) {
+        if (herdrSession.agent && (!herdrSession.agentSessionId || herdrSession.agent.trim().toLowerCase() === 'codex')) {
+          await herdr.probeAgentSession(herdrSession).catch(() => undefined);
+        }
+        return describeSession(herdrSession);
       }
-      return session ? describeSession(session) : undefined;
+      const rexSession = rex?.sessions.get(conversationId);
+      if (rexSession) {
+        if (rexSession.agent && (!rexSession.agentSessionId || rexSession.agent.trim().toLowerCase() === 'codex')) {
+          await rex!.probeAgentSession(rexSession).catch(() => undefined);
+        }
+        return describeSession(rexSession);
+      }
+      return undefined;
     },
     async deliver(conversationId, text) {
-      const session = herdr.sessions.get(conversationId);
-      if (!session) throw new Error('这个会话已经不在 Herdr 中。');
+      const herdrSession = herdr.sessions.get(conversationId);
+      const rexSession = herdrSession ? undefined : rex?.sessions.get(conversationId);
+      if (!herdrSession && !rexSession) throw new Error('这个会话已经不在终端宿主中。');
       try {
         // The same bracketed-paste-then-submit the Terminal composer uses, so a
         // multi-line prompt arrives as one message and is submitted exactly once.
-        await herdr.write(session, pasteAndSubmit(text), 'agent-chat');
+        if (herdrSession) {
+          await herdr.write(herdrSession, pasteAndSubmit(text), 'agent-chat');
+        } else if (rexSession && rex) {
+          await rex.write(rexSession, pasteAndSubmit(text));
+        }
       } catch (error) {
-        // Herdr accepted the connection but did not confirm the write, so the
+        // The external host accepted the connection but did not confirm the write, so the
         // bytes may already be in the pane. Saying "failed" here would invite a
         // resend that duplicates the task.
         throw new AgentChatDeliveryUnknown(readError(error));
@@ -244,14 +271,19 @@ export function createAgentChatRouter(options: AgentChatRouterOptions): AgentCha
           const allowed = service.hasSubscriber(clientId, msg.conversationId)
             && service.generationFor(clientId, msg.conversationId) === msg.generation;
           if (!allowed) { reply(false, '这个会话当前没有有效订阅。'); return true; }
-          const session = herdr.sessions.get(msg.conversationId);
+          const herdrSession = herdr.sessions.get(msg.conversationId);
+          const rexSession = herdrSession ? undefined : rex?.sessions.get(msg.conversationId);
           const bytes = keyBytes(msg.key);
-          if (!session || bytes === undefined) {
-            reply(false, session ? '不支持这个按键。' : '这个会话已经不在 Herdr 中。');
+          if ((!herdrSession && !rexSession) || bytes === undefined) {
+            reply(false, (herdrSession || rexSession) ? '不支持这个按键。' : '这个会话已经不在终端宿主中。');
             return true;
           }
           try {
-            await herdr.write(session, Buffer.from(bytes, 'utf8'), 'agent-chat-key');
+            if (herdrSession) {
+              await herdr.write(herdrSession, Buffer.from(bytes, 'utf8'), 'agent-chat-key');
+            } else if (rexSession && rex) {
+              await rex.write(rexSession, Buffer.from(bytes, 'utf8'));
+            }
             reply(true);
           } catch (error) {
             // A key is not resent on its own: the user presses it again if they
@@ -271,7 +303,7 @@ export function createAgentChatRouter(options: AgentChatRouterOptions): AgentCha
   };
 }
 
-function describeSession(session: HerdrSession): ConversationDescriptor {
+function describeSession(session: HerdrSession | RexSession): ConversationDescriptor {
   return {
     conversationId: session.id,
     paneId: session.paneId,

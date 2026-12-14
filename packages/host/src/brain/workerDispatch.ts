@@ -13,6 +13,7 @@ import type { CompletionSupervisor } from '../completionSupervisor.js';
 import { resolveAgent, resolveBrainAgent, type Config } from '../config.js';
 import type { AgentContextIndex } from '../contextIndex.js';
 import { pasteAndSubmit, type HerdrBridge } from '../herdr.js';
+import type { RexBridge } from '../rex.js';
 import type { SessionManager } from '../sessionManager.js';
 import type { SilentExecutions } from '../silentExecution.js';
 import type { ToolScripts } from '../toolScripts.js';
@@ -24,6 +25,7 @@ export interface WorkerDispatchDeps {
   brainMemory: BrainMemory;
   agentContexts: AgentContextIndex;
   herdr: HerdrBridge;
+  rex?: RexBridge;
   mgr: SessionManager;
   getBridge(): PeerBridge;
   toolScripts: ToolScripts;
@@ -56,6 +58,11 @@ export function createBrainWorkerController(deps: WorkerDispatchDeps): BrainWork
     if (herdrSession) {
       await deps.herdr.write(herdrSession, pasteAndSubmit(instruction));
       return { ok: true, sessionId, name: herdrSession.name, source: 'herdr', status: 'sent' };
+    }
+    const rexSession = deps.rex?.sessions.get(sessionId);
+    if (rexSession) {
+      await deps.rex!.write(rexSession, pasteAndSubmit(instruction));
+      return { ok: true, sessionId, name: rexSession.name, source: 'rex', status: 'sent' };
     }
     const ptySession = deps.mgr.sessions.get(sessionId);
     if (ptySession) {
@@ -100,10 +107,13 @@ export function createBrainWorkerController(deps: WorkerDispatchDeps): BrainWork
       if (task.sessionId) {
         const ptySession = deps.mgr.sessions.get(task.sessionId);
         const herdrSession = deps.herdr.sessions.get(task.sessionId);
+        const rexSession = deps.rex?.sessions.get(task.sessionId);
         if (ptySession) {
           deps.mgr.kill(ptySession);
         } else if (herdrSession) {
           await deps.herdr.write(herdrSession, Buffer.from('\x03'));
+        } else if (rexSession) {
+          await deps.rex!.write(rexSession, Buffer.from('\x03'));
         }
       }
       deps.existingAgentDispatches.cancel(task.taskId);
@@ -157,6 +167,18 @@ export function createBrainWorkerController(deps: WorkerDispatchDeps): BrainWork
         status: 'aborted',
         sessionId: id,
         summary: `${herdrSession.name} 已收到中断信号`,
+      };
+    }
+    const rexSession = deps.rex?.sessions.get(id);
+    if (rexSession) {
+      await deps.rex!.write(rexSession, Buffer.from('\x03'));
+      return {
+        ok: true,
+        id,
+        kind: 'rex_session',
+        status: 'aborted',
+        sessionId: id,
+        summary: `${rexSession.name} 已收到中断信号`,
       };
     }
     return {

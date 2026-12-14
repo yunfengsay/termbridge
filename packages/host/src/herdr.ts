@@ -71,7 +71,7 @@ interface HerdrAgentInfo {
   agent_session?: HerdrAgentSessionInfo | null;
 }
 
-interface HerdrAgentSessionInfo {
+export interface HerdrAgentSessionInfo {
   agent?: string;
   kind?: string;
   source?: string;

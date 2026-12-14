@@ -89,7 +89,7 @@ final class TerminalSessionController: NSObject, @preconcurrency LocalProcessTer
             return self.client?.sendControl(["t": .string("session_upload"), "id": .string(id.uuidString),
                 "sessionId": .string(self.agent.sessionId), "mime": .string(image.mime), "data": .binary(image.data)]) == true
         }
-        if connection != nil && agent.source == "herdr" {
+        if connection != nil && (agent.source == "herdr" || agent.source == "rex") {
             terminal.remoteScroll = { [weak self] lines in
                 guard let self, let sid = self.sid else { return }
                 guard !self.usingCompatibleTerminal || self.supportsHistoryScroll else {
@@ -310,7 +310,7 @@ final class TerminalSessionController: NSObject, @preconcurrency LocalProcessTer
             if let web = self.chatView?.web { MacWebViewFind.clear(web) }
             self.focus()
         }
-        if connection != nil && agent.source == "herdr" {
+        if connection != nil && (agent.source == "herdr" || agent.source == "rex") {
             scrollMonitor = NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) { [weak self] event in
                 // A session off screen has no window and never takes the event.
                 guard let self, !self.showingChat, let window = self.window, event.window === window,
@@ -736,16 +736,16 @@ final class TerminalSessionController: NSObject, @preconcurrency LocalProcessTer
         case "attach_ok":
             guard message.string("sessionId") == agent.sessionId else { return }
             supportsHistoryScroll = message.historyScroll
-            if agent.source == "herdr" && message.bool("nativeTerminal") != true {
-                // Older Hosts already attached the snapshot/input transport.
+            if (agent.source == "herdr" || agent.source == "rex") && message.bool("nativeTerminal") != true {
+                // Older Hosts or Rex blocks use the compatible snapshot/input transport.
                 // Keep that accepted session; a second attach would duplicate it.
                 usingCompatibleTerminal = true
             }
             sid = message.int("sid"); connecting = false
             syncTerminalSize()
             attachments.objectWillChange.send()
-            if agent.source == "herdr" { terminal.feed(text: "\u{1b}[?2004h") }
-            if agent.source == "herdr" {
+            if agent.source == "herdr" || agent.source == "rex" { terminal.feed(text: "\u{1b}[?2004h") }
+            if agent.source == "herdr" || agent.source == "rex" {
                 setStatus("等待终端画面", color: .systemOrange)
                 showWaiting("正在载入终端", detail: "已连接 Host，正在等待会话画面。")
             } else {

@@ -119,6 +119,11 @@ enum SessionDirectory {
 
     /// Herdr's pane within its workspace (`p2`), or the start of a TB session ID.
     static func shortID(_ agent: AgentRecord) -> String {
+        if agent.source == "rex" || agent.sessionId.hasPrefix("rex:") {
+            let raw = clean(agent.paneId) ?? String(agent.sessionId.dropFirst("rex:".count))
+            let body = raw.hasPrefix("block:") ? String(raw.dropFirst("block:".count)) : raw
+            return "rex:" + String(body.prefix(6))
+        }
         let herdr = agent.sessionId.hasPrefix("herdr:") ? String(agent.sessionId.dropFirst("herdr:".count)) : nil
         if let pane = clean(agent.paneId) ?? herdr {
             return pane.split(separator: ":").last.map(String.init) ?? pane

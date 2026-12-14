@@ -16,7 +16,7 @@ enum SessionUIPreference: String, CaseIterable, Identifiable {
   }
   func startsInChat(sessionID: String?, source: String) -> Bool {
     guard let sessionID else { return false }
-    return self == .chat || (self == .auto && (source == "herdr" || sessionID.hasPrefix("herdr:")))
+    return self == .chat || (self == .auto && (source == "herdr" || source == "rex" || sessionID.hasPrefix("herdr:") || sessionID.hasPrefix("rex:")))
   }
 }
 

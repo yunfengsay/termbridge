@@ -24,9 +24,10 @@ test('desktop shell access still requires an injected session identity', () => {
   assert.deepEqual(resolvePeerBridgeTarget('exec', {}), { sock: undefined, session: undefined });
 });
 
-test('discovery works outside a terminal; Herdr desktop calls carry the exact pane identity', () => {
+test('discovery works outside a terminal; Herdr and Rex desktop calls carry the exact pane/block identity', () => {
   assert.equal(resolvePeerBridgeTarget('peer.list', {}).session, 'app');
   assert.equal(resolvePeerBridgeTarget('exec', { HERDR_PANE_ID: 'wA:p1' }).session, 'herdr:wA:p1');
+  assert.equal(resolvePeerBridgeTarget('exec', { REX_BLOCK: 'block:01abc' }).session, 'rex:block:01abc');
 });
 
 test('an injected session remains authoritative', () => {

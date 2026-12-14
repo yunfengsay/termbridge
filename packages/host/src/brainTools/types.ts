@@ -22,7 +22,7 @@ export interface VoiceToolViewItem {
   status?: string;
   timestamp?: number;
   sessionId?: string;
-  source?: 'pty' | 'herdr';
+  source?: 'pty' | 'herdr' | 'rex';
 }
 
 export interface VoiceToolView {
@@ -137,9 +137,11 @@ export function viewText(value: unknown, maxChars: number): string {
     : '';
 }
 
-export function sessionSource(value: unknown, sessionId: string): 'pty' | 'herdr' | undefined {
-  if (value === 'pty' || value === 'herdr') return value;
-  return sessionId.startsWith('herdr:') ? 'herdr' : undefined;
+export function sessionSource(value: unknown, sessionId: string): 'pty' | 'herdr' | 'rex' | undefined {
+  if (value === 'pty' || value === 'herdr' || value === 'rex') return value;
+  if (sessionId.startsWith('herdr:')) return 'herdr';
+  if (sessionId.startsWith('rex:')) return 'rex';
+  return undefined;
 }
 
 export function dateTimestamp(value: unknown): number | undefined {

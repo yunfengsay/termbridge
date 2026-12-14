@@ -101,6 +101,11 @@ import {
   type HerdrSession,
 } from './herdr.js';
 import {
+  RexBridge,
+  effectiveRexStatus,
+  type RexSession,
+} from './rex.js';
+import {
   createMobileTranscriptPatch,
   type MobileTranscriptSnapshot,
 } from './mobileTranscript.js';
@@ -268,7 +273,7 @@ process.once('exit', () => {
 function configInfo() {
   return encodeControl({
     t: 'config_info' as const,
-    version: typeof __TB_VERSION__ === 'string' ? __TB_VERSION__ : '0.1.39-dev',
+    version: typeof __TB_VERSION__ === 'string' ? __TB_VERSION__ : '0.1.40-dev',
     automation: true,
     proxyTunnel: config.proxyTunnel ?? 'full',
     hostId: HOST_ID,
@@ -693,12 +698,46 @@ const herdr = new HerdrBridge({
   },
   log: console.log,
 });
+// Rex terminal blocks are external sessions discovered through Rex Server's
+// local rex.control.v1 Unix-socket protocol. They are never PTY-wrapped and
+// Rex Server is never auto-started if not already running.
+const rex = new RexBridge({
+  onScrollError: (_session, viewer) => sendToClient(viewer.clientId, encodeControl({
+    t: 'session_scroll_result', sid: viewer.sid, ok: false, error: 'Terminal history could not be read; try scrolling again',
+  })),
+  onTerminalOutput: (_session, viewer, data) => sendToClient(viewer.clientId, framePtyOut(viewer.sid, data)),
+  onOutput: (session, screens) => {
+    for (const viewer of session.viewers) {
+      if (viewer.history?.active) continue;
+      if (viewer.mobilePatches && screens.mobileTranscript) {
+        if (viewer.mobileSnapshot) {
+          sendMobileTranscriptPatch(viewer.clientId, viewer.sid, viewer.mobileSnapshot, screens.mobileTranscript);
+        } else {
+          sendMobileTranscriptSnapshot(viewer.clientId, viewer.sid, screens.mobileTranscript);
+        }
+        viewer.mobileSnapshot = screens.mobileTranscript;
+        continue;
+      }
+      const data = viewer.presentation === 'mobile' ? screens.mobile || screens.terminal : screens.terminal;
+      sendToClient(viewer.clientId, framePtyOut(viewer.sid, data));
+    }
+  },
+  onExit: (session) => {
+    for (const viewer of session.viewers) {
+      sendToClient(viewer.clientId, encodeControl({ t: 'session_exit', sessionId: session.id, exitCode: 0 }));
+    }
+  },
+  onActivity: () => schedulePtyStatusRefresh(),
+  log: console.log,
+});
+process.once('exit', () => { rex.closeConnection(); });
 // The graphical Agent conversation is a second VIEW of these same panes. It
 // owns its own routes so this entry point stays a registrar, and it never
 // changes pane focus, layout or lifecycle.
 const agentChat = createAgentChatRouter({
   hostId: HOST_ID,
   herdr,
+  rex,
   send: (clientId, frame) => sendToClient(clientId, frame),
   log: console.log,
 });
@@ -726,6 +765,7 @@ const workerController = createBrainWorkerController({
   brainMemory,
   agentContexts,
   herdr,
+  rex,
   mgr,
   getBridge: () => bridge,
   toolScripts,
@@ -773,12 +813,25 @@ function refreshAgentContexts(): Promise<void> {
   if (contextRefreshInFlight) return contextRefreshInFlight;
   contextRefreshInFlight = (async () => {
     const previousContext = agentContexts.getSnapshot();
-    await herdr.refresh();
+    const [herdrRes, rexRes] = await Promise.allSettled([herdr.refresh(), rex.refresh()]);
+    if (herdrRes.status === 'rejected') {
+      console.error('[host] Herdr refresh failed:', (herdrRes.reason as Error)?.message ?? String(herdrRes.reason));
+    }
+    if (rexRes.status === 'rejected') {
+      console.error('[host] Rex refresh failed:', (rexRes.reason as Error)?.message ?? String(rexRes.reason));
+    }
     const herdrSessions = [...herdr.sessions.values()];
-    const details = await Promise.all(herdrSessions.map(async (session) => ({
-      preview: await herdr.getPreview(session),
-      context: await herdr.getContext(session),
-    })));
+    const rexSessions = [...rex.sessions.values()];
+    const [details, rexDetails] = await Promise.all([
+      Promise.all(herdrSessions.map(async (session) => ({
+        preview: await herdr.getPreview(session),
+        context: await herdr.getContext(session),
+      }))),
+      Promise.all(rexSessions.map(async (session) => ({
+        preview: await rex.getPreview(session),
+        context: await rex.getContext(session),
+      }))),
+    ]);
     agentContexts.observe([
       ...[...mgr.sessions.values()].map((session) => {
         const ps = session.tracker.getSnapshot();
@@ -824,19 +877,49 @@ function refreshAgentContexts(): Promise<void> {
           context: details[index].context,
         };
       }),
+      ...rexSessions.map((session, index) => {
+        const effectiveStatus = effectiveRexStatus(session);
+        const effectiveCompletedAt = effectiveStatus === 'working' ? undefined : session.completedAt;
+        return {
+          sessionId: session.id,
+          source: 'rex' as const,
+          name: session.name,
+          workspace: session.workspace,
+          paneId: session.paneId,
+          agent: session.agent,
+          command: session.command,
+          status: effectiveStatus,
+          statusKind: session.statusKind,
+          progress: session.progress,
+          statusTitle: session.statusTitle,
+          statusApp: session.statusApp,
+          cwd: session.cwd,
+          createdAt: session.createdAt,
+          completedAt: effectiveCompletedAt,
+          revision: session.revision,
+          preview: rexDetails[index].preview,
+          context: rexDetails[index].context,
+        };
+      }),
     ]);
     notifyRealtimeVoiceOfCompletions(previousContext);
     publishBackgroundSessions();
     let brainChanged = false;
-    for (const event of existingAgentDispatches.evaluate(
-      herdrSessions.map((session) => ({ ...session, status: effectiveHerdrStatus(session) })),
-    )) {
+    for (const event of existingAgentDispatches.evaluate([
+      ...herdrSessions.map((session) => ({ ...session, status: effectiveHerdrStatus(session) })),
+      ...rexSessions.map((session) => ({ ...session, status: effectiveRexStatus(session) })),
+    ])) {
       if (event.type === 'missing') {
         brainChanged = Boolean(brain.failTask(event.taskId, `Agent ${event.sessionId} is no longer available`)) || brainChanged;
         continue;
       }
-      const session = herdr.sessions.get(event.sessionId);
-      const result = session ? await herdr.getPreview(session) : undefined;
+      const herdrSession = herdr.sessions.get(event.sessionId);
+      const rexSession = herdrSession ? undefined : rex.sessions.get(event.sessionId);
+      const result = herdrSession
+        ? await herdr.getPreview(herdrSession)
+        : rexSession
+          ? await rex.getPreview(rexSession)
+          : undefined;
       brainChanged = Boolean(brain.finishSession(event.sessionId, 0, Date.now(), result)) || brainChanged;
     }
     if (brainChanged) broadcastBrainSnapshot();
@@ -956,7 +1039,7 @@ async function runGlobalExecutionFork(input: GlobalExecutionForkInput) {
     recentCompletions: () => agentContexts.recentCompletions(10),
     recentUserMessages: () => agentContexts.recentUserMessages(100),
     readAgentTranscript: async (sessionId) => {
-      const session = herdr.sessions.get(sessionId);
+      const session = herdr.sessions.get(sessionId) ?? rex.sessions.get(sessionId);
       if (!session) return undefined;
       return readStructuredAgentTranscript({
         agent: session.agent,
@@ -1063,7 +1146,7 @@ async function runGlobalExecutionFork(input: GlobalExecutionForkInput) {
       });
     },
     continueAgent: async (sessionId, text) => {
-      const staged = input.imageAttachment && (herdr.sessions.has(sessionId) || mgr.sessions.has(sessionId))
+      const staged = input.imageAttachment && (herdr.sessions.has(sessionId) || rex.sessions.has(sessionId) || mgr.sessions.has(sessionId))
         ? await stageAttachedImagesForSession({
             sessionId,
             attachment: input.imageAttachment,
@@ -1079,7 +1162,7 @@ async function runGlobalExecutionFork(input: GlobalExecutionForkInput) {
     },
     cancelExecution: (id) => workerController.cancelExecutionById(id),
     manageSession: async (req) => {
-      const sendOpenToOriginClients = (sessionId: string, name: string, source: 'pty' | 'herdr'): boolean => {
+      const sendOpenToOriginClients = (sessionId: string, name: string, source: 'pty' | 'herdr' | 'rex'): boolean => {
         const targets = new Set<number>();
         if (typeof input.voiceClientId === 'number' && clients.has(input.voiceClientId)) {
           targets.add(input.voiceClientId);
@@ -1134,12 +1217,13 @@ async function runGlobalExecutionFork(input: GlobalExecutionForkInput) {
         const sid = req.sessionId!;
         await refreshAgentContexts();
         const herdrSession = herdr.sessions.get(sid);
-        const ptySession = mgr.sessions.get(sid);
-        if (!herdrSession && !ptySession) {
+        const rexSession = herdrSession ? undefined : rex.sessions.get(sid);
+        const ptySession = (herdrSession || rexSession) ? undefined : mgr.sessions.get(sid);
+        if (!herdrSession && !rexSession && !ptySession) {
           return { ok: false, action: 'open', sessionId: sid, error: `Agent session ${sid} is not available`, retryable: false };
         }
-        const name = herdrSession ? herdrSession.name : ptySession!.label;
-        const source = herdrSession ? 'herdr' as const : 'pty' as const;
+        const name = herdrSession ? herdrSession.name : rexSession ? rexSession.name : ptySession!.label;
+        const source = herdrSession ? 'herdr' as const : rexSession ? 'rex' as const : 'pty' as const;
         const navigated = sendOpenToOriginClients(sid, name, source);
         return { ok: true, action: 'open', sessionId: sid, name, source, navigated, status: 'opened' };
       }
@@ -1231,6 +1315,21 @@ async function runGlobalExecutionFork(input: GlobalExecutionForkInput) {
             status: 'renamed',
           };
         }
+        const rexSession = rex.sessions.get(sid);
+        if (rexSession) {
+          const previousName = rexSession.name;
+          const finalName = await rex.rename(rexSession, cleanName);
+          await refreshAgentContexts();
+          return {
+            ok: true,
+            action: 'rename',
+            sessionId: sid,
+            previousName,
+            name: finalName,
+            source: 'rex',
+            status: 'renamed',
+          };
+        }
         const ptySession = mgr.sessions.get(sid);
         if (ptySession) {
           const previousName = ptySession.label;
@@ -1284,6 +1383,40 @@ async function runGlobalExecutionFork(input: GlobalExecutionForkInput) {
               sessionId: sid,
               name: herdrSession.name,
               source: 'herdr',
+              ok: false,
+              status: 'failed',
+              error: (error as Error).message,
+            });
+          }
+          continue;
+        }
+        const rexSession = rex.sessions.get(sid);
+        if (rexSession) {
+          const liveStatus = effectiveRexStatus(rexSession);
+          if (liveStatus === 'working' && req.force !== true) {
+            skippedCount += 1;
+            results.push({
+              sessionId: sid,
+              name: rexSession.name,
+              source: 'rex',
+              ok: false,
+              skipped: true,
+              status: 'working',
+              error: '该会话正在运行中，已跳过；如需强制关闭请明确要求并传 force=true',
+            });
+            continue;
+          }
+          try {
+            const name = rexSession.name;
+            await rex.close(rexSession);
+            closedCount += 1;
+            results.push({ sessionId: sid, name, source: 'rex', ok: true, status: 'closed' });
+          } catch (error) {
+            failedCount += 1;
+            results.push({
+              sessionId: sid,
+              name: rexSession.name,
+              source: 'rex',
               ok: false,
               status: 'failed',
               error: (error as Error).message,
@@ -1460,7 +1593,7 @@ async function runGlobalExecutionFork(input: GlobalExecutionForkInput) {
   }
 }
 
-void herdr.init().then(() => refreshAgentContexts()).catch((error) => {
+void Promise.allSettled([herdr.init(), rex.init()]).then(() => refreshAgentContexts()).catch((error) => {
   console.error('[host] initial Agent context refresh failed:', (error as Error).message);
 });
 const contextRefreshTimer = setInterval(() => {
@@ -1490,16 +1623,16 @@ const bridge = new PeerBridge({
   sock: BRIDGE_SOCK,
   token: BRIDGE_TOKEN,
   topology: () => latestRelayTopology,
-  isKnownHerdrSession: (sessionId) => herdr.sessions.has(sessionId),
+  isKnownHerdrSession: (sessionId) => herdr.sessions.has(sessionId) || rex.sessions.has(sessionId),
   listPeers: (sessionId) => {
-    const session = mgr.sessions.get(sessionId) || herdr.sessions.get(sessionId);
+    const session = mgr.sessions.get(sessionId) || herdr.sessions.get(sessionId) || rex.sessions.get(sessionId);
     return listPeerDevices(
       [...clients].flatMap(([clientId, state]) => state.peer ? [{ clientId, ...state.peer }] : []),
       session?.viewers.map((viewer) => viewer.clientId) ?? [],
     );
   },
   resolveClient: (sessionId, op, args) => {
-    const s = mgr.sessions.get(sessionId) || herdr.sessions.get(sessionId);
+    const s = mgr.sessions.get(sessionId) || herdr.sessions.get(sessionId) || rex.sessions.get(sessionId);
     const sessionClientIds = s?.viewers.map((viewer) => viewer.clientId) ?? [];
     const appPeers: AppPeerConnection[] = [];
     for (const [clientId, state] of clients) {
@@ -1691,6 +1824,11 @@ function herdrSessionForSid(clientId: number, sid: number): HerdrSession | undef
   return sessionId ? herdr.sessions.get(sessionId) : undefined;
 }
 
+function rexSessionForSid(clientId: number, sid: number): RexSession | undefined {
+  const sessionId = sessionIdForSid(clientId, sid);
+  return sessionId ? rex.sessions.get(sessionId) : undefined;
+}
+
 function clientHasSession(clientId: number, sessionId: string): boolean {
   return [...(clients.get(clientId)?.sidToSession.values() || [])].includes(sessionId);
 }
@@ -1698,6 +1836,16 @@ function clientHasSession(clientId: number, sessionId: string): boolean {
 async function reviewCwd(sessionId: string, allowCached = false): Promise<string | undefined> {
   const pty = mgr.sessions.get(sessionId);
   if (pty) return pty.cwd;
+  if (sessionId.startsWith('rex:')) {
+    const cachedCwd = rex.sessions.get(sessionId)?.cwd;
+    if (allowCached && cachedCwd) return cachedCwd;
+    try {
+      await rex.refresh();
+    } catch (error) {
+      console.error('[host] Rex refresh failed before Git review:', (error as Error).message);
+    }
+    return rex.sessions.get(sessionId)?.cwd;
+  }
   if (sessionId.startsWith('herdr:')) {
     const cachedCwd = herdr.sessions.get(sessionId)?.cwd;
     if (allowCached && cachedCwd) return cachedCwd;
@@ -1712,7 +1860,7 @@ async function reviewCwd(sessionId: string, allowCached = false): Promise<string
 
 /** Files the session's Agent changed, read from its own transcript. TB PTYs have none. */
 async function conversationTouchedPaths(sessionId: string): Promise<string[]> {
-  const session = herdr.sessions.get(sessionId);
+  const session = herdr.sessions.get(sessionId) ?? rex.sessions.get(sessionId);
   return session ? conversationFiles.touchedPaths(session) : [];
 }
 
@@ -2004,18 +2152,60 @@ async function handleClientControl(clientId: number, msg: ControlMessage): Promi
       }
 
       // Refresh here as well as on `session_list`, so a caller can attach by a
-      // stable Herdr pane id even if the pane appeared after the last listing.
-      try {
-        await herdr.refresh();
-      } catch (error) {
-        console.error('[host] Herdr refresh failed:', (error as Error).message);
+      // stable Herdr pane id or Rex block id even if it appeared after the last listing.
+      if (msg.sessionId.startsWith('rex:')) {
+        try {
+          await rex.refresh();
+        } catch (error) {
+          console.error('[host] Rex refresh failed:', (error as Error).message);
+        }
+      } else {
+        try {
+          await herdr.refresh();
+        } catch (error) {
+          console.error('[host] Herdr refresh failed:', (error as Error).message);
+        }
       }
       if (clients.get(clientId) !== attachingClient) return;
-      const external = herdr.sessions.get(msg.sessionId);
-      if (!external) {
+      const externalHerdr = herdr.sessions.get(msg.sessionId);
+      const externalRex = externalHerdr ? undefined : rex.sessions.get(msg.sessionId);
+      if (!externalHerdr && !externalRex) {
         sendToClient(clientId, encodeControl({ t: 'error', message: `no session ${msg.sessionId}` }));
         return;
       }
+      if (externalRex) {
+        const sid = assignSid(clientId, externalRex.id);
+        if (sid == null) return;
+        try {
+          const initial = await rex.addViewer(
+            externalRex,
+            clientId,
+            sid,
+            msg.presentation,
+            msg.mobilePatches === true,
+            msg.rows,
+          );
+          if (clients.get(clientId) !== attachingClient) {
+            rex.removeViewer(externalRex, clientId, sid);
+            return;
+          }
+          sendToClient(clientId, encodeControl({
+            t: 'attach_ok',
+            sessionId: externalRex.id,
+            sid,
+            nativeTerminal: false,
+            historyScroll: msg.presentation !== 'mobile',
+          }));
+          if (initial.mobileTranscript) sendMobileTranscriptSnapshot(clientId, sid, initial.mobileTranscript);
+          else sendToClient(clientId, framePtyOut(sid, initial.screen));
+        } catch (error) {
+          if (clients.get(clientId) !== attachingClient) return;
+          attachingClient.sidToSession.delete(sid);
+          sendToClient(clientId, encodeControl({ t: 'error', message: `cannot read ${externalRex.id}: ${(error as Error).message}` }));
+        }
+        break;
+      }
+      const external = externalHerdr!;
       const sid = assignSid(clientId, external.id);
       if (sid == null) return;
       try {
@@ -2043,13 +2233,19 @@ async function handleClientControl(clientId: number, msg: ControlMessage): Promi
       break;
     }
     case 'terminal_mobile_resync': {
-      const external = herdrSessionForSid(clientId, msg.sid);
-      if (!external) {
-        sendToClient(clientId, encodeControl({ t: 'error', message: `no mobile session for sid ${msg.sid}` }));
+      const externalHerdr = herdrSessionForSid(clientId, msg.sid);
+      if (externalHerdr) {
+        const snapshot = await herdr.resyncMobileViewer(externalHerdr, clientId, msg.sid);
+        if (snapshot) sendMobileTranscriptSnapshot(clientId, msg.sid, snapshot);
         break;
       }
-      const snapshot = await herdr.resyncMobileViewer(external, clientId, msg.sid);
-      if (snapshot) sendMobileTranscriptSnapshot(clientId, msg.sid, snapshot);
+      const externalRex = rexSessionForSid(clientId, msg.sid);
+      if (externalRex) {
+        const snapshot = await rex.resyncMobileViewer(externalRex, clientId, msg.sid);
+        if (snapshot) sendMobileTranscriptSnapshot(clientId, msg.sid, snapshot);
+        break;
+      }
+      sendToClient(clientId, encodeControl({ t: 'error', message: `no mobile session for sid ${msg.sid}` }));
       break;
     }
     case 'session_list': {
@@ -2115,13 +2311,48 @@ async function handleClientControl(clientId: number, msg: ControlMessage): Promi
           preview: indexed?.preview,
         });
       }
+      for (const s of rex.sessions.values()) {
+        const indexed = indexedContexts.get(s.id);
+        const effectiveStatus = effectiveRexStatus(s);
+        sessions.push({
+          sessionId: s.id,
+          command: s.command,
+          cols: s.cols,
+          rows: s.rows,
+          createdAt: s.createdAt,
+          viewers: s.viewers.length,
+          source: 'rex' as const,
+          name: s.name,
+          workspace: s.workspace,
+          paneId: s.paneId,
+          agent: s.agent,
+          status: effectiveStatus,
+          ...(s.statusKind ? { statusKind: s.statusKind } : {}),
+          ...(s.progress !== undefined ? { progress: s.progress } : {}),
+          ...(s.statusTitle ? { statusTitle: s.statusTitle } : {}),
+          ...(s.statusApp ? { statusApp: s.statusApp } : {}),
+          ...(s.cwd ? { cwd: s.cwd } : {}),
+          completedAt: effectiveStatus === 'working' ? undefined : (indexed?.completedAt ?? s.completedAt),
+          preview: indexed?.preview ?? s.preview,
+        });
+      }
       sendToClient(clientId, encodeControl({ t: 'session_list_result', sessions }));
       break;
     }
     case 'session_scroll': {
-      const session = herdrSessionForSid(clientId, msg.sid);
-      if (!session || !['up', 'down'].includes(msg.direction) || !Number.isSafeInteger(msg.lines) || msg.lines < 1 || msg.lines > 100 ||
-          !herdr.scrollViewer(session, clientId, msg.sid, msg.direction, msg.lines)) {
+      const validScroll = ['up', 'down'].includes(msg.direction)
+        && Number.isSafeInteger(msg.lines)
+        && msg.lines >= 1
+        && msg.lines <= 100;
+      const herdrSession = herdrSessionForSid(clientId, msg.sid);
+      if (herdrSession) {
+        if (!validScroll || !herdr.scrollViewer(herdrSession, clientId, msg.sid, msg.direction, msg.lines)) {
+          sendToClient(clientId, encodeControl({ t: 'error', message: 'Native scrolling requires this client to be attached to the terminal' }));
+        }
+        break;
+      }
+      const rexSession = rexSessionForSid(clientId, msg.sid);
+      if (!rexSession || !validScroll || !rex.scrollViewer(rexSession, clientId, msg.sid, msg.direction, msg.lines)) {
         sendToClient(clientId, encodeControl({ t: 'error', message: 'Native scrolling requires this client to be attached to the terminal' }));
       }
       break;
@@ -2293,6 +2524,7 @@ async function handleClientControl(clientId: number, msg: ControlMessage): Promi
       }
       const pty = mgr.sessions.get(msg.sessionId);
       const external = herdr.sessions.get(msg.sessionId);
+      const externalRex = external ? undefined : rex.sessions.get(msg.sessionId);
       if (pty) {
         agentContexts.recordUserMessage({
           sessionId: pty.id,
@@ -2311,6 +2543,18 @@ async function handleClientControl(clientId: number, msg: ControlMessage): Promi
           paneId: external.paneId,
           agent: external.agent,
           command: external.command,
+          text: msg.text,
+          clientPlatform: msg.clientPlatform,
+        });
+      } else if (externalRex) {
+        agentContexts.recordUserMessage({
+          sessionId: externalRex.id,
+          source: 'rex',
+          name: externalRex.name,
+          workspace: externalRex.workspace,
+          paneId: externalRex.paneId,
+          agent: externalRex.agent,
+          command: externalRex.command,
           text: msg.text,
           clientPlatform: msg.clientPlatform,
         });
@@ -3062,6 +3306,18 @@ async function handleClientControl(clientId: number, msg: ControlMessage): Promi
         }
         break;
       }
+      const externalRex = rex.sessions.get(msg.sessionId);
+      if (externalRex) {
+        try {
+          await rex.close(externalRex);
+        } catch (error) {
+          sendToClient(clientId, encodeControl({
+            t: 'error',
+            message: `Rex could not close ${msg.sessionId}: ${(error as Error).message}`,
+          }));
+        }
+        break;
+      }
       const session = mgr.sessions.get(msg.sessionId);
       if (session) mgr.kill(session);
       break;
@@ -3071,6 +3327,13 @@ async function handleClientControl(clientId: number, msg: ControlMessage): Promi
         sendToClient(clientId, encodeControl({
           t: 'error',
           message: `${msg.sessionId} is owned by Herdr; restart it through Herdr`,
+        }));
+        break;
+      }
+      if (rex.sessions.has(msg.sessionId)) {
+        sendToClient(clientId, encodeControl({
+          t: 'error',
+          message: `${msg.sessionId} is owned by Rex; restart it through Rex`,
         }));
         break;
       }
@@ -3205,6 +3468,7 @@ function connect(): void {
         bridge.onClientDisconnect(clientId);
         mgr.removeViewersForClient(clientId);
         herdr.removeViewersForClient(clientId);
+        rex.removeViewersForClient(clientId);
         agentChat.dropClient(clientId);
         chunkedUploads.dropClient(clientId);
         closeRealtimeVoiceForClient(clientId);
@@ -3226,6 +3490,13 @@ function connect(): void {
           void herdr.writeViewer(external, clientId, parsed.sid, parsed.data).catch((error) =>
             sendToClient(clientId, encodeControl({ t: 'error', message: `Herdr input failed: ${(error as Error).message}` })),
           );
+        } else {
+          const externalRex = rexSessionForSid(clientId, parsed.sid);
+          if (externalRex) {
+            void rex.writeViewer(externalRex, clientId, parsed.sid, parsed.data).catch((error) =>
+              sendToClient(clientId, encodeControl({ t: 'error', message: `Rex input failed: ${(error as Error).message}` })),
+            );
+          }
         }
       }
     } else if (parsed.type === FrameType.PtyResize) {
@@ -3234,6 +3505,10 @@ function connect(): void {
       else {
         const external = herdrSessionForSid(clientId, parsed.sid);
         if (external) herdr.resizeViewer(external, clientId, parsed.sid, parsed.cols, parsed.rows);
+        else {
+          const externalRex = rexSessionForSid(clientId, parsed.sid);
+          if (externalRex) rex.resizeViewer(externalRex, clientId, parsed.sid, parsed.cols, parsed.rows);
+        }
       }
     }
   });
@@ -3256,6 +3531,7 @@ function connect(): void {
       bridge.onClientDisconnect(clientId);
       mgr.removeViewersForClient(clientId);
       herdr.removeViewersForClient(clientId);
+      rex.removeViewersForClient(clientId);
       agentChat.dropClient(clientId);
       chunkedUploads.dropClient(clientId);
     }

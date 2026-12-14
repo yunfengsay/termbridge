@@ -96,7 +96,7 @@ export const CANCEL_EXECUTION_TOOL: ControlToolRegistration = registerControlToo
 export const MANAGE_SESSION_TOOL: ControlToolRegistration = registerControlTool({
   name: 'manage_session',
   readOnly: false,
-  description: 'Directly manage TermBridge/Herdr Agent sessions: action=open navigates the user\'s app straight into an existing session; action=create creates a new interactive session (optionally named and opened immediately); action=rename renames an existing session; action=close closes one or more idle/done/unused sessions (pass sessionId or sessionIds up to 10; working sessions are protected unless force=true and the user explicitly requested force-closing a running session). Always use exact sessionIds returned by inspect_workspace.',
+  description: 'Directly manage TermBridge/Herdr/Rex Agent sessions: action=open navigates the user\'s app straight into an existing session; action=create creates a new interactive session (optionally named and opened immediately); action=rename renames an existing session; action=close closes one or more idle/done/unused sessions (pass sessionId or sessionIds up to 10; working sessions are protected unless force=true and the user explicitly requested force-closing a running session). Always use exact sessionIds returned by inspect_workspace.',
   parameters: {
     type: 'object',
     properties: {
@@ -275,7 +275,7 @@ export const MANAGE_SESSION_TOOL: ControlToolRegistration = registerControlTool(
 export const CONTINUE_AGENT_TOOL: ControlToolRegistration = registerControlTool({
   name: 'continue_agent',
   readOnly: false,
-  description: 'Send a follow-up instruction to an already running TermBridge or Herdr Agent session.',
+  description: 'Send a follow-up instruction to an already running TermBridge, Herdr, or Rex Agent session.',
   parameters: {
     type: 'object',
     properties: {

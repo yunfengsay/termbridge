@@ -175,7 +175,7 @@ const VoiceToolViewItemSchema = z.object({
   status: z.string().max(64).optional(),
   timestamp: z.number().int().nonnegative().optional(),
   sessionId: z.string().min(1).max(128).optional(),
-  source: z.enum(['pty', 'herdr']).optional(),
+  source: z.enum(['pty', 'herdr', 'rex']).optional(),
 });
 
 const VoiceToolViewSchema = z.object({
@@ -555,9 +555,10 @@ export const ControlMessageSchema = z.discriminatedUnion('t', [
         rows: z.number(),
         createdAt: z.number(),
         viewers: z.number(),
-        // `pty` sessions are owned by termbridge; `herdr` sessions are existing
-        // Herdr panes discovered through its socket API and are never PTY-wrapped.
-        source: z.enum(['pty', 'herdr']).optional(),
+        // `pty` sessions are owned by termbridge; `herdr` and `rex` sessions are
+        // externally managed terminal panes/blocks discovered through their local
+        // Unix-socket APIs and are never PTY-wrapped.
+        source: z.enum(['pty', 'herdr', 'rex']).optional(),
         // User-facing identity. Herdr's explicit Agent name wins; otherwise
         // this is its workspace label. Keep sessionId for routing only.
         name: z.string().optional(),
@@ -999,7 +1000,7 @@ export const ControlMessageSchema = z.discriminatedUnion('t', [
     requestId: z.string().min(1).max(128),
     sessionId: z.string().min(1).max(256),
     name: z.string().min(1).max(256).optional(),
-    source: z.enum(['pty', 'herdr']).optional(),
+    source: z.enum(['pty', 'herdr', 'rex']).optional(),
   }),
   z.object({ t: z.literal('brain_voice_stopped'), requestId: z.string() }),
   z.object({ t: z.literal('brain_voice_error'), requestId: z.string(), error: z.string() }),

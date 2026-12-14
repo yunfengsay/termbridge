@@ -13,7 +13,7 @@ export interface CompletionInput {
   goal?: string;
   revision?: number;
   conversationId?: string;
-  candidates: { sessionId: string; name: string; source: 'herdr' | 'pty'; workspace?: string; task?: string; runtime?: string }[];
+  candidates: { sessionId: string; name: string; source: 'herdr' | 'rex' | 'pty'; workspace?: string; task?: string; runtime?: string }[];
 }
 export interface CompletionDecision {
   next: NextStep; confidence: number; reviewerId?: string;

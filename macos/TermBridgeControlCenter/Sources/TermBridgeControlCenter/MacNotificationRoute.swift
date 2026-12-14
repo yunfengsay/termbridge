@@ -31,7 +31,7 @@ struct MacNotificationRoute: Codable, Equatable, Sendable {
         guard let value = userInfo["termbridge.route"] as? String, value.utf8.count <= 4096,
               let route = try? JSONDecoder().decode(Self.self, from: Data(value.utf8)), route.version == 1,
               route.sessionID.range(of: #"^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,255}$"#, options: .regularExpression) != nil,
-              ["herdr", "pty", "direct"].contains(route.source), route.name.count <= 128,
+              ["herdr", "rex", "pty", "direct"].contains(route.source), route.name.count <= 128,
               route.createdAt.map({ $0.isFinite && $0 > 0 }) ?? true,
               route.profileID == nil ? route.endpoint == "local" : route.endpoint.count == 64 else { return nil }
         self = route
@@ -48,7 +48,7 @@ struct MacNotificationRoute: Codable, Equatable, Sendable {
     }
     func matches(_ record: AgentRecord) -> Bool {
         record.sessionId == sessionID && record.source == source && record.present
-            && (source == "herdr" || (createdAt != nil && record.createdAt == createdAt))
+            && (source == "herdr" || source == "rex" || (createdAt != nil && record.createdAt == createdAt))
     }
     var agent: AgentRecord {
         AgentRecord(sessionId: sessionID, source: source, name: name, workspace: nil, paneId: nil,

@@ -73,11 +73,14 @@ export function resolvePeerBridgeTarget(
 ): { sock?: string; session?: string } {
   const herdrPane = environment.HERDR_PANE_ID;
   const herdrSession = herdrPane ? `herdr:${herdrPane}` : undefined;
+  const rexBlock = environment.REX_BLOCK || environment.REX_BLOCK_ID;
+  const rexSession = rexBlock ? `rex:${rexBlock}` : undefined;
+  const externalSession = herdrSession || rexSession;
   const appSession = APP_DEVICE_OPS.has(op) ? 'app' : undefined;
   return {
     sock: environment.TB_BRIDGE_SOCK ||
-      (herdrSession || appSession ? join(homedir(), '.termbridge', 'host.sock') : undefined),
-    session: environment.TB_SESSION || herdrSession || appSession,
+      (externalSession || appSession ? join(homedir(), '.termbridge', 'host.sock') : undefined),
+    session: environment.TB_SESSION || externalSession || appSession,
   };
 }
 

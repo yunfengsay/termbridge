@@ -1003,7 +1003,7 @@ class BrainActivity : AppCompatActivity(), TermbridgeClient.Listener {
                 this,
                 sessionId,
                 name,
-                source == "herdr" || sessionId.startsWith("herdr:"),
+                source == "herdr" || source == "rex" || sessionId.startsWith("herdr:") || sessionId.startsWith("rex:"),
                 SettingsStore.load(this).hostId,
             ),
         )
@@ -1031,7 +1031,7 @@ class BrainActivity : AppCompatActivity(), TermbridgeClient.Listener {
                 this,
                 sessionId,
                 item.title,
-                item.source == "herdr" || sessionId.startsWith("herdr:"),
+                item.source == "herdr" || item.source == "rex" || sessionId.startsWith("herdr:") || sessionId.startsWith("rex:"),
                 SettingsStore.load(this).hostId,
             ),
         )

@@ -79,7 +79,9 @@ class SessionAdapter(
         }
 
         private fun bindMeta(session: SessionInfo) = with(binding) {
-            val age = if (session.isHerdr) {
+            val age = if (session.isRex) {
+                "Rex"
+            } else if (session.isHerdr) {
                 session.paneId ?: "Herdr"
             } else if (session.createdAt > 0) {
                 DateUtils.getRelativeTimeSpanString(

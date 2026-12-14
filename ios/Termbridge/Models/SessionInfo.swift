@@ -132,7 +132,7 @@ struct BrainSessionNavigation: Equatable, Identifiable, Sendable {
     self.sessionID = sessionID
     self.name = message.string("name")?.trimmedNonEmpty ?? sessionID
     self.source = message.string("source")?.trimmedNonEmpty
-      ?? (sessionID.hasPrefix("herdr:") ? "herdr" : "pty")
+      ?? (sessionID.hasPrefix("herdr:") ? "herdr" : sessionID.hasPrefix("rex:") ? "rex" : "pty")
     self.id = "\(requestID):\(sessionID)"
   }
 }
@@ -221,7 +221,8 @@ struct SessionInfo: Identifiable, Hashable {
 
   var id: String { sessionID }
   var isActive: Bool { viewers > 0 }
-  var isHerdr: Bool { source == "herdr" }
+  var isHerdr: Bool { source == "herdr" || source == "rex" }
+  var isRex: Bool { source == "rex" }
   var isWorking: Bool {
     let normalized = status?.lowercased() ?? ""
     return Self.workingStatuses.contains(normalized)
@@ -1218,7 +1219,7 @@ struct VoiceToolViewItemInfo: Identifiable, Hashable, Sendable {
       let title = map["title"]?.stringValue?.bounded(160)
     else { return nil }
     let rawSource = map["source"]?.stringValue?.bounded(16)
-    let validSource = (rawSource == "pty" || rawSource == "herdr") ? rawSource : nil
+    let validSource = (rawSource == "pty" || rawSource == "herdr" || rawSource == "rex") ? rawSource : nil
     let rawTimestamp = map["timestamp"]?.doubleValue
     self.id = id
     self.title = title

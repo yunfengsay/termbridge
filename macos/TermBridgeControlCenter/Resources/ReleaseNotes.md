@@ -1,3 +1,10 @@
+## TermBridge 0.3.68
+
+- **原生感知与控制 Superlogical Rex 终端会话（Host/CLI `0.1.40` + macOS / iOS / Android 全端同步）**：
+  - Host 新增 `RexBridge`，通过本机 Unix Socket 原生对接 `rex.control.v1` 协议（`~/Library/Application Support/rex/server.sock`，未运行时不主动拉起 Rex），实时发现 `com.superlogical.terminal` 终端会话（稳定 ID `rex:<block_id>`，自动过滤 `Onboarding` 等非终端 block）。
+  - 完整支持 `session_list` / `tb ls` 展示、终端实时附着与输入输出、历史滚动、移动端结构化视图（`presentation=mobile`）、OSC 7501 状态与进度感知、Git Diff 与文件预览（`cwd` 解析）、Global 助手会话管理（查询 / 继续 / 打开 / 重命名 / 关闭）、图形 Agent 对话及 `REX_BLOCK` 反向 Peer 通道。
+  - macOS / iOS / Android 客户端同步支持 `rex` 会话来源展示、排序、完成通知与终端/对话跳转；未安装 Herdr 仅使用 Rex 时 macOS 控制中心亦可直接正常就绪。
+
 ## TermBridge 0.3.67
 
 - **内置 CLI 正式升级至 `0.1.39` 并在设置页新增「检查更新」按钮**：

@@ -20,7 +20,7 @@ struct TerminalRoute: Hashable, Identifiable {
   let source: String
 
   var id: String { sessionID ?? "new:\(agent)" }
-  var isHerdr: Bool { source == "herdr" }
+  var isHerdr: Bool { source == "herdr" || source == "rex" }
 
   static func attach(_ session: SessionInfo) -> TerminalRoute {
     TerminalRoute(

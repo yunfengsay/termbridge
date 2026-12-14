@@ -734,7 +734,9 @@ private struct SessionRowView: View {
       if let workspace = session.workspace, !workspace.isEmpty, workspace != session.primaryTitle {
         parts.append(workspace)
       }
-      if let paneID = session.paneID, !paneID.isEmpty {
+      if session.isRex {
+        parts.append("Rex")
+      } else if let paneID = session.paneID, !paneID.isEmpty {
         parts.append(paneID)
       }
       if let path = session.compactPath, parts.count < 2 {
