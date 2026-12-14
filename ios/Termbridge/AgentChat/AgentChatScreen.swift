@@ -87,18 +87,20 @@ struct AgentChatScreen: View {
   let openTerminal: () -> Void
   @Environment(\.scenePhase) private var scenePhase
   @Environment(\.colorScheme) private var colorScheme
+  @AppStorage(TerminalThemePreset.defaultsKey) private var terminalThemeRaw = TerminalThemePreset.auto.rawValue
+  @AppStorage(ThemePreference.defaultsKey) private var themePreferenceRaw = ThemePreference.system.rawValue
   @State private var focusTrigger = 0
   @State private var showsPhotos = false
   @State private var showsFiles = false
   @State private var photos: [PhotosPickerItem] = []
 
-  private var isDark: Bool { colorScheme == .dark }
-
-  private var surfaceColor: Color {
-    isDark
-      ? Color(red: 0x16 / 255.0, green: 0x16 / 255.0, blue: 0x18 / 255.0)
-      : Color(red: 0xfb / 255.0, green: 0xfb / 255.0, blue: 0xfd / 255.0)
+  private var theme: ResolvedTerminalTheme {
+    TerminalThemePreset.from(rawValue: terminalThemeRaw).resolve(for: colorScheme)
   }
+
+  private var isDark: Bool { theme.isDark }
+
+  private var surfaceColor: Color { theme.appBackground }
 
   private var statusPillText: String? {
     if let label = model.receiptLabel { return label }
@@ -127,7 +129,7 @@ struct AgentChatScreen: View {
           }
           .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
-          AgentChatWebView(controller: model.web, isDark: isDark)
+          AgentChatWebView(controller: model.web, theme: theme)
             .ignoresSafeArea(.container, edges: .bottom)
         }
 
@@ -157,10 +159,28 @@ struct AgentChatScreen: View {
     }
     .navigationTitle(title)
     .navigationBarTitleDisplayMode(.inline)
+    .toolbarBackground(theme.appChrome, for: .navigationBar)
+    .toolbarBackground(.visible, for: .navigationBar)
+    .toolbarColorScheme(theme.colorScheme, for: .navigationBar)
     .toolbar {
       ToolbarItem(placement: .topBarTrailing) {
         Menu {
           Button("切换至终端视图", systemImage: "terminal", action: openTerminal)
+          Divider()
+          Menu("主题（\(TerminalThemePreset.from(rawValue: terminalThemeRaw).title)）", systemImage: "paintpalette") {
+            ForEach(TerminalThemePreset.allCases) { preset in
+              Button {
+                terminalThemeRaw = preset.rawValue
+                themePreferenceRaw = ThemePreference.system.rawValue
+              } label: {
+                if TerminalThemePreset.from(rawValue: terminalThemeRaw) == preset {
+                  Label(preset.title, systemImage: "checkmark")
+                } else {
+                  Text(preset.title)
+                }
+              }
+            }
+          }
           Divider()
           Button("显示键盘", systemImage: "keyboard") { focusTrigger += 1 }
           Button("重新连接", systemImage: "arrow.clockwise", action: model.reconnect)
@@ -209,12 +229,14 @@ struct AgentChatScreen: View {
       Text(model.attachmentError ?? "")
     }
     .onAppear {
-      model.setTheme(isDark: isDark)
+      model.setTheme(isDark: theme.isDark)
+      model.web.applyTheme(theme)
       model.start()
       model.consumeStagedShares()
     }
-    .onChange(of: colorScheme) { _, next in
-      model.setTheme(isDark: next == .dark)
+    .onChange(of: theme) { _, next in
+      model.setTheme(isDark: next.isDark)
+      model.web.applyTheme(next)
     }
     .onReceive(ShareHandoffStore.shared.$revision) { _ in
       model.consumeStagedShares()

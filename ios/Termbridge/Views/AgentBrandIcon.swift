@@ -9,11 +9,17 @@ import UIKit
 struct AgentBrandIcon: View {
   let brand: AgentBrand
   let statusDotColor: Color
+  let ringBackground: Color
   @Environment(\.colorScheme) private var colorScheme
 
-  init(session: SessionInfo, statusDotColor: Color) {
+  init(
+    session: SessionInfo,
+    statusDotColor: Color,
+    ringBackground: Color = Color(.systemBackground)
+  ) {
     self.brand = AgentBrand.detect(session: session)
     self.statusDotColor = statusDotColor
+    self.ringBackground = ringBackground
   }
 
   var body: some View {
@@ -24,7 +30,7 @@ struct AgentBrandIcon: View {
       Circle()
         .fill(statusDotColor)
         .frame(width: 8, height: 8)
-        .overlay(Circle().stroke(Color(.systemBackground), lineWidth: 1.5))
+        .overlay(Circle().stroke(ringBackground, lineWidth: 1.5))
         .offset(x: 2, y: 2)
     }
     .frame(width: 30, height: 30)

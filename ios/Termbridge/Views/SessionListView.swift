@@ -2,6 +2,8 @@ import SwiftUI
 
 struct SessionListView: View {
   @Environment(\.scenePhase) private var scenePhase
+  @Environment(\.colorScheme) private var colorScheme
+  @AppStorage(TerminalThemePreset.defaultsKey) private var terminalThemeRaw = TerminalThemePreset.auto.rawValue
   @StateObject private var model = SessionListViewModel()
   @State private var preferredCompactColumn: NavigationSplitViewColumn = .detail
   @State private var sidebarItem: SidebarItem?
@@ -156,6 +158,10 @@ struct SessionListView: View {
     .onReceive(NotificationCenter.default.publisher(for: Notification.Name("termbridgeOpenDesktop"))) { _ in showDesktop = true }
   }
 
+  private var appTheme: ResolvedTerminalTheme {
+    TerminalThemePreset.from(rawValue: terminalThemeRaw).resolve(for: colorScheme)
+  }
+
   private var sidebar: some View {
     List(selection: $sidebarItem) {
       Section {
@@ -183,6 +189,7 @@ struct SessionListView: View {
         Label("Global", systemImage: "bubble.left.and.bubble.right.fill")
           .tag(SidebarItem.global)
       }
+      .listRowBackground(appTheme.appSurface)
 
       Section("Mac profiles") {
         ForEach(model.profiles) { profile in
@@ -192,7 +199,7 @@ struct SessionListView: View {
             Text(profile.displayName).lineLimit(1)
             Spacer()
             if profile.profileID == model.activeProfile.profileID {
-              Circle().fill(model.isConnected ? Color.blue : Color.secondary)
+              Circle().fill(model.isConnected ? appTheme.appAccent : Color.secondary)
                 .frame(width: 7, height: 7)
             }
           }
@@ -216,7 +223,13 @@ struct SessionListView: View {
         }
         Button("Manage connections", systemImage: "plus.circle") { showSettings = true }
       }
+      .listRowBackground(appTheme.appSurface)
     }
+    .scrollContentBackground(.hidden)
+    .background(appTheme.appBackground)
+    .toolbarBackground(appTheme.appChrome, for: .navigationBar)
+    .toolbarBackground(.visible, for: .navigationBar)
+    .toolbarColorScheme(appTheme.colorScheme, for: .navigationBar)
     .navigationTitle("")
     .navigationBarTitleDisplayMode(.inline)
   }
@@ -517,9 +530,12 @@ private struct GlobalChatRoute: Hashable {
 }
 
 private struct SessionsPane: View {
+  @Environment(\.colorScheme) private var colorScheme
   @ObservedObject var model: SessionListViewModel
   @ObservedObject private var liveActivity = AgentLiveActivityManager.shared
   @AppStorage("sessions.activeOnlyFilter") private var activeOnly = false
+  @AppStorage(ThemePreference.defaultsKey) private var themePreferenceRaw = ThemePreference.system.rawValue
+  @AppStorage(TerminalThemePreset.defaultsKey) private var terminalThemeRaw = TerminalThemePreset.auto.rawValue
   let open: (SessionInfo) -> Void
   let showGlobal: () -> Void
   let showSettings: () -> Void
@@ -528,6 +544,10 @@ private struct SessionsPane: View {
   let showRemoteBrowser: () -> Void
   let showPhoneActions: () -> Void
   let kill: (SessionInfo) -> Void
+
+  private var theme: ResolvedTerminalTheme {
+    TerminalThemePreset.from(rawValue: terminalThemeRaw).resolve(for: colorScheme)
+  }
 
   private var displayedSessions: [SessionInfo] {
     model.visibleSessions(activeOnly: activeOnly)
@@ -538,7 +558,7 @@ private struct SessionsPane: View {
       if model.isLoading && model.sessions.isEmpty {
         ProgressView("正在加载会话…")
           .frame(maxWidth: .infinity, maxHeight: .infinity)
-          .background(Color(.systemBackground))
+          .background(theme.appBackground)
       } else if model.sessions.isEmpty {
         ScrollView {
           ContentUnavailableView(
@@ -548,7 +568,7 @@ private struct SessionsPane: View {
           )
           .frame(maxWidth: .infinity, minHeight: 360)
         }
-        .background(Color(.systemBackground))
+        .background(theme.appBackground)
         .refreshable { model.refresh() }
       } else if displayedSessions.isEmpty {
         ScrollView {
@@ -564,18 +584,21 @@ private struct SessionsPane: View {
           }
           .frame(maxWidth: .infinity, minHeight: 360)
         }
-        .background(Color(.systemBackground))
+        .background(theme.appBackground)
         .refreshable { model.refresh() }
       } else {
         List {
           ForEach(displayedSessions) { session in
+            let rowBg = session.needsAttention ? theme.attentionRowBackground : theme.appBackground
             SessionRowView(
               session: session,
+              ringBackground: rowBg,
               onEnter: { open(session) },
               onKill: { kill(session) }
             )
             .listRowInsets(EdgeInsets(top: 0, leading: 0, bottom: 0, trailing: 0))
-            .listRowBackground(session.needsAttention ? Color.red.opacity(0.05) : Color(.systemBackground))
+            .listRowBackground(rowBg)
+            .listRowSeparatorTint(theme.appDivider)
             .alignmentGuide(.listRowSeparatorLeading) { _ in 54 }
             .swipeActions(edge: .trailing, allowsFullSwipe: false) {
               if !session.isHerdr {
@@ -587,16 +610,21 @@ private struct SessionsPane: View {
           }
         }
         .listStyle(.plain)
+        .scrollContentBackground(.hidden)
+        .background(theme.appBackground)
         .refreshable { model.refresh() }
       }
     }
     .navigationTitle("会话")
     .navigationBarTitleDisplayMode(.inline)
+    .toolbarBackground(theme.appChrome, for: .navigationBar)
+    .toolbarBackground(.visible, for: .navigationBar)
+    .toolbarColorScheme(theme.colorScheme, for: .navigationBar)
     .toolbar {
       ToolbarItem(placement: .principal) {
         HStack(spacing: 5) {
           Text("会话").font(.headline)
-          Circle().fill(model.isConnected ? Color.blue : Color.secondary).frame(width: 6, height: 6)
+          Circle().fill(model.isConnected ? theme.appAccent : Color.secondary).frame(width: 6, height: 6)
           Text(model.isConnected ? model.activeProfile.displayName : model.connectionLabel)
             .font(.subheadline)
             .foregroundStyle(.secondary)
@@ -623,7 +651,7 @@ private struct SessionsPane: View {
             Image(systemName: activeOnly ? "eye.fill" : "eye")
             if !activeOnly && model.activeCount > 0 {
               Circle()
-                .fill(model.attentionCount > 0 ? Color.red : Color.blue)
+                .fill(model.attentionCount > 0 ? Color.red : theme.appAccent)
                 .frame(width: 6, height: 6)
                 .offset(x: 3, y: -2)
             }
@@ -647,6 +675,20 @@ private struct SessionsPane: View {
             )
           }
           Divider()
+          Menu("主题（\(TerminalThemePreset.from(rawValue: terminalThemeRaw).title)）", systemImage: "paintpalette") {
+            ForEach(TerminalThemePreset.allCases) { preset in
+              Button {
+                terminalThemeRaw = preset.rawValue
+                themePreferenceRaw = ThemePreference.system.rawValue
+              } label: {
+                if TerminalThemePreset.from(rawValue: terminalThemeRaw) == preset {
+                  Label(preset.title, systemImage: "checkmark")
+                } else {
+                  Text(preset.title)
+                }
+              }
+            }
+          }
           Menu("灵动岛（\(liveActivity.mode.title)）", systemImage: "platter.filled.top.and.arrow.up.iphone") {
             ForEach(AgentLiveActivityMode.allCases) { option in
               Button {
@@ -681,13 +723,18 @@ private struct SessionsPane: View {
 
 private struct SessionRowView: View {
   let session: SessionInfo
+  let ringBackground: Color
   let onEnter: () -> Void
   let onKill: () -> Void
 
   var body: some View {
     Button(action: onEnter) {
       HStack(alignment: .top, spacing: 10) {
-        AgentBrandIcon(session: session, statusDotColor: statusDotColor)
+        AgentBrandIcon(
+          session: session,
+          statusDotColor: statusDotColor,
+          ringBackground: ringBackground
+        )
           .padding(.top, 2)
 
         VStack(alignment: .leading, spacing: 2.5) {

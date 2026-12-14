@@ -4,6 +4,7 @@ struct ReviewScreen: View {
   @StateObject private var model: ReviewViewModel
   @Environment(\.horizontalSizeClass) private var horizontalSizeClass
   @Environment(\.colorScheme) private var colorScheme
+  @AppStorage(TerminalThemePreset.defaultsKey) private var terminalThemeRaw = TerminalThemePreset.auto.rawValue
   @State private var branchCandidate: String?
 
   init(route: ReviewRoute) {
@@ -13,7 +14,10 @@ struct ReviewScreen: View {
   /// iPad keeps the navigator beside the file. iPhone reuses the Android flow
   /// where picking a file replaces the list.
   private var isWide: Bool { horizontalSizeClass == .regular }
-  private var palette: ReviewPalette { ReviewPalette(isDark: colorScheme == .dark) }
+  private var theme: ResolvedTerminalTheme {
+    TerminalThemePreset.from(rawValue: terminalThemeRaw).resolve(for: colorScheme)
+  }
+  private var palette: ReviewPalette { ReviewPalette(theme: theme) }
 
   var body: some View {
     VStack(spacing: 0) {
@@ -24,7 +28,7 @@ struct ReviewScreen: View {
     .background(palette.background)
     .navigationTitle(model.title)
     .navigationBarTitleDisplayMode(.inline)
-    .toolbarColorScheme(colorScheme, for: .navigationBar)
+    .toolbarColorScheme(theme.colorScheme, for: .navigationBar)
     .toolbarBackground(palette.chrome, for: .navigationBar)
     .toolbarBackground(.visible, for: .navigationBar)
     .toolbar { toolbarContent }
@@ -463,43 +467,28 @@ private struct ReviewNoticeView: View {
 }
 
 private struct ReviewPalette {
-  let isDark: Bool
+  let theme: ResolvedTerminalTheme
+  var isDark: Bool { theme.isDark }
 
-  var background: Color {
-    isDark
-      ? Color(red: 0.055, green: 0.067, blue: 0.059)
-      : Color(uiColor: .systemBackground)
-  }
+  var background: Color { theme.appBackground }
 
-  var chrome: Color {
-    isDark
-      ? Color(red: 0.082, green: 0.098, blue: 0.088)
-      : Color(uiColor: .secondarySystemBackground)
-  }
+  var chrome: Color { theme.appChrome }
 
-  var navigator: Color {
-    isDark
-      ? Color(red: 0.067, green: 0.080, blue: 0.071)
-      : Color(uiColor: .systemBackground)
-  }
+  var navigator: Color { theme.appSurface }
 
-  var line: Color {
-    isDark ? Color.white.opacity(0.11) : Color.black.opacity(0.10)
-  }
+  var line: Color { theme.appDivider }
 
   var selection: Color {
-    isDark ? Color.blue.opacity(0.20) : Color.blue.opacity(0.12)
+    theme.appAccent.opacity(isDark ? 0.22 : 0.13)
   }
 
   var hunk: Color {
     isDark
       ? Color.white.opacity(0.06)
-      : Color(red: 0.935, green: 0.955, blue: 0.985)
+      : theme.appChrome
   }
 
-  var primaryText: Color {
-    isDark ? Color(white: 0.93) : Color(red: 0.11, green: 0.12, blue: 0.14)
-  }
+  var primaryText: Color { theme.primaryInk }
 
   var secondaryText: Color {
     isDark ? Color(white: 0.68) : Color(red: 0.36, green: 0.39, blue: 0.44)

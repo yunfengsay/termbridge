@@ -21,6 +21,25 @@ final class TerminalController: NSObject, WKScriptMessageHandler, WKNavigationDe
   private var isReady = false
   private var pendingOutput = Data()
   private var flushScheduled = false
+  private var currentTheme: ResolvedTerminalTheme?
+
+  func applyTheme(_ theme: ResolvedTerminalTheme) {
+    let changed = currentTheme != theme
+    currentTheme = theme
+    DispatchQueue.main.async { [weak self] in
+      guard let self, let webView = self.webView else { return }
+      webView.backgroundColor = theme.uiBackgroundColor
+      webView.scrollView.backgroundColor = theme.uiBackgroundColor
+      if self.isReady && changed {
+        self.pushThemeToWebView()
+      }
+    }
+  }
+
+  private func pushThemeToWebView() {
+    guard isReady, let webView, let json = currentTheme?.jsonString() else { return }
+    webView.evaluateJavaScript("window.Termbridge?.setTheme(\(json))")
+  }
 
   func attach(_ webView: WKWebView) {
     self.webView = webView
@@ -103,6 +122,7 @@ final class TerminalController: NSObject, WKScriptMessageHandler, WKNavigationDe
       let cols = body["cols"] as? Int ?? 80
       let rows = body["rows"] as? Int ?? 24
       isReady = true
+      pushThemeToWebView()
       onReady?(cols, rows)
       flush()
     case "data":
@@ -224,6 +244,7 @@ private final class NonFocusingTerminalWebView: WKWebView {
 
 struct TerminalWebView: UIViewRepresentable {
   let controller: TerminalController
+  let theme: ResolvedTerminalTheme
 
   func makeUIView(context: Context) -> WKWebView {
     let configuration = WKWebViewConfiguration()
@@ -242,20 +263,23 @@ struct TerminalWebView: UIViewRepresentable {
     let webView = NonFocusingTerminalWebView(frame: .zero, configuration: configuration)
     webView.navigationDelegate = controller
     webView.isOpaque = true
-    webView.backgroundColor = UIColor(red: 0.051, green: 0.063, blue: 0.055, alpha: 1)
-    webView.scrollView.backgroundColor = webView.backgroundColor
+    webView.backgroundColor = theme.uiBackgroundColor
+    webView.scrollView.backgroundColor = theme.uiBackgroundColor
     webView.scrollView.contentInsetAdjustmentBehavior = .never
     webView.scrollView.bounces = false
     webView.scrollView.isScrollEnabled = false
     webView.allowsLinkPreview = false
     controller.attach(webView)
+    controller.applyTheme(theme)
     if let url = Bundle.main.url(forResource: "terminal", withExtension: "html") {
       webView.loadFileURL(url, allowingReadAccessTo: url.deletingLastPathComponent())
     }
     return webView
   }
 
-  func updateUIView(_ uiView: WKWebView, context: Context) {}
+  func updateUIView(_ uiView: WKWebView, context: Context) {
+    controller.applyTheme(theme)
+  }
 
   static func dismantleUIView(_ uiView: WKWebView, coordinator: Void) {
     (uiView.navigationDelegate as? TerminalController)?.detach()

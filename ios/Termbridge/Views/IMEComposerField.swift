@@ -9,6 +9,10 @@ struct SingleLineComposerField: UIViewRepresentable {
   let placeholder: String
   let focusTrigger: Int
   var dismissTrigger: Int = 0
+  var textColor: UIColor = UIColor(white: 0.94, alpha: 1.0)
+  var placeholderColor: UIColor = UIColor.white.withAlphaComponent(0.45)
+  var tintColor: UIColor = UIColor(red: 0.45, green: 0.78, blue: 1.0, alpha: 1.0)
+  var keyboardAppearance: UIKeyboardAppearance = .dark
   var onFocusChange: ((Bool) -> Void)? = nil
   let onSubmit: () -> Void
   var onTextChange: ((String, String) -> Void)? = nil
@@ -26,9 +30,9 @@ struct SingleLineComposerField: UIViewRepresentable {
       ofSize: UIFont.preferredFont(forTextStyle: .body).pointSize,
       weight: .regular
     )
-    field.textColor = UIColor(white: 0.94, alpha: 1.0)
-    field.tintColor = UIColor(red: 0.45, green: 0.78, blue: 1.0, alpha: 1.0)
-    field.keyboardAppearance = .dark
+    field.textColor = textColor
+    field.tintColor = tintColor
+    field.keyboardAppearance = keyboardAppearance
     field.returnKeyType = .send
     field.enablesReturnKeyAutomatically = false
     field.autocapitalizationType = .none
@@ -42,7 +46,7 @@ struct SingleLineComposerField: UIViewRepresentable {
     field.setContentHuggingPriority(.required, for: .vertical)
     field.attributedPlaceholder = NSAttributedString(
       string: placeholder,
-      attributes: [.foregroundColor: UIColor.white.withAlphaComponent(0.45)]
+      attributes: [.foregroundColor: placeholderColor]
     )
     field.addTarget(
       context.coordinator,
@@ -56,6 +60,18 @@ struct SingleLineComposerField: UIViewRepresentable {
 
   func updateUIView(_ field: UITextField, context: Context) {
     context.coordinator.parent = self
+    field.textColor = textColor
+    field.tintColor = tintColor
+    field.attributedPlaceholder = NSAttributedString(
+      string: placeholder,
+      attributes: [.foregroundColor: placeholderColor]
+    )
+    if field.keyboardAppearance != keyboardAppearance {
+      field.keyboardAppearance = keyboardAppearance
+      if field.isFirstResponder {
+        field.reloadInputViews()
+      }
+    }
     let current = field.text ?? ""
 
     if text.isEmpty && (!current.isEmpty || field.markedTextRange != nil) {

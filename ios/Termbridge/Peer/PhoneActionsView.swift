@@ -4,6 +4,12 @@ struct PhoneActionsView: View {
   @ObservedObject var center: IOSPhoneActionCenter
   var actionID: String? = nil
   @Environment(\.dismiss) private var dismiss
+  @Environment(\.colorScheme) private var colorScheme
+  @AppStorage(TerminalThemePreset.defaultsKey) private var terminalThemeRaw = TerminalThemePreset.auto.rawValue
+
+  private var theme: ResolvedTerminalTheme {
+    TerminalThemePreset.from(rawValue: terminalThemeRaw).resolve(for: colorScheme)
+  }
 
   private var visibleEntries: [IOSPhoneActionCenter.Entry] {
     center.entries.filter { actionID == nil || $0.id == actionID }
@@ -20,12 +26,14 @@ struct PhoneActionsView: View {
             Text(error).font(.footnote).foregroundStyle(.red)
           }
         }
+        .listRowBackground(theme.appSurface)
 
         if visibleEntries.isEmpty {
           Section {
             Text("暂无待审批或历史手机操作。")
               .foregroundStyle(.secondary)
           }
+          .listRowBackground(theme.appSurface)
         } else {
           ForEach(visibleEntries) { entry in
             Section(entry.request.action) {
@@ -48,11 +56,17 @@ struct PhoneActionsView: View {
                   .foregroundStyle(stateColor(entry.state))
               }
             }
+            .listRowBackground(theme.appSurface)
           }
         }
       }
+      .scrollContentBackground(.hidden)
+      .background(theme.appBackground)
       .navigationTitle("手机操作")
       .navigationBarTitleDisplayMode(.inline)
+      .toolbarBackground(theme.appChrome, for: .navigationBar)
+      .toolbarBackground(.visible, for: .navigationBar)
+      .toolbarColorScheme(theme.colorScheme, for: .navigationBar)
       .toolbar {
         ToolbarItem(placement: .cancellationAction) {
           Button("完成") { dismiss() }

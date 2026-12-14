@@ -132,6 +132,8 @@ struct SharedLinkCardChip: View {
 
 /// Destination chooser presented whenever content is shared into Termbridge from another iOS app.
 struct ShareDestinationSheet: View {
+  @Environment(\.colorScheme) private var colorScheme
+  @AppStorage(TerminalThemePreset.defaultsKey) private var terminalThemeRaw = TerminalThemePreset.auto.rawValue
   let payload: SharedIncomingPayload
   let sessions: [SessionInfo]
   let isConnected: Bool
@@ -141,12 +143,17 @@ struct ShareDestinationSheet: View {
   let onSelectSession: (SessionInfo) -> Void
   let onCancel: () -> Void
 
+  private var theme: ResolvedTerminalTheme {
+    TerminalThemePreset.from(rawValue: terminalThemeRaw).resolve(for: colorScheme)
+  }
+
   var body: some View {
     NavigationStack {
       List {
         Section("分享内容") {
           payloadPreview
         }
+        .listRowBackground(theme.appSurface)
 
         Section {
           Button(action: onSelectGlobal) {
@@ -155,7 +162,7 @@ struct ShareDestinationSheet: View {
                 .font(.system(size: 15, weight: .semibold))
                 .foregroundStyle(.white)
                 .frame(width: 30, height: 30)
-                .background(Color.blue, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .background(theme.appAccent, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
               Text("Global 对话")
                 .font(.system(size: 15, weight: .semibold))
                 .foregroundStyle(.primary)
@@ -170,6 +177,7 @@ struct ShareDestinationSheet: View {
         } header: {
           Text("全局")
         }
+        .listRowBackground(theme.appSurface)
 
         Section {
           if isLoading && sessions.isEmpty {
@@ -189,7 +197,11 @@ struct ShareDestinationSheet: View {
                 onSelectSession(session)
               } label: {
                 HStack(spacing: 10) {
-                  AgentBrandIcon(session: session, statusDotColor: statusColor(session))
+                  AgentBrandIcon(
+                    session: session,
+                    statusDotColor: statusColor(session),
+                    ringBackground: theme.appSurface
+                  )
                   VStack(alignment: .leading, spacing: 2) {
                     HStack(spacing: 6) {
                       Text(session.primaryTitle)
@@ -219,10 +231,16 @@ struct ShareDestinationSheet: View {
         } header: {
           Text("发送到会话")
         }
+        .listRowBackground(theme.appSurface)
       }
       .listStyle(.insetGrouped)
+      .scrollContentBackground(.hidden)
+      .background(theme.appBackground)
       .navigationTitle("发送到")
       .navigationBarTitleDisplayMode(.inline)
+      .toolbarBackground(theme.appChrome, for: .navigationBar)
+      .toolbarBackground(.visible, for: .navigationBar)
+      .toolbarColorScheme(theme.colorScheme, for: .navigationBar)
       .toolbar {
         ToolbarItem(placement: .cancellationAction) {
           Button("取消", action: onCancel)

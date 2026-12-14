@@ -31,6 +31,7 @@ let package = Package(
             sources: [
                 "Models/SessionInfo.swift",
                 "Models/ThemePreference.swift",
+                "Models/TerminalTheme.swift",
                 "Models/BrainTimelineState.swift",
                 "Models/MarkdownBlocks.swift",
                 "Models/SelectedAssetStore.swift",

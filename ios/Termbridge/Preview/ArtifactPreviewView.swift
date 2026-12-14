@@ -10,6 +10,12 @@ struct ArtifactPreviewView: View {
   @State private var showRawSource = false
   @State private var showShareSheet = false
   @Environment(\.dismiss) private var dismiss
+  @Environment(\.colorScheme) private var colorScheme
+  @AppStorage(TerminalThemePreset.defaultsKey) private var terminalThemeRaw = TerminalThemePreset.auto.rawValue
+
+  private var theme: ResolvedTerminalTheme {
+    TerminalThemePreset.from(rawValue: terminalThemeRaw).resolve(for: colorScheme)
+  }
 
   init(settings: ConnectionSettings, sessionID: String, target: ArtifactTarget) {
     self.target = target
@@ -55,9 +61,12 @@ struct ArtifactPreviewView: View {
           loadedContent(file)
         }
       }
-      .background(Color(.systemBackground))
+      .background(theme.appBackground)
       .navigationTitle(target.fileName)
       .navigationBarTitleDisplayMode(.inline)
+      .toolbarBackground(theme.appChrome, for: .navigationBar)
+      .toolbarBackground(.visible, for: .navigationBar)
+      .toolbarColorScheme(theme.colorScheme, for: .navigationBar)
       .toolbar {
         ToolbarItem(placement: .cancellationAction) {
           Button("关闭") { dismiss() }

@@ -2,9 +2,11 @@ import SwiftUI
 
 struct ConnectionSettingsView: View {
   @Environment(\.dismiss) private var dismiss
+  @Environment(\.colorScheme) private var colorScheme
   @ObservedObject private var liveActivity = AgentLiveActivityManager.shared
   @AppStorage(SessionUIPreference.defaultsKey) private var sessionUI = SessionUIPreference.auto.rawValue
   @AppStorage(ThemePreference.defaultsKey) private var themePreference = ThemePreference.system.rawValue
+  @AppStorage(TerminalThemePreset.defaultsKey) private var terminalTheme = TerminalThemePreset.auto.rawValue
   @State private var profileID: UUID
   @State private var relayURL: String
   @State private var hostID: String
@@ -44,13 +46,26 @@ struct ConnectionSettingsView: View {
     self.onSave = onSave
   }
 
+  private var theme: ResolvedTerminalTheme {
+    TerminalThemePreset.from(rawValue: terminalTheme).resolve(for: colorScheme)
+  }
+
   var body: some View {
     NavigationStack {
       Form {
         Section {
-          Picker("外观", selection: $themePreference) {
-            ForEach(ThemePreference.allCases) { mode in
-              Text(mode.title).tag(mode.rawValue)
+          Picker(
+            "主题",
+            selection: Binding(
+              get: { terminalTheme },
+              set: { next in
+                terminalTheme = next
+                themePreference = ThemePreference.system.rawValue
+              }
+            )
+          ) {
+            ForEach(TerminalThemePreset.allCases) { preset in
+              Text(preset.title).tag(preset.rawValue)
             }
           }
           .accessibilityIdentifier("appearance-theme-preference")
@@ -84,6 +99,7 @@ struct ConnectionSettingsView: View {
         } header: { Text("界面") } footer: {
           Text("仅变化提醒（默认）：只在任务完成或需要审批时出现，2 分钟后自动收起，任务正常执行中不常驻、不费电。")
         }
+        .listRowBackground(theme.appSurface)
         .onAppear { liveActivity.refreshAuthorizationStatus() }
 
         if !profiles.isEmpty {
@@ -109,6 +125,7 @@ struct ConnectionSettingsView: View {
               }
             }
           }
+          .listRowBackground(theme.appSurface)
         }
 
         Section {
@@ -119,6 +136,7 @@ struct ConnectionSettingsView: View {
         } footer: {
           Text("配对码包含连接所需的信息。新增连接不会覆盖其他 Mac。")
         }
+        .listRowBackground(theme.appSurface)
 
         Section("Profile") {
           TextField("Mac name", text: $hostName)
@@ -132,6 +150,7 @@ struct ConnectionSettingsView: View {
           TextField("Host ID (optional while pairing)", text: $hostID)
             .textInputAutocapitalization(.never).autocorrectionDisabled()
         }
+        .listRowBackground(theme.appSurface)
 
         Section {
           SecureField("Shared secret", text: $secret)
@@ -145,17 +164,22 @@ struct ConnectionSettingsView: View {
         } header: { Text("Security") } footer: {
           Text("Secrets are stored per profile in this device’s Keychain.")
         }
+        .listRowBackground(theme.appSurface)
 
         if relayURL.lowercased().hasPrefix("ws://") {
           Section {
             Label("Plain ws:// exposes terminal traffic. Use it only on a trusted LAN.",
               systemImage: "exclamationmark.shield.fill").foregroundStyle(.orange)
           }
+          .listRowBackground(theme.appSurface)
         }
         if let error {
           Section { Label(error, systemImage: "exclamationmark.circle.fill").foregroundStyle(.red) }
+            .listRowBackground(theme.appSurface)
         }
       }
+      .scrollContentBackground(.hidden)
+      .background(theme.appBackground)
       .disabled(checking || pendingTrust != nil)
       .onDisappear { probeTask?.cancel() }
       .alert("确认内网 Mac 的证书", isPresented: Binding(get: { pendingTrust != nil }, set: { if !$0 { pendingTrust = nil } })) {
@@ -166,6 +190,9 @@ struct ConnectionSettingsView: View {
       }
       .navigationTitle("设置")
       .navigationBarTitleDisplayMode(.inline)
+      .toolbarBackground(theme.appChrome, for: .navigationBar)
+      .toolbarBackground(.visible, for: .navigationBar)
+      .toolbarColorScheme(theme.colorScheme, for: .navigationBar)
       .toolbar {
         if canCancel {
           ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
@@ -185,6 +212,8 @@ struct ConnectionSettingsView: View {
         }
       }
     }
+    .preferredColorScheme(TerminalThemePreset.from(rawValue: terminalTheme).preferredColorScheme)
+    .tint(TerminalThemePreset.from(rawValue: terminalTheme) == .auto ? Color(uiColor: .systemBlue) : TerminalThemePreset.from(rawValue: terminalTheme).accentColor)
   }
 
   private func select(_ profile: ConnectionSettings) {

@@ -9,9 +9,38 @@ final class AgentChatWebController: NSObject, WKScriptMessageHandler, WKNavigati
   var onReset: (() -> Void)?
   private weak var webView: WKWebView?
   private var ready = false
+  private var currentTheme: ResolvedTerminalTheme?
 
   func attach(_ webView: WKWebView) { self.webView = webView; ready = false }
   func detach() { webView = nil; ready = false; onReset?() }
+
+  func applyTheme(_ theme: ResolvedTerminalTheme) {
+    currentTheme = theme
+    DispatchQueue.main.async { [weak self] in
+      guard let self, let webView = self.webView else { return }
+      webView.backgroundColor = theme.uiAppBackgroundColor
+      webView.scrollView.backgroundColor = theme.uiAppBackgroundColor
+      if self.ready {
+        self.pushThemeCSSVariables()
+      }
+    }
+  }
+
+  private func pushThemeCSSVariables() {
+    guard ready, let webView, let theme = currentTheme,
+      let json = theme.agentChatCSSVariablesJSON()
+    else { return }
+    let mode = theme.isDark ? "dark" : "light"
+    webView.evaluateJavaScript(
+      """
+      (function(vars, mode){
+        var r = document.documentElement;
+        r.setAttribute('data-theme', mode);
+        Object.keys(vars).forEach(function(k){ r.style.setProperty(k, vars[k]); });
+      })(\(json), '\(mode)');
+      """
+    )
+  }
   func receive(_ fields: [String: Any]) {
     guard ready, JSONSerialization.isValidJSONObject(fields),
       let data = try? JSONSerialization.data(withJSONObject: fields),
@@ -23,7 +52,10 @@ final class AgentChatWebController: NSObject, WKScriptMessageHandler, WKNavigati
     guard message.name == "agentChat", message.frameInfo.isMainFrame,
       let body = message.body as? [String: Any] else { return }
     switch body["op"] as? String {
-    case "ready": ready = true; onReady?()
+    case "ready":
+      ready = true
+      pushThemeCSSVariables()
+      onReady?()
     case "earlier":
       if let generation = body["generation"] as? Int, let cursor = body["cursor"] as? Int,
         generation >= 0, cursor >= 0 { onEarlier?(generation, cursor) }
@@ -67,13 +99,7 @@ final class AgentChatWebController: NSObject, WKScriptMessageHandler, WKNavigati
 
 struct AgentChatWebView: UIViewRepresentable {
   let controller: AgentChatWebController
-  var isDark: Bool = true
-
-  private var surfaceUIColor: UIColor {
-    isDark
-      ? UIColor(red: 0x16 / 255.0, green: 0x16 / 255.0, blue: 0x18 / 255.0, alpha: 1)
-      : UIColor(red: 0xfb / 255.0, green: 0xfb / 255.0, blue: 0xfd / 255.0, alpha: 1)
-  }
+  let theme: ResolvedTerminalTheme
 
   func makeUIView(context: Context) -> WKWebView {
     let configuration = WKWebViewConfiguration()
@@ -81,23 +107,20 @@ struct AgentChatWebView: UIViewRepresentable {
     configuration.userContentController.add(controller, name: "agentChat")
     let view = WKWebView(frame: .zero, configuration: configuration)
     view.isOpaque = false
-    view.backgroundColor = surfaceUIColor
-    view.scrollView.backgroundColor = surfaceUIColor
+    view.backgroundColor = theme.uiAppBackgroundColor
+    view.scrollView.backgroundColor = theme.uiAppBackgroundColor
     view.scrollView.showsHorizontalScrollIndicator = false
     view.scrollView.keyboardDismissMode = .interactive
     view.navigationDelegate = controller
     controller.attach(view)
+    controller.applyTheme(theme)
     if let url = Bundle.main.url(forResource: "index", withExtension: "html", subdirectory: "AgentChat") {
       view.loadFileURL(url, allowingReadAccessTo: url.deletingLastPathComponent())
     } else { controller.onFailure?("安装包缺少对话资源，请更新 App") }
     return view
   }
   func updateUIView(_ uiView: WKWebView, context: Context) {
-    let bg = surfaceUIColor
-    if uiView.backgroundColor != bg {
-      uiView.backgroundColor = bg
-      uiView.scrollView.backgroundColor = bg
-    }
+    controller.applyTheme(theme)
   }
   static func dismantleUIView(_ uiView: WKWebView, coordinator: Void) {
     (uiView.navigationDelegate as? AgentChatWebController)?.detach()

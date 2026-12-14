@@ -4,6 +4,9 @@ import UIKit
 import UniformTypeIdentifiers
 
 struct GlobalConversationView: View {
+  @Environment(\.colorScheme) private var colorScheme
+  @AppStorage(TerminalThemePreset.defaultsKey) private var terminalThemeRaw = TerminalThemePreset.auto.rawValue
+  @AppStorage(ThemePreference.defaultsKey) private var themePreferenceRaw = ThemePreference.system.rawValue
   @StateObject private var model = GlobalConversationViewModel()
   @State private var showClearConfirmation = false
   @State private var showCancelConfirmation = false
@@ -21,110 +24,148 @@ struct GlobalConversationView: View {
   var phoneActions: IOSPhoneActionCenter? = nil
   let openSession: (String, String, String) -> Void
 
-  var body: some View {
+  private var theme: ResolvedTerminalTheme {
+    TerminalThemePreset.from(rawValue: terminalThemeRaw).resolve(for: colorScheme)
+  }
+
+  private var themeMenu: some View {
+    let activePreset = TerminalThemePreset.from(rawValue: terminalThemeRaw)
+    return Menu("主题（\(activePreset.title)）", systemImage: "paintpalette") {
+      ForEach(TerminalThemePreset.allCases) { preset in
+        Button {
+          terminalThemeRaw = preset.rawValue
+          themePreferenceRaw = ThemePreference.system.rawValue
+        } label: {
+          if activePreset == preset {
+            Label(preset.title, systemImage: "checkmark")
+          } else {
+            Text(preset.title)
+          }
+        }
+      }
+    }
+  }
+
+  private var mainContent: some View {
     VStack(spacing: 0) {
       connectionBar
       if model.call.isActive && !showCallSheet {
         activeCallBar
       }
-      ScrollViewReader { proxy in
-        ScrollView {
-          LazyVStack(spacing: 12) {
-            if model.timelineItems.isEmpty && !model.isLoading {
-              ContentUnavailableView(
-                "开始 Global 对话",
-                systemImage: "sparkles",
-                description: nil
-              )
-              .padding(.top, 84)
-            }
-            ForEach(model.timelineItems) { item in
-              timelineRow(for: item)
-                .id(item.stableID)
-            }
-          }
-          .padding(.horizontal, 16)
-          .padding(.vertical, 14)
-        }
-        .scrollDismissesKeyboard(.interactively)
-        .onChange(of: model.timelineItems.last?.stableID) { _, nextID in
-          let shouldScroll = BrainTimelineState.shouldFollowLatestTimelineItem(
-            firstRender: !hasRenderedOnce,
-            wasAtBottom: true,
-            previousLastID: lastTimelineID,
-            nextLastID: nextID
-          )
-          hasRenderedOnce = true
-          lastTimelineID = nextID
-          if shouldScroll, let nextID {
-            withAnimation(.easeOut(duration: 0.18)) {
-              proxy.scrollTo(nextID, anchor: .bottom)
-            }
-          }
-        }
-        .onChange(of: model.messages.last?.text.count ?? 0) { _, _ in
-          if let lastID = model.timelineItems.last?.stableID {
-            proxy.scrollTo(lastID, anchor: .bottom)
-          }
-        }
-      }
+      timelineScrollView
       attachmentStrip
       composer
     }
-    .background(Color(.systemGroupedBackground))
-    .navigationTitle("Global")
-    .navigationBarTitleDisplayMode(.inline)
-    .toolbar {
-      ToolbarItemGroup(placement: .topBarTrailing) {
-        Button {
-          model.prepareForVoiceCall()
-          showCallSheet = true
-        } label: {
-          Image(systemName: model.call.isActive ? "waveform.circle.fill" : "phone.fill")
-            .foregroundStyle(model.call.isActive ? Color.blue : Color.primary)
-        }
-        .accessibilityLabel("Global 语音通话")
-        .accessibilityIdentifier("global-open-call")
-        Button("新对话", systemImage: "plus", action: model.newConversation)
-          .disabled(!model.isConnected || model.isGenerating)
-        Menu("历史", systemImage: "clock.arrow.circlepath") {
-          if model.history.isEmpty {
-            Text("暂无历史对话")
-          } else {
-            ForEach(model.history) { conversation in
-              Button {
-                model.restoreHistory(conversation)
-              } label: {
-                Text(conversation.title)
-                Text(conversation.updatedAt, style: .relative)
-              }
-            }
+    .background(theme.appBackground)
+  }
+
+  private var timelineScrollView: some View {
+    ScrollViewReader { proxy in
+      ScrollView {
+        LazyVStack(spacing: 12) {
+          if model.timelineItems.isEmpty && !model.isLoading {
+            ContentUnavailableView(
+              "开始 Global 对话",
+              systemImage: "sparkles",
+              description: nil
+            )
+            .padding(.top, 84)
+          }
+          ForEach(model.timelineItems) { item in
+            timelineRow(for: item)
+              .id(item.stableID)
           }
         }
-        Menu("更多", systemImage: "ellipsis.circle") {
-          if model.supportsSilentWorkflow {
-            Picker("执行档位", selection: $model.modelTier) {
-              Text("标准思考").tag(BrainModelTier.advanced)
-              Text("深度分析").tag(BrainModelTier.deep)
-            }
-            Divider()
+        .padding(.horizontal, 16)
+        .padding(.vertical, 14)
+      }
+      .scrollDismissesKeyboard(.interactively)
+      .onChange(of: model.timelineItems.last?.stableID) { _, nextID in
+        let shouldScroll = BrainTimelineState.shouldFollowLatestTimelineItem(
+          firstRender: !hasRenderedOnce,
+          wasAtBottom: true,
+          previousLastID: lastTimelineID,
+          nextLastID: nextID
+        )
+        hasRenderedOnce = true
+        lastTimelineID = nextID
+        if shouldScroll, let nextID {
+          withAnimation(.easeOut(duration: 0.18)) {
+            proxy.scrollTo(nextID, anchor: .bottom)
           }
-          if !model.toolCatalog.isEmpty {
-            Menu("可用工具 (\(model.toolCatalog.count))") {
-              ForEach(model.toolCatalog) { tool in
-                Text("\(tool.label) · \(tool.category)")
-              }
-            }
-            Divider()
-          }
-          Button("刷新", systemImage: "arrow.clockwise", action: model.refresh)
-          Button("清空全部历史", systemImage: "trash", role: .destructive) {
-            showClearConfirmation = true
-          }
-          .disabled(model.isGenerating)
+        }
+      }
+      .onChange(of: model.messages.last?.text.count ?? 0) { _, _ in
+        if let lastID = model.timelineItems.last?.stableID {
+          proxy.scrollTo(lastID, anchor: .bottom)
         }
       }
     }
+  }
+
+  @ToolbarContentBuilder
+  private var toolbarItems: some ToolbarContent {
+    ToolbarItemGroup(placement: .topBarTrailing) {
+      Button {
+        model.prepareForVoiceCall()
+        showCallSheet = true
+      } label: {
+        Image(systemName: model.call.isActive ? "waveform.circle.fill" : "phone.fill")
+          .foregroundStyle(model.call.isActive ? theme.appAccent : Color.primary)
+      }
+      .accessibilityLabel("Global 语音通话")
+      .accessibilityIdentifier("global-open-call")
+      Button("新对话", systemImage: "plus", action: model.newConversation)
+        .disabled(!model.isConnected || model.isGenerating)
+      Menu("历史", systemImage: "clock.arrow.circlepath") {
+        if model.history.isEmpty {
+          Text("暂无历史对话")
+        } else {
+          ForEach(model.history) { conversation in
+            Button {
+              model.restoreHistory(conversation)
+            } label: {
+              Text(conversation.title)
+              Text(conversation.updatedAt, style: .relative)
+            }
+          }
+        }
+      }
+      Menu("更多", systemImage: "ellipsis.circle") {
+        if model.supportsSilentWorkflow {
+          Picker("执行档位", selection: $model.modelTier) {
+            Text("标准思考").tag(BrainModelTier.advanced)
+            Text("深度分析").tag(BrainModelTier.deep)
+          }
+          Divider()
+        }
+        if !model.toolCatalog.isEmpty {
+          Menu("可用工具 (\(model.toolCatalog.count))") {
+            ForEach(model.toolCatalog) { tool in
+              Text("\(tool.label) · \(tool.category)")
+            }
+          }
+          Divider()
+        }
+        themeMenu
+        Divider()
+        Button("刷新", systemImage: "arrow.clockwise", action: model.refresh)
+        Button("清空全部历史", systemImage: "trash", role: .destructive) {
+          showClearConfirmation = true
+        }
+        .disabled(model.isGenerating)
+      }
+    }
+  }
+
+  var body: some View {
+    mainContent
+      .navigationTitle("Global")
+      .navigationBarTitleDisplayMode(.inline)
+      .toolbarBackground(theme.appChrome, for: .navigationBar)
+      .toolbarBackground(.visible, for: .navigationBar)
+      .toolbarColorScheme(theme.colorScheme, for: .navigationBar)
+      .toolbar { toolbarItems }
     .photosPicker(
       isPresented: $showPhotosPicker,
       selection: $selectedPhotos,
@@ -239,9 +280,13 @@ struct GlobalConversationView: View {
   private func timelineRow(for item: BrainTimelineItem) -> some View {
     switch item {
     case .message(let message):
-      BrainMessageBubble(message: message)
+      BrainMessageBubble(
+        message: message,
+        assistantSurface: theme.appSurface,
+        userSurface: theme.appAccent.opacity(theme.isDark ? 0.22 : 0.14)
+      )
     case .task(let task):
-      BrainTaskCard(task: task) {
+      BrainTaskCard(task: task, surfaceColor: theme.appSurface) {
         if let sessionID = task.sessionID {
           openSession(sessionID, task.agent, "pty")
         }
@@ -250,6 +295,7 @@ struct GlobalConversationView: View {
       let cardKey = String(result.id.split(separator: "..", maxSplits: 1).first ?? Substring(result.id))
       BrainToolResultCard(
         result: result,
+        surfaceColor: theme.appSurface,
         isExpanded: expandedToolCards.contains(cardKey),
         toggleExpand: {
           if expandedToolCards.contains(cardKey) {
@@ -265,7 +311,7 @@ struct GlobalConversationView: View {
         }
       )
     case .deliverable(let deliverable):
-      BrainDeliverableCard(deliverable: deliverable) {
+      BrainDeliverableCard(deliverable: deliverable, surfaceColor: theme.appSurface) {
         if let path = deliverable.path, let target = ArtifactTarget.parse(path) {
           previewRequest = ArtifactPreviewRequest(
             sessionID: deliverable.sessionID ?? SessionFileChunk.globalSessionID,
@@ -277,6 +323,7 @@ struct GlobalConversationView: View {
       let isExpanded = trace.isActive || expandedExecutions.contains(trace.forkID)
       ExecutionForkCard(
         trace: trace,
+        surfaceColor: theme.appSurface,
         isExpanded: isExpanded,
         toggleExpand: {
           if expandedExecutions.contains(trace.forkID) {
@@ -333,13 +380,13 @@ struct GlobalConversationView: View {
     }
     .padding(.horizontal, 14)
     .padding(.vertical, 8)
-    .background(Color.blue.opacity(0.08))
+    .background(theme.appAccent.opacity(theme.isDark ? 0.14 : 0.09))
   }
 
   private var connectionBar: some View {
     HStack(spacing: 8) {
       Circle()
-        .fill(model.isConnected ? Color.blue : Color.secondary)
+        .fill(model.isConnected ? theme.appAccent : Color.secondary)
         .frame(width: 7, height: 7)
       Text(model.connectionLabel)
         .font(.caption.weight(.medium))
@@ -352,7 +399,10 @@ struct GlobalConversationView: View {
     .foregroundStyle(.secondary)
     .padding(.horizontal, 16)
     .padding(.vertical, 6)
-    .background(.bar)
+    .background(theme.appChrome)
+    .overlay(alignment: .bottom) {
+      Rectangle().fill(theme.appDivider).frame(height: 0.5)
+    }
   }
 
   @ViewBuilder
@@ -424,7 +474,7 @@ struct GlobalConversationView: View {
         .padding(.horizontal, 16)
         .padding(.bottom, 6)
       }
-      .background(.bar)
+      .background(theme.appChrome)
     }
   }
 
@@ -475,8 +525,12 @@ struct GlobalConversationView: View {
         .padding(.horizontal, 12)
         .padding(.vertical, 10)
         .background(
-          Color(.secondarySystemGroupedBackground),
+          theme.composerFill,
           in: RoundedRectangle(cornerRadius: 14, style: .continuous)
+        )
+        .overlay(
+          RoundedRectangle(cornerRadius: 14, style: .continuous)
+            .stroke(theme.composerBorder, lineWidth: 0.5)
         )
 
         if model.activeCancellableRequestID != nil {
@@ -503,12 +557,17 @@ struct GlobalConversationView: View {
     }
     .padding(.horizontal, 14)
     .padding(.vertical, 10)
-    .background(.bar)
+    .background(theme.appChrome)
+    .overlay(alignment: .top) {
+      Rectangle().fill(theme.appDivider).frame(height: 0.5)
+    }
   }
 }
 
 private struct BrainMessageBubble: View {
   let message: BrainMessageInfo
+  var assistantSurface: Color = Color(.secondarySystemGroupedBackground)
+  var userSurface: Color = Color.accentColor.opacity(0.18)
 
   private var isUser: Bool { message.role == "user" }
   private var isStreaming: Bool { message.voiceStatus == "streaming" }
@@ -537,7 +596,7 @@ private struct BrainMessageBubble: View {
       .padding(.horizontal, 14)
       .padding(.vertical, 11)
       .background(
-        isUser ? Color.accentColor.opacity(0.18) : Color(.secondarySystemGroupedBackground),
+        isUser ? userSurface : assistantSurface,
         in: RoundedRectangle(cornerRadius: 16, style: .continuous)
       )
       if !isUser { Spacer(minLength: 32) }
@@ -629,7 +688,7 @@ private struct MarkdownCodeBlockView: View {
     }
     .padding(10)
     .background(
-      Color(.tertiarySystemGroupedBackground),
+      Color.primary.opacity(0.055),
       in: RoundedRectangle(cornerRadius: 10, style: .continuous)
     )
   }
@@ -646,6 +705,7 @@ private struct TappableCardButtonStyle: ButtonStyle {
 
 private struct BrainToolResultCard: View {
   let result: BrainToolResultInfo
+  var surfaceColor: Color = Color(.secondarySystemGroupedBackground)
   let isExpanded: Bool
   let toggleExpand: () -> Void
   let openItem: (VoiceToolViewItemInfo) -> Void
@@ -667,7 +727,7 @@ private struct BrainToolResultCard: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(12)
         .background(
-          Color(.secondarySystemGroupedBackground),
+          surfaceColor,
           in: RoundedRectangle(cornerRadius: 14, style: .continuous)
         )
         .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
@@ -717,7 +777,7 @@ private struct BrainToolResultCard: View {
       }
       .padding(12)
       .background(
-        Color(.secondarySystemGroupedBackground),
+        surfaceColor,
         in: RoundedRectangle(cornerRadius: 14, style: .continuous)
       )
     }
@@ -798,6 +858,7 @@ private struct BrainToolResultCard: View {
 
 private struct ExecutionForkCard: View {
   let trace: BrainExecutionTrace
+  var surfaceColor: Color = Color(.secondarySystemGroupedBackground)
   let isExpanded: Bool
   let toggleExpand: () -> Void
 
@@ -859,7 +920,7 @@ private struct ExecutionForkCard: View {
     }
     .padding(12)
     .background(
-      Color(.secondarySystemGroupedBackground),
+      surfaceColor,
       in: RoundedRectangle(cornerRadius: 14, style: .continuous)
     )
   }
@@ -872,6 +933,7 @@ private struct ExecutionForkCard: View {
 
 private struct BrainTaskCard: View {
   let task: BrainTaskInfo
+  var surfaceColor: Color = Color(.secondarySystemGroupedBackground)
   let open: () -> Void
 
   var body: some View {
@@ -900,7 +962,7 @@ private struct BrainTaskCard: View {
       .frame(maxWidth: .infinity, alignment: .leading)
       .padding(12)
       .background(
-        Color(.secondarySystemGroupedBackground),
+        surfaceColor,
         in: RoundedRectangle(cornerRadius: 14, style: .continuous)
       )
       .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
@@ -939,6 +1001,7 @@ private struct BrainTaskCard: View {
 
 private struct BrainDeliverableCard: View {
   let deliverable: BrainDeliverableInfo
+  var surfaceColor: Color = Color(.secondarySystemGroupedBackground)
   let openPath: () -> Void
 
   var body: some View {
@@ -976,7 +1039,7 @@ private struct BrainDeliverableCard: View {
     .frame(maxWidth: .infinity, alignment: .leading)
     .padding(12)
     .background(
-      Color(.secondarySystemGroupedBackground),
+      surfaceColor,
       in: RoundedRectangle(cornerRadius: 14, style: .continuous)
     )
     .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))

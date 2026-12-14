@@ -5,11 +5,17 @@
     <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover" />
     <link rel="stylesheet" href="terminal.css" />
     <style>
-      html, body, #terminal { width: 100%; height: 100%; margin: 0; overflow: hidden; background: #0d100e; }
+      :root {
+        --tb-bg: #1e222a;
+        --tb-fg: #e8edf5;
+        --tb-scrollbar: #525c6e;
+        --tb-selection: rgba(110, 180, 255, 0.30);
+      }
+      html, body, #terminal { width: 100%; height: 100%; margin: 0; overflow: hidden; background: var(--tb-bg); }
       #terminal { position: relative; box-sizing: border-box; padding: 12px 10px 10px; touch-action: none; }
       .xterm, .xterm-screen, .xterm-screen canvas { touch-action: none; }
       .xterm { height: 100%; }
-      .xterm .xterm-viewport { scrollbar-width: thin; scrollbar-color: #3c473f transparent; }
+      .xterm .xterm-viewport { background-color: var(--tb-bg) !important; scrollbar-width: thin; scrollbar-color: var(--tb-scrollbar) transparent; }
       #mobile-transcript {
         position: absolute;
         inset: 0;
@@ -20,13 +26,14 @@
         overscroll-behavior-y: contain;
         overflow-anchor: none;
         padding: 14px 12px 26px;
-        background: #0d100e;
-        color: #e3ebe1;
+        background: var(--tb-bg);
+        color: var(--tb-fg);
         font: 400 14px/1.45 'Roboto Mono', 'Noto Sans Mono CJK SC', monospace;
         overflow-wrap: anywhere;
         touch-action: pan-y;
         -webkit-overflow-scrolling: touch;
       }
+      #mobile-transcript ::selection { background: var(--tb-selection); }
       #mobile-transcript .transcript-line { min-height: 1.45em; white-space: pre-wrap; }
       #mobile-transcript a { color: inherit; text-decoration: underline; text-underline-offset: 0.12em; }
       #terminal.mobile-reading .xterm { visibility: hidden; pointer-events: none; }
