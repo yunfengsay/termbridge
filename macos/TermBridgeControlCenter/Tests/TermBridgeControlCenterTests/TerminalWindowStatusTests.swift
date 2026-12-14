@@ -82,7 +82,16 @@ final class TerminalWindowStatusTests: XCTestCase {
         try await capture(controller, "terminal-connected")
         controller.attachments.add([.clipboard(try TerminalAttachmentTests.picture(type: .tiff))])
         try await until { controller.attachments.references != nil }
-        try await capture(controller, "terminal-attachments")
+        controller.attachments.draft = "中文输入与深浅色主题对比验证"
+        controller.session.attachmentComposer.sync(controller.attachments.draft)
+        try await capture(controller, "terminal-attachments-light")
+        let previousSettings = MacTerminalAppearanceSettings.load()
+        defer { MacTerminalAppearanceSettings.save(previousSettings) }
+        MacTerminalAppearanceSettings.save(MacTerminalAppearanceSettings(preset: .mistDark, translucent: true, opacity: MacTerminalOpacityLevel.balanced.rawValue))
+        try await until { controller.session.prefersDarkChrome }
+        try await capture(controller, "terminal-attachments-dark")
+        MacTerminalAppearanceSettings.save(previousSettings)
+        try await until { !controller.session.prefersDarkChrome }
         controller.window?.setContentSize(NSSize(width: 600, height: 360))
         try await capture(controller, "terminal-compact")
     }

@@ -109,6 +109,9 @@ struct MacTerminalAppearanceSettings: Equatable {
                 caretColor: NSColor(srgbRed: 0.114, green: 0.420, blue: 0.878, alpha: 1.0),
                 footerTint: NSColor(srgbRed: 0.955, green: 0.963, blue: 0.978, alpha: translucent ? 0.62 : 1.0),
                 dividerColor: NSColor.black.withAlphaComponent(0.08),
+                composerFill: NSColor(srgbRed: 1.0, green: 1.0, blue: 1.0, alpha: translucent ? 0.86 : 0.98),
+                composerBorder: NSColor.black.withAlphaComponent(0.13),
+                composerPlaceholder: NSColor(srgbRed: 0.110, green: 0.129, blue: 0.169, alpha: 0.45),
                 ansi16: Self.lightAnsiPalette
             )
         case .paperWarm:
@@ -125,6 +128,9 @@ struct MacTerminalAppearanceSettings: Equatable {
                 caretColor: NSColor(srgbRed: 0.660, green: 0.340, blue: 0.120, alpha: 1.0),
                 footerTint: NSColor(srgbRed: 0.945, green: 0.927, blue: 0.892, alpha: translucent ? 0.68 : 1.0),
                 dividerColor: NSColor(srgbRed: 0.25, green: 0.20, blue: 0.14, alpha: 0.10),
+                composerFill: NSColor(srgbRed: 0.992, green: 0.984, blue: 0.966, alpha: translucent ? 0.82 : 0.98),
+                composerBorder: NSColor(srgbRed: 0.25, green: 0.20, blue: 0.14, alpha: 0.14),
+                composerPlaceholder: NSColor(srgbRed: 0.145, green: 0.128, blue: 0.110, alpha: 0.46),
                 ansi16: Self.lightAnsiPalette
             )
         case .mistDark:
@@ -141,6 +147,9 @@ struct MacTerminalAppearanceSettings: Equatable {
                 caretColor: NSColor(srgbRed: 0.431, green: 0.706, blue: 1.000, alpha: 1.0),
                 footerTint: NSColor(srgbRed: 0.135, green: 0.150, blue: 0.185, alpha: translucent ? 0.62 : 1.0),
                 dividerColor: NSColor.white.withAlphaComponent(0.09),
+                composerFill: NSColor(srgbRed: 0.068, green: 0.080, blue: 0.104, alpha: translucent ? 0.72 : 0.95),
+                composerBorder: NSColor.white.withAlphaComponent(0.16),
+                composerPlaceholder: NSColor(srgbRed: 0.910, green: 0.929, blue: 0.960, alpha: 0.44),
                 ansi16: Self.darkAnsiPalette
             )
         case .obsidian:
@@ -157,6 +166,9 @@ struct MacTerminalAppearanceSettings: Equatable {
                 caretColor: NSColor.systemGreen,
                 footerTint: NSColor(srgbRed: 0.095, green: 0.102, blue: 0.120, alpha: translucent ? 0.70 : 1.0),
                 dividerColor: NSColor.white.withAlphaComponent(0.08),
+                composerFill: NSColor(srgbRed: 0.110, green: 0.118, blue: 0.142, alpha: translucent ? 0.78 : 0.96),
+                composerBorder: NSColor.white.withAlphaComponent(0.14),
+                composerPlaceholder: NSColor(srgbRed: 0.895, green: 0.914, blue: 0.945, alpha: 0.44),
                 ansi16: Self.darkAnsiPalette
             )
         }
@@ -223,6 +235,9 @@ struct ResolvedMacTerminalTheme {
     let caretColor: NSColor
     let footerTint: NSColor
     let dividerColor: NSColor
+    let composerFill: NSColor
+    let composerBorder: NSColor
+    let composerPlaceholder: NSColor
     let ansi16: [SwiftTerm.Color]
 
     var effectiveBackgroundColor: NSColor {

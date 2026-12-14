@@ -268,7 +268,7 @@ process.once('exit', () => {
 function configInfo() {
   return encodeControl({
     t: 'config_info' as const,
-    version: typeof __TB_VERSION__ === 'string' ? __TB_VERSION__ : '0.1.38-dev',
+    version: typeof __TB_VERSION__ === 'string' ? __TB_VERSION__ : '0.1.39-dev',
     automation: true,
     proxyTunnel: config.proxyTunnel ?? 'full',
     hostId: HOST_ID,

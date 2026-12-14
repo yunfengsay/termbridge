@@ -123,6 +123,13 @@ final class MacFindBarView: NSView, NSTextFieldDelegate {
 
     required init?(coder: NSCoder) { nil }
 
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            background.layer?.borderColor = NSColor.separatorColor.withAlphaComponent(0.6).cgColor
+        }
+    }
+
     private func configureIconButton(_ button: NSButton, symbol: String, tooltip: String, action: Selector) {
         button.image = NSImage(systemSymbolName: symbol, accessibilityDescription: tooltip)
         button.bezelStyle = .texturedRounded

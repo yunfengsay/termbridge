@@ -124,6 +124,9 @@ final class TerminalSessionController: NSObject, @preconcurrency LocalProcessTer
         }
         terminal.receivedLocalOutput = { [weak self] in self?.didReceiveScreen() }
         connectionStatus.onRetry = { [weak self] in self?.reconnectClient() }
+        connectionStatus.onVisibilityChange = { [weak self] visible in
+            self?.terminalViewport.alphaValue = visible ? 0 : 1
+        }
         terminal.processDelegate = self
         if connection != nil { terminal.terminalDelegate = self }
         terminal.font = .monospacedSystemFont(ofSize: 14, weight: .regular)
@@ -343,6 +346,8 @@ final class TerminalSessionController: NSObject, @preconcurrency LocalProcessTer
         terminal.appearance = theme.surfaceAppearance
         terminalContainer.appearance = theme.surfaceAppearance
         attachmentBarView?.appearance = theme.surfaceAppearance
+        attachmentComposer.applyTheme(theme)
+        connectionStatus.applyTheme(theme)
         if !showingChat {
             findBar.appearance = theme.surfaceAppearance
         }

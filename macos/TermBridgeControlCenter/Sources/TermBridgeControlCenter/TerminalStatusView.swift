@@ -9,6 +9,11 @@ final class TerminalStatusView: NSView {
     private let spinner = NSProgressIndicator()
     private let retry = NSButton(title: "重新连接", target: nil, action: nil)
     var onRetry: (() -> Void)?
+    var onVisibilityChange: ((Bool) -> Void)?
+
+    override var isHidden: Bool {
+        didSet { onVisibilityChange?(!isHidden) }
+    }
 
     override init(frame: NSRect) {
         super.init(frame: frame)
@@ -48,5 +53,15 @@ final class TerminalStatusView: NSView {
         if waiting { spinner.startAnimation(nil) } else { spinner.stopAnimation(nil) }
         isHidden = false
     }
+
+    func applyTheme(_ theme: ResolvedMacTerminalTheme) {
+        appearance = theme.surfaceAppearance
+        layer?.backgroundColor = theme.isTranslucent ? NSColor.clear.cgColor : theme.backgroundBase.cgColor
+        title.textColor = theme.foregroundColor
+        let muted = theme.foregroundColor.withAlphaComponent(0.66)
+        detail.textColor = muted
+        icon.contentTintColor = muted
+    }
+
     @objc private func reconnect() { onRetry?() }
 }

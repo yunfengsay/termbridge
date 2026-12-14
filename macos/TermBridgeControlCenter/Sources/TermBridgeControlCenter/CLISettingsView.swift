@@ -119,6 +119,7 @@ final class MacCLIInstaller: ObservableObject {
 struct CLISettingsView: View {
     @ObservedObject var installer: MacCLIInstaller
     @ObservedObject var model: ControlCenterModel
+    @ObservedObject var updater: MacAppUpdater = .shared
     @State private var message: String?
     @State private var pairingCode: String?
     @State private var showPairing = false
@@ -155,14 +156,26 @@ struct CLISettingsView: View {
                     Spacer(minLength: 12)
                     HStack(spacing: 8) {
                         if installer.embeddedVersion != nil {
-                            Button(installer.commandExported ? "修复命令行入口" : "添加到命令行") { installer.exportCommand() }
-                                .buttonStyle(.borderedProminent)
-                                .accessibilityIdentifier("export-bundled-cli")
                             if installer.commandExported {
-                                Button("移除命令行入口") { installer.removeCommand() }
+                                Button("检查更新") { updater.check() }
+                                    .buttonStyle(.borderedProminent)
+                                    .disabled(!updater.canCheck)
+                                    .help("检查 App 与内置 CLI 更新")
+                                    .accessibilityIdentifier("check-cli-update")
+                                Button("修复入口") { installer.exportCommand() }
+                                    .accessibilityIdentifier("export-bundled-cli")
+                                Button("移除入口") { installer.removeCommand() }
+                            } else {
+                                Button("添加到命令行") { installer.exportCommand() }
+                                    .buttonStyle(.borderedProminent)
+                                    .accessibilityIdentifier("export-bundled-cli")
+                                Button("检查更新") { updater.check() }
+                                    .disabled(!updater.canCheck)
+                                    .help("检查 App 与内置 CLI 更新")
+                                    .accessibilityIdentifier("check-cli-update")
                             }
                         } else {
-                            Button("安装独立 CLI") { installer.install(force: true) }
+                            Button(installer.available != nil ? "更新独立 CLI" : "安装独立 CLI") { installer.install(force: true) }
                                 .buttonStyle(.borderedProminent)
                                 .accessibilityIdentifier("install-cli")
                         }
@@ -179,7 +192,13 @@ struct CLISettingsView: View {
                         subtitle: cli.path,
                         icon: "chevron.right.square"
                     ) {
-                        SettingsStatusLabel(text: cli.version, tone: .positive)
+                        HStack(spacing: 8) {
+                            if !installer.commandExported && installer.embeddedVersion == nil {
+                                Button("更新") { installer.install(force: true) }
+                                    .disabled(installer.busy)
+                            }
+                            SettingsStatusLabel(text: cli.version, tone: .positive)
+                        }
                     }
                 }
 

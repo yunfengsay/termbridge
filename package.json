@@ -1,6 +1,6 @@
 {
   "name": "agent-termbridge",
-  "version": "0.1.38",
+  "version": "0.1.39",
   "description": "Cross-machine terminal-agent bridge \u2014 run Claude Code / Codex on one machine and drive it from anywhere through your own relay (node-pty + WebSocket, optional password + self-signed wss).",
   "type": "module",
   "bin": {

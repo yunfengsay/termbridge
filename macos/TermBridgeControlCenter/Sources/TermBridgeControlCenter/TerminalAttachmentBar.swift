@@ -57,16 +57,24 @@ struct TerminalAttachmentBar: View {
 final class TerminalAttachmentComposer: NSView, NSTextViewDelegate {
     let input = MacChatTextView()
     var onChange: (() -> Void)?
+    private let inputContainer = NSView()
+    private let scroll = NSScrollView()
     private let placeholder = NSTextField(labelWithString: "添加说明… 上传时也可输入")
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
-        let scroll = NSScrollView()
+        // Own rounded translucent capsule layer on a plain NSView because NSScrollView clears
+        // its own backing layer background whenever `drawsBackground == false`.
+        inputContainer.wantsLayer = true
+        inputContainer.layer?.cornerRadius = 8
+        inputContainer.layer?.masksToBounds = true
+        inputContainer.layer?.borderWidth = 1
         scroll.drawsBackground = false; scroll.hasVerticalScroller = true
         input.isRichText = false; input.isAutomaticQuoteSubstitutionEnabled = false
         input.isAutomaticDashSubstitutionEnabled = false; input.isAutomaticTextReplacementEnabled = false
         input.font = .systemFont(ofSize: 13); input.textColor = .labelColor
-        input.backgroundColor = NSColor.controlBackgroundColor.withAlphaComponent(0.72)
+        input.drawsBackground = false
+        input.backgroundColor = .clear
         input.insertionPointColor = .labelColor
         input.textContainerInset = NSSize(width: 8, height: 7)
         input.isVerticallyResizable = true; input.isHorizontallyResizable = false
@@ -76,16 +84,46 @@ final class TerminalAttachmentComposer: NSView, NSTextViewDelegate {
         input.setAccessibilityLabel("图片说明，上传时也可输入")
         scroll.documentView = input
         placeholder.textColor = .placeholderTextColor; placeholder.font = .systemFont(ofSize: 13)
-        for v in [scroll, placeholder] { v.translatesAutoresizingMaskIntoConstraints = false; addSubview(v) }
+        inputContainer.translatesAutoresizingMaskIntoConstraints = false
+        scroll.translatesAutoresizingMaskIntoConstraints = false
+        placeholder.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(inputContainer)
+        inputContainer.addSubview(scroll)
+        inputContainer.addSubview(placeholder)
         NSLayoutConstraint.activate([
-            scroll.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 12),
-            scroll.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -12),
-            scroll.topAnchor.constraint(equalTo: topAnchor), scroll.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -8),
-            placeholder.leadingAnchor.constraint(equalTo: scroll.leadingAnchor, constant: 13),
-            placeholder.topAnchor.constraint(equalTo: scroll.topAnchor, constant: 7),
+            inputContainer.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 12),
+            inputContainer.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -12),
+            inputContainer.topAnchor.constraint(equalTo: topAnchor),
+            inputContainer.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -8),
+            scroll.leadingAnchor.constraint(equalTo: inputContainer.leadingAnchor),
+            scroll.trailingAnchor.constraint(equalTo: inputContainer.trailingAnchor),
+            scroll.topAnchor.constraint(equalTo: inputContainer.topAnchor),
+            scroll.bottomAnchor.constraint(equalTo: inputContainer.bottomAnchor),
+            placeholder.leadingAnchor.constraint(equalTo: inputContainer.leadingAnchor, constant: 13),
+            placeholder.topAnchor.constraint(equalTo: inputContainer.topAnchor, constant: 7),
         ])
+        applyTheme(MacTerminalAppearanceSettings.load().resolved(for: NSApp?.effectiveAppearance))
     }
     required init?(coder: NSCoder) { nil }
+
+    func applyTheme(_ theme: ResolvedMacTerminalTheme) {
+        appearance = theme.surfaceAppearance
+        inputContainer.appearance = theme.surfaceAppearance
+        scroll.appearance = theme.surfaceAppearance
+        input.appearance = theme.surfaceAppearance
+        inputContainer.layer?.backgroundColor = theme.composerFill.cgColor
+        inputContainer.layer?.borderColor = theme.composerBorder.cgColor
+        input.textColor = theme.foregroundColor
+        input.insertionPointColor = theme.caretColor
+        var typing = input.typingAttributes
+        typing[.foregroundColor] = theme.foregroundColor
+        typing[.font] = NSFont.systemFont(ofSize: 13)
+        input.typingAttributes = typing
+        if let storage = input.textStorage, storage.length > 0 {
+            storage.addAttribute(.foregroundColor, value: theme.foregroundColor, range: NSRange(location: 0, length: storage.length))
+        }
+        placeholder.textColor = theme.composerPlaceholder
+    }
     func textDidChange(_ notification: Notification) {
         placeholder.isHidden = !input.string.isEmpty
         onChange?()
