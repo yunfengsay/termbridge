@@ -7,6 +7,8 @@ struct SessionListView: View {
   @State private var sidebarItem: SidebarItem?
   @State private var terminalPath = NavigationPath()
   @State private var suppressNextSidebarClear = false
+  @State private var hasAppeared = false
+  @State private var navigationGeneration = 0
   @State private var showSettings = !SettingsStore.isConfigured
   @State private var showNewSession = false
   @State private var showDesktop = false
@@ -112,19 +114,20 @@ struct SessionListView: View {
       Text(routeError ?? "Unknown route")
     }
     .onAppear {
+      hasAppeared = true
       if sidebarItem == nil { sidebarItem = .mac(model.activeProfile.profileID) }
       model.start()
       if SettingsStore.isConfigured { NotificationCoordinator.shared.requestAuthorization() }
-      consumePendingNotification()
+      flushPendingExternalNavigation(afterActivationBeat: true)
       if GlobalCallIntentRoute.take() {
         openGlobalCall(hostID: "")
       }
       checkPendingSharedInbox()
     }
-    .onChange(of: scenePhase) { _, phase in
+    .onChange(of: scenePhase) { oldPhase, phase in
       if phase == .active {
         AgentLiveActivityManager.shared.refreshAuthorizationStatus()
-        consumePendingNotification()
+        flushPendingExternalNavigation(afterActivationBeat: oldPhase != .active)
         checkPendingSharedInbox()
       }
     }
@@ -143,10 +146,8 @@ struct SessionListView: View {
         model.selectProfile(profileID)
       }
     }
-    .onOpenURL(perform: handleURL)
-    .onReceive(NotificationCoordinator.shared.$pendingRoute) { route in
-      guard route != nil else { return }
-      consumePendingNotification()
+    .onReceive(PendingNavigationStore.shared.didStage) { _ in
+      flushPendingExternalNavigation(afterActivationBeat: false)
     }
     .onReceive(NotificationCenter.default.publisher(for: GlobalCallIntentRoute.notification)) { _ in
       _ = GlobalCallIntentRoute.take()
@@ -272,13 +273,31 @@ struct SessionListView: View {
     openSession(route)
   }
 
-  private func consumePendingNotification() {
-    guard let route = NotificationCoordinator.shared.takePendingRoute() else { return }
-    handleNotificationRoute(route)
+  private func flushPendingExternalNavigation(afterActivationBeat: Bool) {
+    guard let event = PendingNavigationStore.shared.take(
+      isActive: scenePhase == .active,
+      hasAppeared: hasAppeared
+    ) else { return }
+
+    let deliver = {
+      switch event.destination {
+      case .notification(let route):
+        handleNotificationRoute(route)
+      case .url(let url):
+        handleURL(url)
+      }
+    }
+
+    if afterActivationBeat {
+      // Allow UIWindowScene / Notification Center drawer dismissal and cold-launch
+      // NavigationSplitView mounting to settle before mutating NavigationPath.
+      DispatchQueue.main.asyncAfter(deadline: .now() + 0.15, execute: deliver)
+    } else {
+      deliver()
+    }
   }
 
   private func handleNotificationRoute(_ route: NotificationRoute) {
-    dismissActiveModals()
     switch route {
     case .session(let link):
       openSession(link)
@@ -287,23 +306,29 @@ struct SessionListView: View {
     case .globalCall(let hostID):
       openGlobalCall(hostID: hostID)
     case .desktop(let hostID):
+      _ = dismissActiveModals()
       guard selectProfile(hostID: hostID) else { return }
       preferredCompactColumn = .detail
       showDesktop = true
     case .phoneActions(let hostID):
+      _ = dismissActiveModals()
       guard selectProfile(hostID: hostID) else { return }
       preferredCompactColumn = .detail
       showPhoneActions = true
     }
   }
 
-  private func dismissActiveModals() {
+  @discardableResult
+  private func dismissActiveModals() -> Bool {
+    let hadModal = showSettings || showNewSession || showDesktop || showRemoteBrowser
+      || showPhoneActions || incomingShare != nil
     showSettings = false
     showNewSession = false
     showDesktop = false
     showRemoteBrowser = false
     showPhoneActions = false
     incomingShare = nil
+    return hadModal
   }
 
   private func handleShareDeepLink(_ link: ShareDeepLink) {
@@ -391,8 +416,8 @@ struct SessionListView: View {
 
   private func openReview(_ deepLink: ReviewDeepLink) {
     guard selectProfile(hostID: deepLink.hostID) else { return }
-    dismissActiveModals()
-    push(deepLink.route)
+    let hadModal = dismissActiveModals()
+    push(deepLink.route, hadModal: hadModal)
   }
 
   private func openSessionFromGlobal(sessionID: String, displayName: String, source: String) {
@@ -410,11 +435,16 @@ struct SessionListView: View {
 
   private func openSession(_ deepLink: SessionDeepLink) {
     guard selectProfile(hostID: deepLink.hostID) else { return }
-    dismissActiveModals()
-    push(
-      TerminalRoute.attach(
+    let hadModal = dismissActiveModals()
+    let route: TerminalRoute
+    if let existing = model.sessions.first(where: { $0.sessionID == deepLink.sessionID }) {
+      route = TerminalRoute.attach(existing)
+    } else {
+      route = TerminalRoute.attach(
         sessionID: deepLink.sessionID, displayName: deepLink.displayName,
-        source: deepLink.source))
+        source: deepLink.source)
+    }
+    push(route, hadModal: hadModal)
   }
 
   private func selectProfile(hostID: String) -> Bool {
@@ -433,29 +463,51 @@ struct SessionListView: View {
     return true
   }
 
-  private func push<Route: Hashable>(_ route: Route) {
+  private func push<Route: Hashable>(_ route: Route, hadModal: Bool = false) {
+    navigationGeneration += 1
+    let gen = navigationGeneration
     let target = SidebarItem.mac(model.activeProfile.profileID)
-    preferredCompactColumn = .detail
-    if sidebarItem == target {
-      if terminalPath.isEmpty {
-        terminalPath = NavigationPath([route])
-      } else {
-        // Give UINavigationController one transition beat to pop the previous session cleanly
-        // before pushing the notification/deep-link target.
-        terminalPath = NavigationPath()
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
-          preferredCompactColumn = .detail
-          terminalPath.append(route)
-        }
-      }
-    } else {
+    let needsColumnChange = preferredCompactColumn != .detail
+    let needsSidebarChange = sidebarItem != target
+    let hadExistingStack = !terminalPath.isEmpty
+
+    if needsSidebarChange {
       suppressNextSidebarClear = true
       sidebarItem = target
-      terminalPath = NavigationPath()
-      DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
-        preferredCompactColumn = .detail
-        terminalPath = NavigationPath([route])
+    }
+    if needsColumnChange {
+      preferredCompactColumn = .detail
+    }
+    if hadExistingStack {
+      // Clear without animation so UIKit never runs a 0.35s pop transition that drops the push.
+      var tx = Transaction()
+      tx.disablesAnimations = true
+      withTransaction(tx) {
+        terminalPath = NavigationPath()
       }
+    }
+
+    let delay: TimeInterval
+    if hadModal {
+      delay = 0.38
+    } else if needsSidebarChange || needsColumnChange {
+      delay = 0.18
+    } else if hadExistingStack {
+      delay = 0.08
+    } else {
+      delay = 0
+    }
+
+    let performPush = {
+      guard navigationGeneration == gen else { return }
+      preferredCompactColumn = .detail
+      terminalPath.append(route)
+    }
+
+    if delay > 0 {
+      DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: performPush)
+    } else {
+      performPush()
     }
   }
 }

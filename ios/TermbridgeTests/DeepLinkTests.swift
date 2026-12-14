@@ -44,6 +44,37 @@ final class DeepLinkTests: XCTestCase {
 
     XCTAssertNil(NotificationRoute(userInfo: [:]))
   }
+
+  @MainActor
+  func testPendingNavigationStoreEmitsAfterCommittingAndWaitsUntilActive() {
+    let store = PendingNavigationStore()
+    let link = SessionDeepLink(hostID: "mac-a", sessionID: "herdr:w2:p1", displayName: "Codex", source: "herdr")
+    var consumedInSubscriber: PendingNavigationEvent?
+    var isActive = true
+
+    // Regression: synchronous subscriber must read the newly staged event (not nil as with @Published willSet).
+    let cancellable = store.didStage.sink { _ in
+      consumedInSubscriber = store.take(isActive: isActive, hasAppeared: true)
+    }
+    defer { cancellable.cancel() }
+
+    store.stage(.notification(.session(link)))
+    XCTAssertEqual(consumedInSubscriber?.destination, .notification(.session(link)))
+    XCTAssertNil(store.pending)
+
+    // When Notification Center drawer is still dismissing (scenePhase == .inactive),
+    // staging must retain the route until scene becomes active.
+    consumedInSubscriber = nil
+    isActive = false
+    let rexLink = SessionDeepLink(hostID: "mac-a", sessionID: "rex:block:01abc", displayName: "Rex", source: "rex")
+    store.stage(.notification(.session(rexLink)))
+    XCTAssertNil(consumedInSubscriber)
+    XCTAssertNotNil(store.pending)
+
+    let deliveredOnActive = store.take(isActive: true, hasAppeared: true)
+    XCTAssertEqual(deliveredOnActive?.destination, .notification(.session(rexLink)))
+    XCTAssertNil(store.pending)
+  }
 }
 
 final class ReviewDeepLinkTests: XCTestCase {

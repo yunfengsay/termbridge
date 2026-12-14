@@ -1,11 +1,8 @@
-import Combine
 import Foundation
 import UserNotifications
 
-final class NotificationCoordinator: NSObject, ObservableObject, UNUserNotificationCenterDelegate {
+final class NotificationCoordinator: NSObject, UNUserNotificationCenterDelegate {
   static let shared = NotificationCoordinator()
-
-  @Published private(set) var pendingRoute: NotificationRoute?
 
   func configure() {
     UNUserNotificationCenter.current().delegate = self
@@ -31,7 +28,7 @@ final class NotificationCoordinator: NSObject, ObservableObject, UNUserNotificat
     content.threadIdentifier = "termbridge:\(profile.hostID)"
 
     // One-shot Global worker sessions (`sess-*`) exit upon completion; route directly to Global
-    // where their full result is preserved, while live Herdr/PTY sessions open directly into detail.
+    // where their full result is preserved, while live Herdr/Rex/PTY sessions open directly into detail.
     let route: NotificationRoute = session.sessionID.hasPrefix("sess-")
       ? .global(hostID: profile.hostID)
       : .session(
@@ -49,12 +46,6 @@ final class NotificationCoordinator: NSObject, ObservableObject, UNUserNotificat
       UNNotificationRequest(identifier: identifier, content: content, trigger: nil))
   }
 
-  @MainActor
-  func takePendingRoute() -> NotificationRoute? {
-    defer { pendingRoute = nil }
-    return pendingRoute
-  }
-
   func userNotificationCenter(
     _ center: UNUserNotificationCenter,
     willPresent notification: UNNotification,
@@ -68,16 +59,17 @@ final class NotificationCoordinator: NSObject, ObservableObject, UNUserNotificat
     didReceive response: UNNotificationResponse,
     withCompletionHandler completionHandler: @escaping () -> Void
   ) {
+    guard response.actionIdentifier != UNNotificationDismissActionIdentifier else {
+      completionHandler()
+      return
+    }
     let userInfo = response.notification.request.content.userInfo
+    let route = NotificationRoute(userInfo: userInfo)
     DispatchQueue.main.async {
-      self.stageRoute(from: userInfo)
+      if let route {
+        PendingNavigationStore.shared.stage(.notification(route))
+      }
       completionHandler()
     }
-  }
-
-  @MainActor
-  private func stageRoute(from userInfo: [AnyHashable: Any]) {
-    guard let route = NotificationRoute(userInfo: userInfo) else { return }
-    pendingRoute = route
   }
 }

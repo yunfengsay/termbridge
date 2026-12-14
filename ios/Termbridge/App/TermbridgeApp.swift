@@ -26,6 +26,9 @@ struct TermbridgeApp: App {
       SessionListView()
         .preferredColorScheme(ThemePreference.from(rawValue: themeRawValue).colorScheme)
         .tint(Color(uiColor: .systemBlue))
+        .onOpenURL { url in
+          PendingNavigationStore.shared.stage(.url(url))
+        }
     }
   }
 }

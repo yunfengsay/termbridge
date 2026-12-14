@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 
 /// The sidebar is the Mac switcher. A paired Mac is a destination in its own
@@ -196,5 +197,52 @@ struct SessionDeepLink: Equatable, Sendable {
     self.sessionID = sessionID
     displayName = userInfo[NotificationRouteKey.displayName] as? String ?? "Agent"
     source = userInfo[NotificationRouteKey.source] as? String ?? "herdr"
+  }
+}
+
+enum PendingExternalDestination: Equatable, Sendable {
+  case notification(NotificationRoute)
+  case url(URL)
+}
+
+struct PendingNavigationEvent: Equatable, Identifiable, Sendable {
+  let id: UUID
+  let destination: PendingExternalDestination
+
+  init(id: UUID = UUID(), destination: PendingExternalDestination) {
+    self.id = id
+    self.destination = destination
+  }
+}
+
+/// Holds external navigation triggers (Notification Center taps, Live Activity / Widget deep links)
+/// until the scene is actually active and mounted.
+///
+/// Unlike `@Published` (which emits inside `willSet`, before storage is updated — causing a
+/// synchronous subscriber calling `take()` to read `nil` and silently drop the tap), `didStage`
+/// emits strictly *after* `pending` is committed.
+@MainActor
+final class PendingNavigationStore {
+  static let shared = PendingNavigationStore()
+
+  private(set) var pending: PendingNavigationEvent?
+  let didStage = PassthroughSubject<PendingNavigationEvent, Never>()
+
+  init() {}
+
+  func stage(_ destination: PendingExternalDestination) {
+    let event = PendingNavigationEvent(destination: destination)
+    pending = event
+    didStage.send(event)
+  }
+
+  func take(isActive: Bool, hasAppeared: Bool) -> PendingNavigationEvent? {
+    guard isActive && hasAppeared, let event = pending else { return nil }
+    pending = nil
+    return event
+  }
+
+  func clear() {
+    pending = nil
   }
 }
