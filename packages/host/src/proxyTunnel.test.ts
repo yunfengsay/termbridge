@@ -5,7 +5,13 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import type { ProxyTunnelMessage, ProxyTunnelPolicy } from '@termbridge/protocol';
-import { isLoopbackTunnelHost, normalizeTunnelHost, ProxyTunnelManager } from './proxyTunnel.js';
+import {
+  isLoopbackTunnelHost,
+  normalizeTunnelHost,
+  ProxyTunnelManager,
+  proxyTunnelFramePriority,
+} from './proxyTunnel.js';
+import { PriorityRelaySender, type PrioritySink } from './priorityQueue.js';
 
 function waitFor<T>(fn: () => T | undefined, timeoutMs = 3000): Promise<T> {
   const start = Date.now();
@@ -127,6 +133,98 @@ test('ProxyTunnelManager enforces policy off/loopback and flow-control window', 
       .filter((m) => m.kind === 'data' && m.data)
       .reduce((sum, m) => sum + Buffer.from(m.data!, 'base64').length, 0);
     assert.equal(total, big.length);
+  } finally {
+    mgr.dispose();
+    server.close();
+    rmSync(auditDir, { recursive: true, force: true });
+  }
+});
+
+test('proxyTunnelFramePriority prevents close from overtaking queued data under backpressure', () => {
+  const sent: string[] = [];
+  const sink: PrioritySink = {
+    readyState: 1,
+    bufferedAmount: 512 * 1024, // Simulate congested WAN relay socket
+    send(data) {
+      sent.push(data.toString('utf8'));
+    },
+  };
+  const sender = new PriorityRelaySender(() => sink);
+
+  const opened: ProxyTunnelMessage = { t: 'proxy_tunnel', id: 's1', kind: 'opened' };
+  const chunk1: ProxyTunnelMessage = { t: 'proxy_tunnel', id: 's1', kind: 'data', data: 'YQ==' };
+  const chunk2: ProxyTunnelMessage = { t: 'proxy_tunnel', id: 's1', kind: 'data', data: 'Yg==' };
+  const closed: ProxyTunnelMessage = { t: 'proxy_tunnel', id: 's1', kind: 'close' };
+
+  sender.enqueue(Buffer.from('opened'), proxyTunnelFramePriority(opened));
+  sender.enqueue(Buffer.from('data-1'), proxyTunnelFramePriority(chunk1));
+  sender.enqueue(Buffer.from('data-2'), proxyTunnelFramePriority(chunk2));
+  sender.enqueue(Buffer.from('close'), proxyTunnelFramePriority(closed));
+  sender.flush();
+
+  // Only `opened` (high) jumps ahead; `close` stays strictly behind `data-1` and `data-2` in bulk.
+  assert.deepEqual(sent, ['opened']);
+  assert.equal(sender.pendingBulk, 3);
+
+  (sink as { bufferedAmount: number }).bufferedAmount = 0;
+  sender.flush();
+  assert.deepEqual(sent, ['opened', 'data-1', 'data-2', 'close']);
+  sender.clear();
+});
+
+test('ProxyTunnelManager delivers complete bytes across 20 concurrent HTTP/1.0 immediate-close streams', async () => {
+  const auditDir = mkdtempSync(join(tmpdir(), 'tb-tunnel-http10-'));
+  const server = createServer((socket) => {
+    socket.once('data', (req) => {
+      const m = /GET \/asset-(\d+)\.js/.exec(req.toString('utf8'));
+      const idx = m ? Number(m[1]) : 0;
+      const body = `/* asset-${idx} */` + 'x'.repeat(24 * 1024 + idx * 137) + `/* end-${idx} */`;
+      const resp =
+        `HTTP/1.0 200 OK\r\nConnection: close\r\nContent-Type: application/javascript\r\nContent-Length: ${Buffer.byteLength(body)}\r\n\r\n` +
+        body;
+      socket.end(resp);
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const port = (server.address() as AddressInfo).port;
+
+  const framesById = new Map<string, ProxyTunnelMessage[]>();
+  const mgr = new ProxyTunnelManager({
+    send: (_client, msg) => {
+      const arr = framesById.get(msg.id) ?? [];
+      arr.push(msg);
+      framesById.set(msg.id, arr);
+    },
+    policy: () => 'full',
+    auditDir,
+  });
+
+  try {
+    const count = 20;
+    for (let i = 0; i < count; i++) {
+      const id = `a${i}`;
+      mgr.handle(9, { t: 'proxy_tunnel', id, kind: 'open', host: '127.0.0.1', port });
+      const req = Buffer.from(`GET /asset-${i}.js HTTP/1.0\r\nHost: 127.0.0.1\r\n\r\n`);
+      mgr.handle(9, { t: 'proxy_tunnel', id, kind: 'data', data: req.toString('base64') });
+    }
+
+    await waitFor(() => {
+      for (let i = 0; i < count; i++) {
+        const frames = framesById.get(`a${i}`);
+        if (!frames || !frames.some((m) => m.kind === 'close')) return undefined;
+      }
+      return true;
+    }, 5000);
+
+    for (let i = 0; i < count; i++) {
+      const frames = framesById.get(`a${i}`) ?? [];
+      assert.equal(frames.at(-1)?.kind, 'close');
+      const payload = Buffer.concat(
+        frames.filter((m) => m.kind === 'data' && m.data).map((m) => Buffer.from(m.data!, 'base64')),
+      ).toString('utf8');
+      assert.ok(payload.includes(`/* asset-${i} */`), `missing header for asset-${i}`);
+      assert.ok(payload.endsWith(`/* end-${i} */`), `truncated body for asset-${i}`);
+    }
   } finally {
     mgr.dispose();
     server.close();

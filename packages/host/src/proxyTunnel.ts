@@ -7,14 +7,27 @@ import {
   type ProxyTunnelPolicy,
 } from '@termbridge/protocol';
 import { Audit } from './automation/storage.js';
+import type { FramePriority } from './priorityQueue.js';
 
 const MAX_CHUNK_BYTES = 48 * 1024;
 const INITIAL_WINDOW_BYTES = 512 * 1024;
 const MAX_WINDOW_BYTES = 2 * 1024 * 1024;
 const CONNECT_TIMEOUT_MS = 15_000;
 const IDLE_TIMEOUT_MS = 5 * 60_000;
-const MAX_TUNNELS_PER_CLIENT = 64;
-const MAX_TOTAL_TUNNELS = 256;
+const CLEAN_CLOSE_DRAIN_MS = 1_000;
+const MAX_TUNNELS_PER_CLIENT = 128;
+const MAX_TOTAL_TUNNELS = 512;
+
+/**
+ * Outbound relay priority for proxy_tunnel frames.
+ *
+ * `data` and `close` MUST share the same FIFO ('bulk') lane so a `close` frame
+ * emitted immediately after an HTTP/1.0 `Connection: close` response can never
+ * overtake queued `data` frames in `PriorityRelaySender` under backpressure.
+ */
+export function proxyTunnelFramePriority(msg: ProxyTunnelMessage): FramePriority {
+  return msg.kind === 'data' || msg.kind === 'close' ? 'bulk' : 'high';
+}
 
 interface TunnelEntry {
   clientId: number;
@@ -235,7 +248,18 @@ export class ProxyTunnelManager {
     else this.clientCounts.set(entry.clientId, remaining);
     entry.pendingWrites.length = 0;
     try {
-      entry.socket.destroy();
+      if (!notifyClient && !reason && entry.opened && !entry.socket.destroyed && entry.socket.writable) {
+        // Flush any already-queued upstream request bytes with a clean FIN before destroying.
+        const sock = entry.socket;
+        const guard = setTimeout(() => {
+          if (!sock.destroyed) sock.destroy();
+        }, CLEAN_CLOSE_DRAIN_MS);
+        guard.unref?.();
+        sock.once('close', () => clearTimeout(guard));
+        sock.end();
+      } else {
+        entry.socket.destroy();
+      }
     } catch {
       // already destroyed
     }

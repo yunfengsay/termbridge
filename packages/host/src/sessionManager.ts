@@ -1,7 +1,7 @@
 import ptyPkg from 'node-pty';
 import type { IPty, IDisposable } from 'node-pty';
 import type { SessionBackend, SpawnSpec } from './backend.js';
-import { TerminalProtocolTracker, type ProgramStatusSnapshot } from './terminalProtocols.js';
+import { generateOsc7577Token, TerminalProtocolTracker, type ProgramStatusSnapshot } from './terminalProtocols.js';
 
 const { spawn } = ptyPkg;
 
@@ -90,15 +90,19 @@ export class SessionManager {
     const spawnSpec: SpawnSpec = { command, args: opts.args ?? [] };
     // Reverse-tool-channel env: TB_SESSION ties a `tb peer` run inside this
     // session back to the right client; the host-global socket + token (set at
-    // boot) authorise the call. Injected into the pty env AND handed to the
-    // backend so tmux can carry them across with `-e`.
-    const bridgeEnv: Record<string, string> = { TB_SESSION: id, ...opts.env };
+    // boot) authorise the call. OSC7577_TOKEN is a fresh per-PTY secret per the
+    // OSC 7577 Program Resume Protocol (never inherited from parent process env).
+    const osc7577Token = generateOsc7577Token();
+    const bridgeEnv: Record<string, string> = { TB_SESSION: id, OSC7577_TOKEN: osc7577Token, ...opts.env };
     if (process.env.TB_BRIDGE_SOCK) bridgeEnv.TB_BRIDGE_SOCK = process.env.TB_BRIDGE_SOCK;
     if (process.env.TB_BRIDGE_TOKEN) bridgeEnv.TB_BRIDGE_TOKEN = process.env.TB_BRIDGE_TOKEN;
     // The backend may wrap the command (e.g. run it inside tmux); the pty spawns
     // the wrapped form, but we keep the raw spec around for `restart`.
     const wrapped = opts.durable === false ? spawnSpec : this.backend.wrap(id, spawnSpec, bridgeEnv);
     const cwd = opts.cwd || process.env.HOME || process.cwd();
+    const childEnv: Record<string, string> = { ...(process.env as Record<string, string>) };
+    delete childEnv.OSC7577_TOKEN;
+    Object.assign(childEnv, bridgeEnv);
     let pty: IPty;
     try {
       pty = spawn(wrapped.command, wrapped.args, {
@@ -106,7 +110,7 @@ export class SessionManager {
         cols: opts.cols,
         rows: opts.rows,
         cwd,
-        env: { ...(process.env as Record<string, string>), ...bridgeEnv },
+        env: childEnv,
       });
     } catch (error) {
       throw new TerminalSpawnError(error);
@@ -114,6 +118,7 @@ export class SessionManager {
 
     let session!: Session;
     const tracker = new TerminalProtocolTracker(cwd, {
+      osc7577Token,
       onQueryReply: (reply) => {
         if (this.sessions.get(session.id) !== session) return;
         try { pty.write(reply); } catch { /* pty may already be gone */ }

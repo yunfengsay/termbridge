@@ -10,6 +10,7 @@ import {
   defaultRexSocketPath,
   detectRexAgent,
   effectiveRexStatus,
+  extractRexResumeIdentity,
   normalizeRexProgramStatus,
   rexSessionId,
   type RexSession,
@@ -25,6 +26,7 @@ interface MockRexBlock {
   rows?: number;
   process?: Record<string, unknown>;
   programStatus?: Array<Record<string, unknown>>;
+  programResume?: Array<Record<string, unknown>>;
   vtScreen?: string;
   textScreen?: string;
   writes: string[];
@@ -166,6 +168,14 @@ async function startMockRexServer(initialSessions: MockRexSession[]): Promise<{
         reply({ records: b.programStatus ?? [] });
         return;
       }
+      if (method === 'com.superlogical.terminal.program_resume_records') {
+        if (b.programResume === undefined) {
+          fail('method_not_found', 'program_resume_records unsupported on older Rex server');
+          return;
+        }
+        reply({ records: b.programResume });
+        return;
+      }
       if (method === 'com.superlogical.terminal.size') {
         reply({ columns: b.columns ?? 100, rows: b.rows ?? 30 });
         return;
@@ -250,12 +260,42 @@ describe('Rex helpers', () => {
     assert.equal(effectiveRexStatus({ status: 'waiting_approval', liveWorking: true }), 'waiting_approval');
   });
 
-  it('detects agents from status app, foreground process, ancestors, and title', () => {
+  it('detects agents from status app, resume program, foreground process, ancestors, and title', () => {
     assert.equal(detectRexAgent({ statusApp: 'claude-code' }), 'claude');
+    assert.equal(detectRexAgent({ resumeProgram: 'claude' }), 'claude');
     assert.equal(detectRexAgent({ process: { foreground: { name: 'codex' } } }), 'codex');
     assert.equal(detectRexAgent({ process: { foreground: { name: 'node' }, ancestors: [{ name: 'agy' }] } }), 'agy');
     assert.equal(detectRexAgent({ terminalTitle: 'Fix tests · Claude Code' }), 'claude');
     assert.equal(detectRexAgent({ blockLabel: 'shell', terminalTitle: '~/code' }), undefined);
+  });
+
+  it('extracts authoritative Agent identity and session ID from Rex OSC 7577 program_resume_records', () => {
+    const resolved = extractRexResumeIdentity([
+      {
+        owner: { pid: 1001, name: 'nvim' },
+        program: 'nvim',
+        cwd: '/Users/demo/other',
+        command: ['nvim', '-S', '/tmp/session.vim'],
+      },
+      {
+        owner: { pid: 74877, name: 'claude' },
+        program: 'claude',
+        cwd: '/Users/demo/termbridge',
+        chosen: true,
+        trusted: true,
+        rule: 'claude',
+        command: ['claude', '--resume', '015d3962-6f9e-45c3-92bc-c7cef5068215', '--model', 'opus'],
+      },
+    ]);
+    assert.equal(resolved?.program, 'claude');
+    assert.equal(resolved?.agent, 'claude');
+    assert.equal(resolved?.cwd, '/Users/demo/termbridge');
+    assert.deepEqual(resolved?.sessionRef, {
+      agent: 'claude',
+      kind: 'id',
+      source: 'rex:osc7577',
+      value: '015d3962-6f9e-45c3-92bc-c7cef5068215',
+    });
   });
 });
 
@@ -409,5 +449,68 @@ describe('RexBridge over Unix socket', () => {
     assert.equal(bridge.sessions.size, 0);
     assert.equal(exited.length, 1);
     assert.equal(exited[0]!.id, 'rex:block:01testterm');
+  });
+
+  it('prefers Rex OSC 7577 program_resume_records for session binding and reacts to program_resume_changed', async (t) => {
+    const block: MockRexBlock = {
+      block_id: 'block:01resume',
+      label: 'claude-work',
+      creator_name: 'com.superlogical.terminal',
+      cwd: '/Users/yunfeng/code/termbridge-oss',
+      title: 'shell',
+      columns: 100,
+      rows: 30,
+      process: { foreground: { pid: 88881, name: 'node' } },
+      programStatus: [],
+      programResume: [{
+        owner: { pid: 88881, name: 'claude' },
+        program: 'claude',
+        cwd: '/Users/yunfeng/code/termbridge-oss',
+        chosen: true,
+        trusted: true,
+        rule: 'claude',
+        command: ['claude', '--resume', '0195aaaa-bbbb-cccc-dddd-eeeeeeeeeeee'],
+      }],
+      vtScreen: 'ready',
+      textScreen: 'ready',
+      writes: [],
+      resizes: [],
+    };
+    const mock = await startMockRexServer([
+      { session_id: 'session:01resume', label: 'termbridge', revision: 1, blocks: [block] },
+    ]);
+    t.after(() => mock.close());
+
+    let activityCount = 0;
+    const bridge = new RexBridge({
+      socketPath: mock.socketPath,
+      home: join(mock.socketPath, '..'),
+      watchPollIntervalMs: 40,
+      onOutput: () => {},
+      onExit: () => {},
+      onActivity: () => { activityCount += 1; },
+    });
+    t.after(() => bridge.closeConnection());
+
+    const sessions = await bridge.refresh();
+    assert.equal(sessions.length, 1);
+    const session = sessions[0]!;
+    assert.equal(session.agent, 'claude');
+    assert.equal(session.resumeProgram, 'claude');
+    assert.equal(session.agentSessionId, '0195aaaa-bbbb-cccc-dddd-eeeeeeeeeeee');
+    assert.equal(session.agentSessionRef?.source, 'rex:osc7577');
+
+    mock.pushEvent({
+      type: 'session_event',
+      payload: {
+        session_id: 'session:01resume',
+        event: {
+          type: 'block_event',
+          payload: { block_id: 'block:01resume', name: 'program_resume_changed' },
+        },
+      },
+    });
+    await new Promise((r) => setTimeout(r, 320));
+    assert.ok(activityCount >= 1);
   });
 });

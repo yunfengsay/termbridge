@@ -23,7 +23,8 @@ const VERIFY_BYTES = 512 * 1024;
 const MAX_MESSAGES = 64;
 const MAX_LINKS = 200;
 const CACHE_LIMIT = 128;
-const rolloutPaths = new Map<string, string>();
+const CODEX_PATH_TTL_MS = 15_000;
+const rolloutPaths = new Map<string, { path: string; at: number }>();
 const cachedLinks = new Map<string, { stamp: string; links: TranscriptLink[] }>();
 
 /** The exact record file Herdr identifies for an Agent, before its contents are checked. */
@@ -54,13 +55,25 @@ export async function locateIdentityTranscript(
   // the identity; never guess a file from cwd or the newest conversation.
   if (namedPath ? !isAbsolute(namedPath) : !sessionId) return undefined;
   const key = JSON.stringify([provider, options.home ?? homedir(), sessionId, namedPath]);
-  let path = namedPath ?? rolloutPaths.get(key);
+  const cached = rolloutPaths.get(key);
+  const freshCachedPath = cached && (provider !== 'codex' || Date.now() - cached.at < CODEX_PATH_TTL_MS)
+    ? cached.path
+    : undefined;
+  let path = (provider === 'codex' ? undefined : namedPath) ?? freshCachedPath;
   if (!path) {
-    const located = await locateTranscript({ provider, providerSessionId: sessionId!,
-      sessionRef: reference, cwd: identity.cwd, home: options.home });
-    if (!isLocated(located)) return undefined;
-    path = located.path;
-    remember(rolloutPaths, key, path);
+    if (sessionId) {
+      const located = await locateTranscript({ provider, providerSessionId: sessionId,
+        sessionRef: reference, cwd: identity.cwd, home: options.home });
+      if (isLocated(located)) {
+        path = located.path;
+        remember(rolloutPaths, key, { path, at: Date.now() });
+      }
+    }
+    if (!path && namedPath) {
+      path = namedPath;
+      remember(rolloutPaths, key, { path, at: Date.now() });
+    }
+    if (!path) return undefined;
   }
   return { provider, path, sessionId, key };
 }

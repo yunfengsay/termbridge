@@ -32,6 +32,9 @@ const DEFAULT_SHELL_READY_SETTLE_MS = 80;
 const WAIT_TIMEOUT_MS = 1_500;
 const LOCAL_TIMEOUT_GRACE_MS = 5_000;
 const POLL_INTERVAL_MS = 1_000;
+const ACTIVE_POLL_INTERVAL_MS = 250;
+const INPUT_ECHO_DELAY_MS = 45;
+const ACTIVE_INPUT_WINDOW_MS = 5_000;
 const REDRAW = '\x1b[2J\x1b[H';
 const MOBILE_REDRAW = '\x1b[3J\x1b[2J\x1b[H';
 const ANSI_ESCAPE = /\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07]*(?:\x07|\x1b\\))/g;
@@ -141,6 +144,7 @@ export interface HerdrSession {
   scrollMaxOffset?: number;
   liveWorking?: boolean;
   lastScreenCheckAt?: number;
+  lastInputAt?: number;
   viewers: HerdrViewer[];
   watching: boolean;
   lastScreen?: string;
@@ -397,27 +401,41 @@ function cleanPreviewLine(line: string): string {
     .trim();
 }
 
-/** Detect unmistakable live execution UI on a pane screen (protects against Herdr quiet-pause done flickers). */
+const CODEX_WORKING_LINE = /^[•●◦✻✽✶✢✳]\s+(?:Working|Thinking|Running|Searching|Reading|Editing|Waiting|Compacting|Planning)\b.*(?:\besc to (?:cancel|interrupt)\b|\(\d+[smh]\b)/i;
+const ESC_CHROME_LINE = /^(?:esc to (?:cancel|interrupt)\b|.*[·•(]\s*esc to (?:cancel|interrupt)\b)/i;
+
+/** Detect unmistakable live execution UI on a pane screen (protects against Herdr quiet-pause done/idle flickers). */
 export function detectPaneWorkingStatus(text: string): boolean {
   const lines = text.split(/\r?\n/).map(cleanPreviewLine).filter(Boolean);
   if (lines.length === 0) return false;
-  const tail4 = lines.slice(-4);
-  if (tail4.some((line) => /\besc to (?:cancel|interrupt)\b/i.test(line))) {
+  // Check the bottom 8 non-empty lines for unmistakable TUI cancel/working chrome
+  // (Codex renders `• Working (6m 30s • esc to interrupt)` 5-6 lines above bottom
+  // when Tip + prompt + model + warning rows sit beneath it).
+  const tail8 = lines.slice(-8);
+  if (tail8.some((line) => ESC_CHROME_LINE.test(line) || CODEX_WORKING_LINE.test(line))) {
     return true;
   }
-  // Inspect only lines ABOVE the composer prompt (`>`), so long-lived background
-  // daemons shown below the prompt (`● [02:13:25] server running`) never masquerade
-  // as an active agent turn when the agent itself is idle/done.
+  // Inspect only lines ABOVE the composer prompt (`>`, `›`, `❯`), so long-lived
+  // background daemons shown below the prompt (`● [02:13:25] server running`) never
+  // masquerade as an active agent turn when the agent itself is idle/done.
   let composerIndex = lines.length;
-  for (let i = lines.length - 1; i >= Math.max(0, lines.length - 10); i -= 1) {
-    if (/^>\s*$/.test(lines[i])) {
-      composerIndex = i > 0 && /^[─━═]{8,}$/.test(lines[i - 1]) ? i - 1 : i;
+  for (let i = lines.length - 1; i >= Math.max(0, lines.length - 12); i -= 1) {
+    const line = lines[i];
+    const isDividerBefore = i > 0 && /^[─━═]{8,}$/.test(lines[i - 1]);
+    const isDividerAfter = i + 1 < lines.length && /^[─━═]{8,}$/.test(lines[i + 1]);
+    const isComposer = /^>\s*$/.test(line)
+      || ((isDividerBefore || isDividerAfter) && /^>\s/.test(line))
+      || /^›(?:\s|$)/.test(line)
+      || /^❯(?:\s|$)/.test(line);
+    if (isComposer) {
+      composerIndex = isDividerBefore ? i - 1 : i;
       break;
     }
   }
   const aboveComposer = lines.slice(Math.max(0, composerIndex - 20), composerIndex);
   return aboveComposer.some((line) =>
     BRAILLE_SPINNER_LINE.test(line)
+    || CODEX_WORKING_LINE.test(line)
     || /^[○●]\s+Running\s*\(/i.test(line)
     || /^[○●]\s+(?:Using|Exploring|Editing|Reading|Searching|Checking)\s+\S.*\(ctrl\+o to expand\)\s*$/i.test(line)
     || /^[●○]?\s*Agent\([^)]*\)\s*·.*\b(?:Working|Reading file|Running|Thinking|Searching)\s*·\s*\d+[smh]/i.test(line),
@@ -587,6 +605,43 @@ function decodeKeysAndText(input: string): TerminalInputPart[] {
       i += cursor[0].length;
       continue;
     }
+    // Decode Kitty CSI-u key sequences (e.g. `\x1b[13;2u` Shift+Enter, `\x1b[13u`,
+    // `\x1b[27u`, `\x1b[127u`) so compatible Herdr input never turns them into `alt+[` + `13u`.
+    const csiU = input[i] === '\x1b'
+      ? /^\x1b\[(\d+)(?::\d+)*(?:;(\d+)(?::(\d+))?)?u/.exec(input.slice(i))
+      : null;
+    if (csiU) {
+      const keyCode = Number(csiU[1]);
+      const modParam = csiU[2] ? Number(csiU[2]) : 1;
+      const eventType = csiU[3] ? Number(csiU[3]) : 1;
+      i += csiU[0].length;
+      // Ignore key-release events (eventType === 3) in compatible snapshot mode.
+      if (eventType === 3) continue;
+      const mask = Math.max(0, modParam - 1);
+      const modifiers = [mask & 4 ? 'ctrl' : '', mask & 2 ? 'alt' : '', mask & 1 ? 'shift' : ''].filter(Boolean);
+      const specialNames: Record<number, string> = {
+        9: 'tab',
+        13: 'enter',
+        27: 'esc',
+        127: 'backspace',
+        8: 'backspace',
+        57414: 'enter', // KP_ENTER
+      };
+      const special = specialNames[keyCode];
+      if (special) {
+        pushKey(modifiers.length > 0 ? [...modifiers, special].join('+') : special);
+      } else if (keyCode >= 32 && keyCode <= 126) {
+        const ch = String.fromCodePoint(keyCode);
+        if (mask & 4 || mask & 2) {
+          pushKey([...modifiers, ch.toLowerCase()].join('+'));
+        } else {
+          pushText(mask & 1 ? ch.toUpperCase() : ch);
+        }
+      } else if (keyCode > 127 && keyCode <= 0x10ffff) {
+        pushText(String.fromCodePoint(keyCode));
+      }
+      continue;
+    }
     const matched = escapeKeys.find(([sequence]) => input.startsWith(sequence, i));
     if (matched) {
       pushKey(matched[1]);
@@ -677,7 +732,7 @@ export class TerminalInputDecoder {
         continue;
       }
 
-      const pendingCursorLength = this.pasting ? 0 : (/\x1b\[1(?:;[2-8]?)?$/.exec(this.buffered)?.[0].length ?? 0);
+      const pendingCursorLength = this.pasting ? 0 : (/\x1b\[(?:1(?:;[2-8]?)?|\d+(?::\d+)*(?:;\d*(?::\d*)?)?)$/.exec(this.buffered)?.[0].length ?? 0);
       const heldMarkerLength = Math.max(markerPrefixAtEnd(this.buffered, marker), pendingCursorLength);
       let readyLength = this.buffered.length - heldMarkerLength;
       // A CR at the actual chunk boundary may be the first half of CRLF.
@@ -714,6 +769,8 @@ export class HerdrBridge {
   private pollingAnnounced = false;
   private readonly inputTails = new Map<string, Promise<void>>();
   private readonly inputDecoders = new Map<string, TerminalInputDecoder>();
+  private readonly pollWakeups = new Map<string, () => void>();
+  private readonly inputEchoTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly processSessionCache = new Map<string, { agent: string; terminalTitle?: string; session?: HerdrAgentSessionInfo; at: number }>();
   private readonly codexIndex: CodexSessionIndex;
   private processInfoSupported = true;
@@ -1246,6 +1303,7 @@ export class HerdrBridge {
     }
     session.viewers = session.viewers.filter((viewer) => !(viewer.clientId === clientId && viewer.sid === sid));
     this.inputDecoders.delete(`${session.id}\0client:${clientId}:${sid}`);
+    if (session.viewers.length === 0) this.clearSessionWatchTimers(session.id);
   }
 
   removeViewersForClient(clientId: number): void {
@@ -1254,6 +1312,7 @@ export class HerdrBridge {
         viewer.terminal?.close(); viewer.history?.close();
       }
       session.viewers = session.viewers.filter((viewer) => viewer.clientId !== clientId);
+      if (session.viewers.length === 0) this.clearSessionWatchTimers(session.id);
     }
     const marker = `\0client:${clientId}:`;
     for (const key of this.inputDecoders.keys()) {
@@ -1312,6 +1371,7 @@ export class HerdrBridge {
   /** Close a pane through Herdr itself, preserving Herdr as lifecycle owner. */
   async close(session: HerdrSession): Promise<void> {
     await this.request('pane.close', { pane_id: session.paneId });
+    this.clearSessionWatchTimers(session.id);
     this.inputTails.delete(session.id);
     this.processSessionCache.delete(session.paneId);
     const prefix = `${session.id}\0`;
@@ -1331,6 +1391,59 @@ export class HerdrBridge {
     for (const part of decoder.decode(data)) {
       await this.request('pane.send_input', { pane_id: session.paneId, ...part });
     }
+    session.lastInputAt = Date.now();
+    session.previewFingerprint = undefined;
+    session.contextFingerprint = undefined;
+    if (session.viewers.some((viewer) => !viewer.terminal)) {
+      this.scheduleInputEcho(session);
+    }
+  }
+
+  private scheduleInputEcho(session: HerdrSession): void {
+    const existing = this.inputEchoTimers.get(session.id);
+    if (existing) clearTimeout(existing);
+    const timer = setTimeout(() => {
+      this.inputEchoTimers.delete(session.id);
+      this.wakeWatcher(session.id);
+    }, INPUT_ECHO_DELAY_MS);
+    timer.unref?.();
+    this.inputEchoTimers.set(session.id, timer);
+  }
+
+  private wakeWatcher(sessionId: string): void {
+    const wake = this.pollWakeups.get(sessionId);
+    if (!wake) return;
+    this.pollWakeups.delete(sessionId);
+    wake();
+  }
+
+  private clearSessionWatchTimers(sessionId: string): void {
+    const echo = this.inputEchoTimers.get(sessionId);
+    if (echo) {
+      clearTimeout(echo);
+      this.inputEchoTimers.delete(sessionId);
+    }
+    this.wakeWatcher(sessionId);
+  }
+
+  private waitForPollInterval(session: HerdrSession): Promise<void> {
+    const now = Date.now();
+    const recentlyTyped = Boolean(session.lastInputAt && now - session.lastInputAt < ACTIVE_INPUT_WINDOW_MS);
+    const active = session.status === 'working' || session.liveWorking || recentlyTyped;
+    const delayMs = active ? ACTIVE_POLL_INTERVAL_MS : POLL_INTERVAL_MS;
+    return new Promise((resolve) => {
+      let settled = false;
+      const done = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        if (this.pollWakeups.get(session.id) === done) this.pollWakeups.delete(session.id);
+        resolve();
+      };
+      const timer = setTimeout(done, delayMs);
+      timer.unref?.();
+      this.pollWakeups.set(session.id, done);
+    });
   }
 
   private activityFingerprint(session: HerdrSession): string {
@@ -1340,9 +1453,12 @@ export class HerdrBridge {
   private shouldReuseCachedScreen(session: HerdrSession, cachedFingerprint: string | undefined, fingerprint: string): boolean {
     if (cachedFingerprint !== fingerprint) return false;
     if (session.status === 'working' || session.liveWorking) return false;
-    // Periodically re-check `done` panes so in-place spinners/tool runs started after
-    // a Herdr quiet-pause are caught even when scrollMaxOffset and revision do not move.
-    if (session.status === 'done' && Date.now() - (session.lastScreenCheckAt ?? 0) >= 10_000) return false;
+    if (session.viewers.length > 0) return false;
+    const now = Date.now();
+    if (session.lastInputAt && now - session.lastInputAt < 15_000) return false;
+    // Periodically re-check idle/done/unknown panes so in-place spinners/tool runs
+    // started on quiet panes are caught even when scrollMaxOffset and revision do not move.
+    if (now - (session.lastScreenCheckAt ?? 0) >= 4_000) return false;
     return true;
   }
 
@@ -1417,7 +1533,11 @@ export class HerdrBridge {
     if (!read) throw new Error(`Herdr returned no screen for ${session.paneId}`);
     if (cache && typeof read.revision === 'number') session.revision = Math.max(session.revision, read.revision);
     const text = read.text || '';
-    if (cache) session.lastScreen = text;
+    if (cache) {
+      session.lastScreen = text;
+      session.liveWorking = detectPaneWorkingStatus(text);
+      session.lastScreenCheckAt = Date.now();
+    }
     return Buffer.from(REDRAW + text, 'utf8');
   }
 
@@ -1438,6 +1558,8 @@ export class HerdrBridge {
     const revision = typeof read.revision === 'number' ? read.revision : session.revision;
     session.revision = Math.max(session.revision, revision);
     const text = read.text || '';
+    session.liveWorking = detectPaneWorkingStatus(text);
+    session.lastScreenCheckAt = Date.now();
     const links = await this.resolveTranscriptLinks(session);
     return {
       screen: renderMobilePaneText(text),
@@ -1474,7 +1596,8 @@ export class HerdrBridge {
       while (session.viewers.length > 0 && this.sessions.get(session.id) === session) {
         try {
           if (this.outputMode === 'poll') {
-            await new Promise((resolve) => setTimeout(resolve, POLL_INTERVAL_MS));
+            await this.waitForPollInterval(session);
+            if (session.viewers.length === 0 || this.sessions.get(session.id) !== session) break;
             await this.emitScreenIfChanged(session);
             continue;
           }

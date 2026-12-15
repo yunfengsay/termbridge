@@ -1,6 +1,6 @@
 import { Automation } from './automation/index.js';
 import { PriorityRelaySender, type FramePriority } from './priorityQueue.js';
-import { ProxyTunnelManager } from './proxyTunnel.js';
+import { ProxyTunnelManager, proxyTunnelFramePriority } from './proxyTunnel.js';
 import { readSessionFile, readSessionRevision, listSessionDirectory } from './sessionFiles.js';
 import { ConversationFiles } from './conversationFiles.js';
 import { createHostCompletionSupervisor, observeSupervisorCompletions } from './brain/completionWiring.js';
@@ -263,7 +263,7 @@ declare const __TB_VERSION__: string;
 const automation = new Automation({ config: () => config, send: (client, msg) => sendToClient(client, encodeControl(msg), msg.kind === 'data' ? 'bulk' : 'high') });
 const proxyTunnel = new ProxyTunnelManager({
   policy: () => config.proxyTunnel ?? 'full',
-  send: (client, msg) => sendToClient(client, encodeControl(msg), msg.kind === 'data' ? 'bulk' : 'high'),
+  send: (client, msg) => sendToClient(client, encodeControl(msg), proxyTunnelFramePriority(msg)),
 });
 process.once('exit', () => {
   automation.dispose();
@@ -607,6 +607,15 @@ function consumeBrainQuota(now = Date.now()): boolean {
   return true;
 }
 
+function meaningfulPtyTitle(title: string | undefined): string | undefined {
+  const trimmed = title?.trim();
+  if (!trimmed) return undefined;
+  if (/^[^@\s]+@[^:\s]+:/.test(trimmed)) return undefined;
+  if (/^(~\/|\/)/.test(trimmed)) return undefined;
+  if (/^-?(zsh|bash|sh|fish|login)$/.test(trimmed.toLowerCase())) return undefined;
+  return trimmed;
+}
+
 let ptyStatusRefreshTimer: ReturnType<typeof setTimeout> | undefined;
 function schedulePtyStatusRefresh(): void {
   if (ptyStatusRefreshTimer) return;
@@ -838,7 +847,7 @@ function refreshAgentContexts(): Promise<void> {
         return {
           sessionId: session.id,
           source: 'pty' as const,
-          name: ps.statusApp || session.label,
+          name: ps.statusApp || meaningfulPtyTitle(ps.terminalTitle) || session.label,
           workspace: ps.workspace,
           command: session.label,
           agent: ps.statusApp || session.label,
@@ -2273,7 +2282,7 @@ async function handleClientControl(clientId: number, msg: ControlMessage): Promi
           createdAt: s.createdAt,
           viewers: s.viewers.length,
           source: 'pty' as const,
-          name: ps.statusApp || s.label,
+          name: ps.statusApp || meaningfulPtyTitle(ps.terminalTitle) || s.label,
           ...(ps.workspace ? { workspace: ps.workspace } : {}),
           agent: ps.statusApp || s.label,
           status: ps.status,

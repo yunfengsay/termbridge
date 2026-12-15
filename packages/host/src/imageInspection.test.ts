@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createHash } from 'node:crypto';
 import { createAndroidArtifactTestReceiver } from '@termbridge/settings';
-import { inspectAttachedImages, createImageDescriber, stageAttachedImagesForSession } from './imageInspection.js';
+import { DEFAULT_VISION_MODEL, inspectAttachedImages, createImageDescriber, stageAttachedImagesForSession } from './imageInspection.js';
 
 const bytes = Buffer.from('synthetic image fixture');
 const attachment = { actionId: 'selected-1', deviceId: 'phone-1', assets: [{
@@ -81,14 +81,31 @@ test('revocation during inference discards the obsolete answer', async () => {
 test('vision request uses real image_url content and keeps credentials and pixels out of the result', async () => {
   const describe = createImageDescriber({ DASHSCOPE_API_KEY: 'test-secret' }, async (_url, options) => {
     const body = JSON.parse(String(options?.body));
-    assert.equal(body.model, 'qwen-vl-plus');
+    assert.equal(body.model, DEFAULT_VISION_MODEL);
+    assert.equal(body.enable_thinking, false);
     assert.equal(body.messages[1].content[2].image_url.url, 'data:image/png;base64,AAAA');
     assert.equal(body.messages[1].content[0].text, 'what is this');
     assert.equal((options?.headers as Record<string, string>).Authorization, 'Bearer test-secret');
     return Response.json({ choices: [{ message: { content: 'a picture' } }] });
   });
   assert.deepEqual(await describe([{ assetId: 'test', url: 'data:image/png;base64,AAAA' }], 'what is this', AbortSignal.timeout(1000)),
-    { text: 'a picture', model: 'qwen-vl-plus' });
+    { text: 'a picture', model: DEFAULT_VISION_MODEL });
+});
+
+test('vision request honors TB_VISION_MODEL and TB_VISION_THINKING overrides', async () => {
+  const describe = createImageDescriber(
+    { DASHSCOPE_API_KEY: 'test-secret', TB_VISION_MODEL: 'qwen3-vl-plus', TB_VISION_THINKING: 'true' },
+    async (_url, options) => {
+      const body = JSON.parse(String(options?.body));
+      assert.equal(body.model, 'qwen3-vl-plus');
+      assert.equal(body.enable_thinking, true);
+      return Response.json({ choices: [{ message: { content: 'custom model' } }] });
+    },
+  );
+  assert.deepEqual(
+    await describe([{ assetId: 'test', url: 'data:image/png;base64,AAAA' }], 'inspect', AbortSignal.timeout(1000)),
+    { text: 'custom model', model: 'qwen3-vl-plus' },
+  );
 });
 
 test('provider errors never return raw response payloads or claim success', async () => {

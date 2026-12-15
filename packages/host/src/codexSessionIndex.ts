@@ -22,7 +22,7 @@
 import { open, readdir, readFile, realpath, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { codexDaysOf } from './agentChat/transcriptLocator.js';
+import { codexDaysOf, isCodexRolloutForSession } from './agentChat/transcriptLocator.js';
 
 const SESSION_ID_PATTERN = /^[0-9a-fA-F][0-9a-fA-F-]{19,79}$/;
 const LEADING_SPINNER = /^[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏⢿⣻⣽⣾⣷⣯⣟⡿⣿]\s+/;
@@ -238,7 +238,8 @@ async function findCodexRolloutPath(home: string, sessionId: string): Promise<st
   for (const day of codexDaysOf(sessionId)) {
     const directory = join(root, ...day);
     try {
-      const match = (await readdir(directory)).find((entry) => entry.endsWith(`${sessionId}.jsonl`));
+      const names = (await readdir(directory)).sort((left, right) => right.localeCompare(left));
+      const match = names.find((entry) => isCodexRolloutForSession(entry, sessionId));
       if (match) return join(directory, match);
     } catch {
       // Directory for this day does not exist.
@@ -256,7 +257,7 @@ async function findCodexRolloutPath(home: string, sessionId: string): Promise<st
     }
     const sorted = entries.sort((left, right) => right.name.localeCompare(left.name));
     for (const entry of sorted) {
-      if (entry.isFile() && entry.name.endsWith(`${sessionId}.jsonl`)) {
+      if (entry.isFile() && isCodexRolloutForSession(entry.name, sessionId)) {
         found = join(directory, entry.name);
         return;
       }

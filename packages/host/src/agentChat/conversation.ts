@@ -223,6 +223,28 @@ export class WatchedConversation {
     return this.readWindow(transcriptPath);
   }
 
+  /**
+   * Switch an already-bound conversation to a newer rollover/continuation file
+   * (e.g. Codex rolling a long thread into `rollout-...-<id>_<segment>.jsonl`).
+   * Offsets captured in the old file cannot confirm sends against the new file,
+   * so pending sends settle honestly as `uncertain` just like a file rewind.
+   */
+  async rotateTo(transcriptPath: string): Promise<DeliveryOutcome[]> {
+    const lost = this.delivery.resetForRewind();
+    this.path = transcriptPath;
+    this.seq = 0;
+    this.earliest = undefined;
+    this.atHead = false;
+    this.opened = true;
+    resetCursor(this.cursor);
+    await this.readWindow(transcriptPath);
+    if (this.merger.list.length > 0) {
+      this.workingUntil = Math.max(this.workingUntil, this.now() + WORKING_LATCH_MS);
+      this.status = this.derivedStatus();
+    }
+    return lost;
+  }
+
   private async readWindow(path: string): Promise<DeliveryOutcome[]> {
     const size = await fileSize(path);
     const from = Math.max(0, size - HISTORY_WINDOW_BYTES);

@@ -287,7 +287,7 @@ const fakeBrain = createServer((request, response) => {
       messages?: Array<{ role?: string; content?: string | Array<{ type?: string; text?: string }> }>;
     };
     const messages = payload.messages || [];
-    if (payload.model === 'qwen-vl-plus') {
+    if (payload.model === 'qwen3.8-flash') {
       const body = JSON.stringify(messages);
       assert(body.includes(`data:image/png;base64,${imageFixture.toString('base64')}`), 'vision receives exact verified pixels');
       imageInferences++;

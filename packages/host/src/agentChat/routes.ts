@@ -101,23 +101,43 @@ const STATUS_REFRESH_FLOOR_MS = 2_000;
 
 export function createAgentChatRouter(options: AgentChatRouterOptions): AgentChatRouter {
   const { herdr, rex, send } = options;
-  let refreshedAt = 0;
-  let refreshing: Promise<void> | undefined;
+  let herdrRefreshedAt = 0;
+  let herdrRefreshing: Promise<void> | undefined;
+  let rexRefreshedAt = 0;
+  let rexRefreshing: Promise<void> | undefined;
+
+  function refreshHerdrStatus(): Promise<void> {
+    if (Date.now() - herdrRefreshedAt < STATUS_REFRESH_FLOOR_MS) return Promise.resolve();
+    herdrRefreshing ??= herdr.refresh()
+      .then(() => undefined, () => undefined)
+      .finally(() => { herdrRefreshedAt = Date.now(); herdrRefreshing = undefined; });
+    return herdrRefreshing;
+  }
+
+  function refreshRexStatus(): Promise<void> {
+    if (!rex || Date.now() - rexRefreshedAt < STATUS_REFRESH_FLOOR_MS) return Promise.resolve();
+    rexRefreshing ??= rex.refresh()
+      .then(() => undefined, () => undefined)
+      .finally(() => { rexRefreshedAt = Date.now(); rexRefreshing = undefined; });
+    return rexRefreshing;
+  }
 
   async function refreshAll(): Promise<void> {
     await Promise.allSettled([
-      herdr.refresh(),
-      rex ? rex.refresh() : Promise.resolve([]),
+      herdr.refresh().finally(() => { herdrRefreshedAt = Date.now(); }),
+      rex ? rex.refresh().finally(() => { rexRefreshedAt = Date.now(); }) : Promise.resolve([]),
     ]);
   }
 
-  /** Refresh at most once per floor, sharing one call across conversations. */
-  function refreshStatus(): Promise<void> {
-    if (Date.now() - refreshedAt < STATUS_REFRESH_FLOOR_MS) return Promise.resolve();
-    refreshing ??= refreshAll()
-      .then(() => undefined, () => undefined)
-      .finally(() => { refreshedAt = Date.now(); refreshing = undefined; });
-    return refreshing;
+  /** Refresh only the backend that owns this conversation, never blocking Herdr on Rex or vice versa. */
+  function refreshStatusFor(conversationId: string): Promise<void> {
+    if (conversationId.startsWith('herdr:') || herdr.sessions.has(conversationId)) {
+      return refreshHerdrStatus();
+    }
+    if (conversationId.startsWith('rex:') || rex?.sessions.has(conversationId)) {
+      return refreshRexStatus();
+    }
+    return Promise.all([refreshHerdrStatus(), refreshRexStatus()]).then(() => undefined);
   }
 
   const backend: AgentChatBackend = {
@@ -125,7 +145,6 @@ export function createAgentChatRouter(options: AgentChatRouterOptions): AgentCha
       // Herdr and Rex snapshots are the authority for which external panes/blocks exist.
       try {
         await refreshAll();
-        refreshedAt = Date.now();
       } catch {
         // A stale snapshot still lists real panes; availability is per-entry.
       }
@@ -135,7 +154,7 @@ export function createAgentChatRouter(options: AgentChatRouterOptions): AgentCha
       ];
     },
     async describe(conversationId) {
-      await refreshStatus();
+      await refreshStatusFor(conversationId);
       const herdrSession = herdr.sessions.get(conversationId);
       if (herdrSession) {
         if (herdrSession.agent && (!herdrSession.agentSessionId || herdrSession.agent.trim().toLowerCase() === 'codex')) {

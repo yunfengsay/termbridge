@@ -39,6 +39,7 @@ const MAX_PREVIEW_BYTES = 65_536;
 const REDRAW = '\x1b[2J\x1b[H';
 const PROCESS_INFO_SOURCE = 'rex:process_info';
 const CODEX_INDEX_SOURCE = 'rex:codex_index';
+const OSC7577_RESUME_SOURCE = 'rex:osc7577';
 
 const GENERIC_BLOCK_LABELS = new Set([
   'shell', 'zsh', 'bash', 'sh', 'fish', 'login', 'terminal', 'default', '',
@@ -128,6 +129,23 @@ interface RexProgramStatusResult {
   records?: RexProgramStatusRecord[];
 }
 
+export interface RexProgramResumeRecord {
+  owner?: { pid: number; name?: string } | null;
+  program?: string;
+  cwd?: string;
+  reported_at?: string;
+  chosen?: boolean;
+  trusted?: boolean;
+  rule?: string;
+  untrusted_reason?: string;
+  /** Sensitive: may contain flag tokens; never log or persist to client/history. */
+  command?: string[];
+}
+
+interface RexProgramResumeResult {
+  records?: RexProgramResumeRecord[];
+}
+
 interface RexSizeResult {
   columns?: number;
   rows?: number;
@@ -155,6 +173,8 @@ export interface RexSession {
   command: string;
   cwd?: string;
   agent?: string;
+  /** Program reported by Rex's verified OSC 7577 Program Resume record (safe metadata). */
+  resumeProgram?: string;
   foregroundPid?: number;
   foregroundName?: string;
   agentSessionId?: string;
@@ -172,6 +192,7 @@ export interface RexSession {
   revision: number;
   liveWorking?: boolean;
   lastScreenCheckAt?: number;
+  lastInputAt?: number;
   viewers: HerdrViewer[];
   watching: boolean;
   lastScreen?: string;
@@ -253,14 +274,70 @@ function normalizeAgentToken(raw: string | undefined): string | undefined {
   return undefined;
 }
 
+export interface ResolvedRexResumeIdentity {
+  program?: string;
+  agent?: string;
+  cwd?: string;
+  sessionRef?: HerdrAgentSessionInfo;
+}
+
+/**
+ * Consume Rex's OSC 7577 (`program_resume_records`) as Tier-1 protocol authority
+ * for Agent identity and session ID. Never logs `record.command` (may carry secrets).
+ */
+export function extractRexResumeIdentity(
+  records: readonly RexProgramResumeRecord[] | undefined,
+): ResolvedRexResumeIdentity | undefined {
+  if (!records || records.length === 0) return undefined;
+  const chosen = records.find((rec) => rec.chosen === true) ?? records[0];
+  if (!chosen) return undefined;
+  const rawProgram = nonEmpty(chosen.program)
+    || nonEmpty(chosen.owner?.name)
+    || (Array.isArray(chosen.command) && chosen.command.length > 0 ? nonEmpty(chosen.command[0]) : undefined);
+  const program = rawProgram ? basename(rawProgram.replace(/\\/g, '/')) : undefined;
+  const agent = normalizeAgentToken(program)
+    || normalizeAgentToken(chosen.rule)
+    || normalizeAgentToken(chosen.owner?.name);
+  const cwd = nonEmpty(chosen.cwd);
+
+  let sessionRef: HerdrAgentSessionInfo | undefined;
+  if (agent && Array.isArray(chosen.command) && chosen.command.length > 0) {
+    const argv = chosen.command.filter((part): part is string => typeof part === 'string' && part.length > 0);
+    if (argv.length > 0) {
+      const derived = extractAgentSessionFromProcesses(agent, [
+        {
+          pid: chosen.owner?.pid,
+          name: chosen.owner?.name || program || agent,
+          argv0: argv[0],
+          argv,
+          cwd,
+        },
+      ]);
+      if (derived) {
+        sessionRef = { ...derived, source: OSC7577_RESUME_SOURCE };
+      }
+    }
+  }
+  return {
+    ...(program ? { program } : {}),
+    ...(agent ? { agent } : {}),
+    ...(cwd ? { cwd } : {}),
+    ...(sessionRef ? { sessionRef } : {}),
+  };
+}
+
 export function detectRexAgent(input: {
   statusApp?: string;
+  resumeProgram?: string;
   process?: RexProcessResult;
   blockLabel?: string;
   terminalTitle?: string;
 }): string | undefined {
   const fromStatus = normalizeAgentToken(input.statusApp);
   if (fromStatus) return fromStatus;
+
+  const fromResume = normalizeAgentToken(input.resumeProgram);
+  if (fromResume) return fromResume;
 
   const fg = input.process?.foreground;
   for (const candidate of [fg?.script, fg?.invoked_path, fg?.argv0, fg?.name, fg?.path]) {
@@ -604,7 +681,16 @@ export class RexBridge {
             this.nudgeWatcher(id);
           }
         }
-        if (name === 'program_status_changed' || name === 'process_changed' || name === 'title_changed' || name === 'pwd_changed') {
+        if (
+          name === 'program_status_changed'
+          || name === 'program_resume_changed'
+          || name === 'process_changed'
+          || name === 'title_changed'
+          || name === 'pwd_changed'
+        ) {
+          if (blockId && (name === 'program_resume_changed' || name === 'process_changed')) {
+            this.processSessionCache.delete(blockId);
+          }
           this.scheduleActivityNotify();
         }
       } else if (evtType === 'block_closed' || evtType === 'session_view_changed') {
@@ -741,12 +827,13 @@ export class RexBridge {
       discovered.map(async (item) => {
         const sid = item.rexSessionId;
         const bid = item.block.block_id;
-        const [procRes, pwdRes, titleRes, statusRes, sizeRes] = await Promise.allSettled([
+        const [procRes, pwdRes, titleRes, statusRes, sizeRes, resumeRes] = await Promise.allSettled([
           this.callBlock(sid, bid, 'com.superlogical.terminal.process', {}, 1_500),
           this.callBlock(sid, bid, 'com.superlogical.terminal.pwd', {}, 1_500),
           this.callBlock(sid, bid, 'com.superlogical.terminal.title', {}, 1_500),
           this.callBlock(sid, bid, 'com.superlogical.terminal.program_status', {}, 1_500),
           this.callBlock(sid, bid, 'com.superlogical.terminal.size', {}, 1_500),
+          this.callBlock(sid, bid, 'com.superlogical.terminal.program_resume_records', {}, 1_500),
         ]);
         return {
           proc: procRes.status === 'fulfilled' ? (procRes.value as unknown as RexProcessResult) : undefined,
@@ -754,6 +841,7 @@ export class RexBridge {
           title: titleRes.status === 'fulfilled' ? (titleRes.value as { title?: string }) : undefined,
           programStatus: statusRes.status === 'fulfilled' ? (statusRes.value as unknown as RexProgramStatusResult) : undefined,
           size: sizeRes.status === 'fulfilled' ? (sizeRes.value as unknown as RexSizeResult) : undefined,
+          programResume: resumeRes.status === 'fulfilled' ? (resumeRes.value as unknown as RexProgramResumeResult) : undefined,
         };
       }),
     );
@@ -769,7 +857,11 @@ export class RexBridge {
       seen.add(id);
       const previous = this.sessions.get(id);
 
-      const cwd = nonEmpty(meta.proc?.foreground?.cwd) || nonEmpty(meta.pwd?.path) || previous?.cwd;
+      const resumeIdentity = extractRexResumeIdentity(meta.programResume?.records);
+      const cwd = nonEmpty(meta.proc?.foreground?.cwd)
+        || nonEmpty(meta.pwd?.path)
+        || resumeIdentity?.cwd
+        || previous?.cwd;
       const terminalTitle = nonEmpty(meta.title?.title);
       const blockLabel = nonEmpty(item.block.label);
       const workspace = item.rexSessionLabel || (cwd ? basename(cwd) : item.rexSessionId);
@@ -777,6 +869,7 @@ export class RexBridge {
       const normStatus = normalizeRexProgramStatus(meta.programStatus?.records, previous);
       const agent = detectRexAgent({
         statusApp: normStatus.statusApp,
+        resumeProgram: resumeIdentity?.agent ?? resumeIdentity?.program,
         process: meta.proc,
         blockLabel,
         terminalTitle,
@@ -839,6 +932,7 @@ export class RexBridge {
       session.command = command;
       session.cwd = cwd;
       session.agent = agent;
+      session.resumeProgram = resumeIdentity?.program;
       session.foregroundPid = fgPid;
       session.foregroundName = fgName;
       session.status = status;
@@ -855,8 +949,14 @@ export class RexBridge {
       session.rows = rows;
       session.revision = Math.max(session.revision, item.revision);
 
+      // Protocol-first identity: prefer verified OSC 7577 `program_resume_records`
+      // before falling back to process argv or Codex session_index probing.
       const normalizedAgent = agent?.trim().toLowerCase();
-      if (normalizedAgent === 'codex' || normalizedAgent === 'claude' || normalizedAgent === 'agy') {
+      if (resumeIdentity?.sessionRef) {
+        session.agentSessionRef = resumeIdentity.sessionRef;
+        session.agentSessionId = resumeIdentity.sessionRef.value;
+        this.processSessionCache.delete(session.paneId);
+      } else if (normalizedAgent === 'codex' || normalizedAgent === 'claude' || normalizedAgent === 'agy') {
         const cached = this.processSessionCache.get(session.paneId);
         const matches = cached
           && cached.agent === normalizedAgent
@@ -922,6 +1022,24 @@ export class RexBridge {
     const normalizedAgent = session.agent?.trim().toLowerCase();
     if (normalizedAgent !== 'codex' && normalizedAgent !== 'claude' && normalizedAgent !== 'agy') {
       return undefined;
+    }
+    // Tier 1: OSC 7577 `program_resume_records` from Rex Server.
+    try {
+      const resumeRes = await this.callBlock(
+        session.rexSessionId,
+        session.paneId,
+        'com.superlogical.terminal.program_resume_records',
+        {},
+        1_500,
+      ) as unknown as RexProgramResumeResult;
+      const resumeIdentity = extractRexResumeIdentity(resumeRes.records);
+      if (resumeIdentity?.sessionRef) {
+        session.agentSessionRef = resumeIdentity.sessionRef;
+        session.agentSessionId = resumeIdentity.sessionRef.value;
+        return resumeIdentity.sessionRef;
+      }
+    } catch {
+      /* Older Rex server without program_resume_records; fall back to process probe */
     }
     const fromProcess = await this.probeAgentSessionFromProcess(session);
     if (fromProcess) return fromProcess;
@@ -1111,6 +1229,9 @@ export class RexBridge {
           { data: text },
           RPC_TIMEOUT_MS,
         );
+        session.lastInputAt = Date.now();
+        session.previewFingerprint = undefined;
+        session.contextFingerprint = undefined;
         this.nudgeWatcher(session.id);
       });
     this.inputTails.set(session.id, current);
@@ -1151,7 +1272,10 @@ export class RexBridge {
   private shouldReuseCachedScreen(session: RexSession, cachedFingerprint: string | undefined, fingerprint: string): boolean {
     if (cachedFingerprint !== fingerprint) return false;
     if (session.status === 'working' || session.liveWorking) return false;
-    if (Date.now() - (session.lastScreenCheckAt ?? 0) >= 8_000) return false;
+    if (session.viewers.length > 0) return false;
+    const now = Date.now();
+    if (session.lastInputAt && now - session.lastInputAt < 15_000) return false;
+    if (now - (session.lastScreenCheckAt ?? 0) >= 4_000) return false;
     return true;
   }
 

@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, rm, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { claudeProjectSlug, codexDaysOf, isLocated, locateTranscript, type LocateResult } from './transcriptLocator.js';
+import { claudeProjectSlug, codexDaysOf, isCodexRolloutForSession, isLocated, locateTranscript, type LocateResult } from './transcriptLocator.js';
 
 const pendingOf = (result: LocateResult) => (isLocated(result) ? undefined : result.pending);
 
@@ -150,4 +150,52 @@ test('an absent or unsafe session identity is refused before any filesystem walk
     provider: 'claude', providerSessionId: '66666666-6666-4666-8666-666666666666', home: '/nonexistent',
   });
   assert.equal(isLocated(missingHome), false);
+});
+
+test('Codex continuation rollout segments (_<segmentId>.jsonl) supersede older frozen segments', async () => {
+  const home = await mkdtemp(join(tmpdir(), 'tb-chat-codex-cont-'));
+  try {
+    const created = new Date(2026, 11, 11, 22, 13, 43);
+    const hex = created.getTime().toString(16).padStart(12, '0');
+    const sessionId = `${hex.slice(0, 8)}-${hex.slice(8, 12)}-7000-8000-000000000099`;
+    const segId = '01a26fdc-525f-78a1-bd9a-5852549a0cb1';
+
+    assert.equal(isCodexRolloutForSession(`rollout-2026-12-11T22-13-43-${sessionId}.jsonl`, sessionId), true);
+    assert.equal(isCodexRolloutForSession(`rollout-2026-12-13T06-43-59-${sessionId}_${segId}.jsonl`, sessionId), true);
+    assert.equal(isCodexRolloutForSession(`rollout-2026-12-13T06-43-59-${sessionId}_${segId}.jsonl.bak`, sessionId), false);
+    assert.equal(isCodexRolloutForSession(`rollout-2026-12-13T06-43-59-${sessionId}x.jsonl`, sessionId), false);
+
+    const oldDir = join(home, '.codex', 'sessions', '2026', '12', '11');
+    const newDir = join(home, '.codex', 'sessions', '2026', '12', '13');
+    await mkdir(oldDir, { recursive: true });
+    await mkdir(newDir, { recursive: true });
+
+    const oldPath = join(oldDir, `rollout-2026-12-11T22-13-43-${sessionId}.jsonl`);
+    const newPath = join(newDir, `rollout-2026-12-13T06-43-59-${sessionId}_${segId}.jsonl`);
+    const impostorPath = join(newDir, `rollout-2026-12-13T09-00-00-${sessionId}_impostor.jsonl`);
+
+    await writeFile(oldPath, codexRecords(sessionId));
+    await writeFile(newPath, codexRecords(sessionId));
+    await writeFile(impostorPath, codexRecords('01a00000-0000-7000-8000-ffffffffffff'));
+
+    const oldTime = new Date('2026-12-13T06:43:45.000Z');
+    const newTime = new Date('2026-12-14T22:00:43.000Z');
+    const impostorTime = new Date('2026-12-14T22:05:00.000Z');
+    await utimes(oldPath, oldTime, oldTime);
+    await utimes(newPath, newTime, newTime);
+    await utimes(impostorPath, impostorTime, impostorTime);
+
+    // Derived lookup skips the impostor (wrong session_meta) and prefers the active continuation.
+    const byId = await locateTranscript({ provider: 'codex', providerSessionId: sessionId, home });
+    assert.equal(isLocated(byId) && byId.path, newPath);
+
+    // Even when a stale hook path points to the pre-rollover segment, Codex upgrades to the active continuation.
+    const byStalePath = await locateTranscript({
+      provider: 'codex',
+      providerSessionId: sessionId,
+      sessionRef: { kind: 'path', value: oldPath },
+      home,
+    });
+    assert.equal(isLocated(byStalePath) && byStalePath.path, newPath);
+  } finally { await rm(home, { recursive: true, force: true }); }
 });

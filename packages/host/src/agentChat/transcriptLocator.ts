@@ -52,8 +52,29 @@ export function isLocated(result: LocateResult): result is LocatedTranscript {
 const VERIFY_RECORD_LIMIT = 400;
 const VERIFY_BYTES = 512 * 1024;
 /** Codex stores rollouts under year/month/day; nothing deeper is walked. */
-const CODEX_SCAN_DEPTH = 3;
-const CODEX_SCAN_DIRS = 8;
+const CODEX_SCAN_DAYS = 120;
+const CODEX_MAX_CANDIDATES = 8;
+
+/**
+ * Matches both original Codex rollouts (`rollout-<ts>-<sessionId>.jsonl`) and
+ * continuation/split rollout segments (`rollout-<ts>-<sessionId>_<segmentId>.jsonl`).
+ */
+export function isCodexRolloutForSession(fileName: string, sessionId: string): boolean {
+  if (!fileName.endsWith('.jsonl')) return false;
+  const stem = fileName.slice(0, -'.jsonl'.length);
+  if (stem === sessionId || stem.endsWith(`-${sessionId}`)) return true;
+  const marker = `-${sessionId}_`;
+  const idx = stem.lastIndexOf(marker);
+  if (idx >= 0) {
+    const suffix = stem.slice(idx + marker.length);
+    return /^[0-9a-zA-Z-]+$/.test(suffix);
+  }
+  if (stem.startsWith(`${sessionId}_`)) {
+    const suffix = stem.slice(sessionId.length + 1);
+    return /^[0-9a-zA-Z-]+$/.test(suffix);
+  }
+  return false;
+}
 
 export interface LocateOptions {
   provider: AgentChatProvider;
@@ -71,11 +92,19 @@ export async function locateTranscript(options: LocateOptions): Promise<LocateRe
   }
   const home = options.home ?? homedir();
 
-  // 1. Herdr's own reference wins when it names a file.
+  // 1. Herdr's own reference wins when it names a file. For Codex, if a newer
+  // verified continuation segment (`...-<sessionId>_<segment>.jsonl`) exists
+  // for the exact same session id, prefer the active continuation file.
   if (options.sessionRef?.kind === 'path' && options.sessionRef.value) {
     const path = options.sessionRef.value;
     const verdict = await verifyTranscript(path, provider, providerSessionId);
-    if (verdict === 'match') return { path, provider };
+    if (verdict === 'match') {
+      if (provider === 'codex') {
+        const continued = await newerCodexContinuation(home, providerSessionId, path);
+        if (continued) return { path: continued, provider };
+      }
+      return { path, provider };
+    }
     if (verdict === 'unwritten') return { reason: 'Herdr 报告的记录文件还没有写入内容。', pending: true };
     return { reason: 'Herdr 报告的记录文件与该会话标识不一致，已停用对话模式。' };
   }
@@ -128,51 +157,128 @@ export function claudeProjectSlug(cwd: string): string {
 }
 
 /**
- * Codex names each rollout after its own session id inside a dated directory.
- * Newest dates are visited first purely to shorten the walk — the id inside the
- * file, not its position, is what accepts it.
+ * Codex names each rollout after its own session id inside a dated directory,
+ * and may roll long or interrupted threads over into a newer continuation file
+ * (`rollout-<ts>-<sessionId>_<segmentId>.jsonl`) under a later date directory.
  *
- * A time-ordered (v7) id names its own day, so that directory is read first.
- * Without it, a resumed session older than the walk's reach would look like one
- * that has not written its record yet, and be shown as an empty conversation.
+ * Newest dated directories are scanned first so an active continuation file
+ * always precedes an older frozen segment; every candidate is still verified
+ * against its own `session_meta` header before acceptance.
+ *
+ * For older v7 ids beyond the recent-day walk, `codexDaysOf(sessionId)` checks
+ * the creation day directly so resumed threads from weeks ago are still found.
  */
 async function codexCandidates(home: string, sessionId: string): Promise<string[]> {
   const root = join(home, '.codex', 'sessions');
-  const found: string[] = [];
-  for (const day of codexDaysOf(sessionId)) {
-    const directory = join(root, ...day);
+  const seen = new Set<string>();
+  const matched: string[] = [];
+  const add = (fullPath: string): void => {
+    if (!seen.has(fullPath)) {
+      seen.add(fullPath);
+      matched.push(fullPath);
+    }
+  };
+
+  const createdDays = codexDaysOf(sessionId);
+  const minDayKey = createdDays.length > 0
+    ? [...createdDays].map((parts) => parts.join('/')).sort()[0]
+    : undefined;
+  const minYear = minDayKey?.slice(0, 4);
+  const minMonth = minDayKey?.slice(0, 7);
+
+  let scannedDays = 0;
+  const years = await listSortedDirs(root);
+  for (const year of years) {
+    if (minYear && /^\d{4}$/.test(year) && year < minYear) break;
+    const months = await listSortedDirs(join(root, year));
+    for (const month of months) {
+      const monthKey = `${year}/${month}`;
+      if (minMonth && /^\d{4}\/\d{2}$/.test(monthKey) && monthKey < minMonth) break;
+      const days = await listSortedDirs(join(root, year, month));
+      for (const day of days) {
+        const dayKey = `${year}/${month}/${day}`;
+        if (minDayKey && /^\d{4}\/\d{2}\/\d{2}$/.test(dayKey) && dayKey < minDayKey) break;
+        if (scannedDays >= CODEX_SCAN_DAYS) break;
+        scannedDays += 1;
+        const dir = join(root, year, month, day);
+        await collectCodexMatchesInDir(dir, sessionId, add);
+        if (matched.length >= CODEX_MAX_CANDIDATES) break;
+      }
+      if (scannedDays >= CODEX_SCAN_DAYS || matched.length >= CODEX_MAX_CANDIDATES) break;
+    }
+    if (scannedDays >= CODEX_SCAN_DAYS || matched.length >= CODEX_MAX_CANDIDATES) break;
+  }
+
+  for (const day of createdDays) {
+    await collectCodexMatchesInDir(join(root, ...day), sessionId, add);
+  }
+
+  if (matched.length <= 1) return matched;
+  const withStat = await Promise.all(
+    matched.map(async (filePath) => {
+      try {
+        const info = await stat(filePath);
+        return { filePath, mtimeMs: info.mtimeMs };
+      } catch {
+        return { filePath, mtimeMs: 0 };
+      }
+    }),
+  );
+  withStat.sort((left, right) => right.mtimeMs - left.mtimeMs || right.filePath.localeCompare(left.filePath));
+  return withStat.map((entry) => entry.filePath);
+}
+
+async function newerCodexContinuation(home: string, sessionId: string, currentPath: string): Promise<string | undefined> {
+  const candidates = await codexCandidates(home, sessionId);
+  if (candidates.length === 0) return undefined;
+  let currentMtime = 0;
+  try {
+    currentMtime = (await stat(currentPath)).mtimeMs;
+  } catch {
+    currentMtime = 0;
+  }
+  for (const candidate of candidates) {
+    if (candidate === currentPath) return undefined;
     try {
-      const name = (await readdir(directory)).find((entry) => entry.endsWith(`${sessionId}.jsonl`));
-      if (name) return [join(directory, name)];
+      const info = await stat(candidate);
+      if (info.mtimeMs <= currentMtime) continue;
     } catch {
-      // No rollouts that day; the walk below still runs.
+      continue;
+    }
+    if ((await verifyTranscript(candidate, 'codex', sessionId)) === 'match') {
+      return candidate;
     }
   }
-  await walk(root, CODEX_SCAN_DEPTH);
-  return found;
+  return undefined;
+}
 
-  async function walk(directory: string, depth: number): Promise<void> {
-    if (found.length > 0) return;
-    let entries;
-    try {
-      entries = await readdir(directory, { withFileTypes: true });
-    } catch {
-      return;
-    }
-    const names = entries.sort((left, right) => right.name.localeCompare(left.name));
-    for (const entry of names) {
-      if (entry.isFile() && entry.name.endsWith(`${sessionId}.jsonl`)) {
-        found.push(join(directory, entry.name));
-        return;
-      }
-    }
-    if (depth <= 0) return;
-    let visited = 0;
-    for (const entry of names) {
-      if (!entry.isDirectory()) continue;
-      if (visited++ >= CODEX_SCAN_DIRS) return;
-      await walk(join(directory, entry.name), depth - 1);
-      if (found.length > 0) return;
+async function listSortedDirs(directory: string): Promise<string[]> {
+  try {
+    const entries = await readdir(directory, { withFileTypes: true });
+    return entries
+      .filter((entry) => entry.isDirectory())
+      .map((entry) => entry.name)
+      .sort((left, right) => right.localeCompare(left));
+  } catch {
+    return [];
+  }
+}
+
+async function collectCodexMatchesInDir(
+  directory: string,
+  sessionId: string,
+  add: (fullPath: string) => void,
+): Promise<void> {
+  let names: string[];
+  try {
+    names = await readdir(directory);
+  } catch {
+    return;
+  }
+  names.sort((left, right) => right.localeCompare(left));
+  for (const name of names) {
+    if (isCodexRolloutForSession(name, sessionId)) {
+      add(join(directory, name));
     }
   }
 }

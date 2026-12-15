@@ -8,6 +8,7 @@
  * a pane, so this module has no way to do any of those things.
  */
 
+import { watch, type FSWatcher } from 'node:fs';
 import {
   externalSessionCapabilities,
   NO_STRUCTURED_HISTORY,
@@ -24,6 +25,12 @@ import { isLocated, locateTranscript, type AgentSessionRef, type LocateResult } 
 
 /** How often a watched transcript is checked for appended records. */
 export const POLL_INTERVAL_MS = 600;
+/** Debounce for fs.watch-triggered incremental reads so bursts coalesce cleanly. */
+export const FILE_WATCH_DEBOUNCE_MS = 40;
+/** How often a quiet Codex conversation checks for a rolled-over continuation file. */
+export const ROLLOVER_CHECK_MS = 3_000;
+/** How long a cached Codex rollout path is reused on non-forced lookups. */
+const CODEX_LOCATION_TTL_MS = 15_000;
 /**
  * How long a "no structured record" verdict is trusted before it is re-checked.
  * Locating a transcript verifies the session id inside the file, so repeating it
@@ -130,6 +137,9 @@ export interface AgentChatServiceOptions {
   home?: string;
   pollIntervalMs?: number;
   bindRetryMs?: number;
+  rolloverCheckMs?: number;
+  /** Event-driven fs.watch for sub-100ms updates; defaults on when polling normally. */
+  watchFiles?: boolean;
   recordOverdueMs?: number;
   log?: (message: string) => void;
 }
@@ -143,6 +153,7 @@ function providerOf(agent: string | undefined): AgentChatProvider | undefined {
 export class AgentChatService {
   private readonly conversations = new Map<string, WatchedConversation>();
   private readonly timers = new Map<string, ReturnType<typeof setInterval>>();
+  private readonly fileWatchers = new Map<string, { path: string; watcher: FSWatcher; debounce?: ReturnType<typeof setTimeout> }>();
   private readonly pollTails = new Map<string, Promise<void>>();
   /** Keyed by provider session id, so a pane that restarts is re-verified. */
   private readonly locations = new Map<string, { path?: string; reason?: string; pending?: boolean; at: number }>();
@@ -159,6 +170,8 @@ export class AgentChatService {
   private readonly attempts = new Map<number, { revoked: boolean }>();
   /** When each unbound conversation last looked for its record. */
   private readonly bindCheckedAt = new WeakMap<WatchedConversation, number>();
+  /** When each bound Codex conversation last checked for a continuation rollover file. */
+  private readonly rolloverCheckedAt = new WeakMap<WatchedConversation, number>();
   /**
    * The `degraded` notice each conversation's subscribers were last sent.
    * Capabilities only travel with a snapshot or an append, so a notice that
@@ -264,6 +277,12 @@ export class AgentChatService {
           // It was just looked for; the next look waits its turn.
           if (!conversation.bound) this.bindCheckedAt.set(conversation, Date.now());
         }
+      }
+      // If this Codex conversation is already open, verify it hasn't rolled over
+      // to a newer continuation file before handing a fresh subscriber the snapshot.
+      if (conversation.bound && provider === 'codex') {
+        await this.maybeRotateCodex(conversationId, conversation, descriptor, true);
+        if (revoked()) return;
       }
       conversation.applyHerdrStatus(descriptor.status);
 
@@ -439,13 +458,16 @@ export class AgentChatService {
     const delivered = conversation.delivery.markDelivered(requestId);
     if (delivered) this.emitDelivery(clientId, subscriber.generation, delivered.delivery);
     // Read straight away so a fast Agent's own record can upgrade the receipt
-    // to `observed` without the client waiting for the next polling tick.
-    await this.poll(conversationId);
+    // to `observed` without the client waiting for the next polling tick or
+    // blocking on an external Herdr/Rex status refresh.
+    await this.poll(conversationId, { transcriptOnly: true });
   }
 
   /** Release every watcher. Called when the Host shuts down. */
   stop(): void {
-    for (const conversationId of [...this.timers.keys()]) this.stopWatching(conversationId);
+    for (const conversationId of new Set([...this.timers.keys(), ...this.fileWatchers.keys()])) {
+      this.stopWatching(conversationId);
+    }
     this.conversations.clear();
     this.locations.clear();
   }
@@ -464,9 +486,12 @@ export class AgentChatService {
     const key = `${provider}:${descriptor.providerSessionId}`;
     const cached = this.locations.get(key);
     const now = Date.now();
-    // A found path stays found; only the negative verdict expires, so a session
-    // whose records appear later is picked up without re-verifying every pane.
-    if (cached?.path) return { path: cached.path, provider };
+    // Claude keeps one file per session id; Codex may roll over into a newer
+    // continuation segment (`...-<id>_<segment>.jsonl`), so forced lookups and
+    // expired Codex entries re-check the filesystem.
+    if (cached?.path && (provider !== 'codex' || (!force && now - cached.at < CODEX_LOCATION_TTL_MS))) {
+      return { path: cached.path, provider };
+    }
     if (!force && cached && now - cached.at < AVAILABILITY_TTL_MS) {
       return { reason: cached.reason ?? NO_STRUCTURED_HISTORY, ...(cached.pending ? { pending: true as const } : {}) };
     }
@@ -513,10 +538,51 @@ export class AgentChatService {
       return true;
     }
     const receipts = await conversation.bind(bindingOf(this.options.hostId, descriptor, provider), located.path);
+    this.syncFileWatcher(conversationId, conversation);
     this.emitReceipts(conversation, receipts);
     // A snapshot, not an append: the client has been showing an empty page
     // under this same subscription, and the record replaces it wholesale.
     for (const subscriber of conversation.listSubscribers()) this.emitSnapshot(conversation, subscriber);
+    return true;
+  }
+
+  /**
+   * Check whether Codex has rolled this session over into a newer continuation
+   * segment (`rollout-...-<sessionId>_<segment>.jsonl`) and switch seamlessly.
+   */
+  private async maybeRotateCodex(
+    conversationId: string,
+    conversation: WatchedConversation,
+    descriptor: ConversationDescriptor | undefined,
+    force = false,
+  ): Promise<boolean> {
+    if (!conversation.bound || conversation.binding.provider !== 'codex') return false;
+    const sessionId = descriptor?.providerSessionId || conversation.binding.providerSessionId;
+    if (!sessionId) return false;
+    const now = Date.now();
+    const interval = this.options.rolloverCheckMs ?? ROLLOVER_CHECK_MS;
+    if (!force && now - (this.rolloverCheckedAt.get(conversation) ?? 0) < interval) return false;
+    this.rolloverCheckedAt.set(conversation, now);
+
+    const probeDescriptor: ConversationDescriptor = descriptor ?? {
+      conversationId,
+      paneId: conversation.binding.paneId ?? '',
+      agent: 'codex',
+      providerSessionId: sessionId,
+      cwd: conversation.binding.cwd,
+      status: conversation.currentStatus,
+    };
+    const located = await this.locate(probeDescriptor, 'codex', true);
+    if (this.conversations.get(conversationId) !== conversation) return false;
+    if (!isLocated(located) || located.path === conversation.transcriptPath) return false;
+
+    const lost = await conversation.rotateTo(located.path);
+    if (this.conversations.get(conversationId) !== conversation) return false;
+    this.syncFileWatcher(conversationId, conversation);
+    this.emitReceipts(conversation, lost);
+    for (const subscriber of conversation.listSubscribers()) {
+      this.emitSnapshot(conversation, subscriber);
+    }
     return true;
   }
 
@@ -550,7 +616,14 @@ export class AgentChatService {
     this.conversations.delete(conversationId);
   }
 
+  private get fileWatchEnabled(): boolean {
+    if (this.options.watchFiles !== undefined) return this.options.watchFiles;
+    return (this.options.pollIntervalMs ?? POLL_INTERVAL_MS) < 60_000;
+  }
+
   private startWatching(conversationId: string): void {
+    const conversation = this.conversations.get(conversationId);
+    if (conversation) this.syncFileWatcher(conversationId, conversation);
     if (this.timers.has(conversationId)) return;
     const interval = this.options.pollIntervalMs ?? POLL_INTERVAL_MS;
     const timer = setInterval(() => void this.poll(conversationId), interval);
@@ -558,7 +631,50 @@ export class AgentChatService {
     this.timers.set(conversationId, timer);
   }
 
+  private syncFileWatcher(conversationId: string, conversation: WatchedConversation): void {
+    if (!this.fileWatchEnabled) return;
+    const path = conversation.transcriptPath;
+    const existing = this.fileWatchers.get(conversationId);
+    if (!path) {
+      if (existing) this.closeFileWatcher(conversationId);
+      return;
+    }
+    if (existing?.path === path) return;
+    if (existing) this.closeFileWatcher(conversationId);
+
+    try {
+      const watcher = watch(path, { persistent: false }, (eventType) => {
+        const entry = this.fileWatchers.get(conversationId);
+        if (!entry || entry.watcher !== watcher) return;
+        if (entry.debounce) return;
+        const transcriptOnly = eventType === 'change';
+        entry.debounce = setTimeout(() => {
+          entry.debounce = undefined;
+          void this.poll(conversationId, { transcriptOnly });
+        }, FILE_WATCH_DEBOUNCE_MS);
+        entry.debounce.unref?.();
+      });
+      watcher.on('error', () => {
+        if (this.fileWatchers.get(conversationId)?.watcher !== watcher) return;
+        this.closeFileWatcher(conversationId);
+        void this.poll(conversationId);
+      });
+      this.fileWatchers.set(conversationId, { path, watcher });
+    } catch {
+      // Fall back to the periodic timer when fs.watch is unavailable for this path.
+    }
+  }
+
+  private closeFileWatcher(conversationId: string): void {
+    const existing = this.fileWatchers.get(conversationId);
+    if (!existing) return;
+    if (existing.debounce) clearTimeout(existing.debounce);
+    try { existing.watcher.close(); } catch { /* already closed */ }
+    this.fileWatchers.delete(conversationId);
+  }
+
   private stopWatching(conversationId: string): void {
+    this.closeFileWatcher(conversationId);
     const timer = this.timers.get(conversationId);
     if (!timer) return;
     clearInterval(timer);
@@ -570,50 +686,82 @@ export class AgentChatService {
    * rather than dropped, so a caller that awaits this always sees the effect of
    * its own turn — a dropped pass would silently lose a send receipt.
    */
-  poll(conversationId: string): Promise<void> {
+  poll(conversationId: string, options: { transcriptOnly?: boolean } = {}): Promise<void> {
     const previous = this.pollTails.get(conversationId) ?? Promise.resolve();
-    const current = previous.catch(() => undefined).then(() => this.pollNow(conversationId));
+    const current = previous.catch(() => undefined).then(() => this.pollNow(conversationId, options));
     this.pollTails.set(conversationId, current);
     return current.finally(() => {
       if (this.pollTails.get(conversationId) === current) this.pollTails.delete(conversationId);
     });
   }
 
-  private async pollNow(conversationId: string): Promise<void> {
+  private async pollNow(conversationId: string, options: { transcriptOnly?: boolean } = {}): Promise<void> {
     const conversation = this.conversations.get(conversationId);
     if (!conversation || conversation.subscriberCount === 0) return;
     try {
+      // Fast path for bound conversations: read appended transcript bytes FIRST
+      // so slow external Herdr/Rex RPCs never delay live chat messages or receipts.
+      let appendedCount = 0;
+      if (conversation.bound) {
+        const result = await conversation.poll();
+        if (result.rewound) {
+          this.emitReceipts(conversation, result.receipts);
+          for (const subscriber of conversation.listSubscribers()) {
+            this.emitSnapshot(conversation, subscriber);
+          }
+          return;
+        }
+        this.emitReceipts(conversation, result.receipts);
+        appendedCount = result.appended.length;
+        if (appendedCount > 0) {
+          this.emitAppend(conversationId, conversation, result.appended);
+        }
+        if (options.transcriptOnly) return;
+      }
+
       const descriptor = await this.options.backend.describe(conversationId).catch(() => undefined);
       const statusChanged = descriptor ? conversation.applyHerdrStatus(descriptor.status) : false;
       // A send whose confirmation window closed is reported, not forgotten: a
       // dropped matcher would leave its client showing "sending" forever.
       this.emitReceipts(conversation, conversation.delivery.expire());
-      if (!conversation.bound && descriptor && await this.bindPending(conversationId, conversation, descriptor)) return;
-      const result = await conversation.poll();
-      if (result.rewound) {
+      if (!conversation.bound) {
+        if (descriptor && await this.bindPending(conversationId, conversation, descriptor)) return;
+        const result = await conversation.poll();
         this.emitReceipts(conversation, result.receipts);
-        for (const subscriber of conversation.listSubscribers()) {
-          this.emitSnapshot(conversation, subscriber);
-        }
+        const capabilities = conversation.capabilities();
+        const noticeChanged = capabilities.degraded !== this.announced.get(conversation);
+        if (result.appended.length === 0 && !statusChanged && !noticeChanged) return;
+        this.emitAppend(conversationId, conversation, result.appended);
         return;
       }
-      this.emitReceipts(conversation, result.receipts);
+
+      // If a watched Codex file went quiet, check whether Codex rolled it over
+      // into a newer continuation segment (`...-<sessionId>_<segment>.jsonl`).
+      if (appendedCount === 0 && await this.maybeRotateCodex(conversationId, conversation, descriptor)) {
+        return;
+      }
+
       const capabilities = conversation.capabilities();
       const noticeChanged = capabilities.degraded !== this.announced.get(conversation);
-      if (result.appended.length === 0 && !statusChanged && !noticeChanged) return;
-      this.announced.set(conversation, capabilities.degraded);
-      for (const subscriber of conversation.listSubscribers()) {
-        this.options.sink.append(subscriber.clientId, {
-          conversationId,
-          generation: subscriber.generation,
-          status: conversation.currentStatus,
-          capabilities,
-          messages: result.appended,
-          seq: conversation.highestSeq,
-        });
-      }
+      if (!statusChanged && !noticeChanged) return;
+      this.emitAppend(conversationId, conversation, []);
     } catch (error) {
       this.options.log?.(`[host] agent chat poll failed for ${conversationId}: ${readError(error)}`);
+    }
+  }
+
+  private emitAppend(conversationId: string, conversation: WatchedConversation, messages: AgentChatMessage[]): void {
+    const capabilities = conversation.capabilities();
+    this.announced.set(conversation, capabilities.degraded);
+    for (const subscriber of conversation.listSubscribers()) {
+      this.options.sink.append(subscriber.clientId, {
+        conversationId,
+        generation: subscriber.generation,
+        status: conversation.currentStatus,
+        capabilities,
+        messages,
+        seq: conversation.highestSeq,
+      });
     }
   }
 

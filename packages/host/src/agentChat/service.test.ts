@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { appendFile, mkdtemp, mkdir, rm, writeFile, stat } from 'node:fs/promises';
+import { appendFile, mkdtemp, mkdir, rm, utimes, writeFile, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -642,5 +642,151 @@ test('history pages backwards without re-reading the whole file', async () => {
     assert.equal(stale.ok, false);
     const stranger = await h.service.loadEarlier(9, CONVERSATION, 1, 0);
     assert.equal(stranger.ok, false);
+  } finally { await h.dispose(); }
+});
+
+test('a bound Codex conversation rotates seamlessly to a newer continuation rollout segment', async () => {
+  const home = await mkdtemp(join(tmpdir(), 'tb-chat-codex-rotate-'));
+  const created = new Date(2026, 11, 11, 22, 13, 43);
+  const hex = created.getTime().toString(16).padStart(12, '0');
+  const sessionId = `${hex.slice(0, 8)}-${hex.slice(8, 12)}-7000-8000-000000000088`;
+  const oldDir = join(home, '.codex', 'sessions', '2026', '12', '11');
+  const newDir = join(home, '.codex', 'sessions', '2026', '12', '13');
+  await mkdir(oldDir, { recursive: true });
+  const oldPath = join(oldDir, `rollout-2026-12-11T22-13-43-${sessionId}.jsonl`);
+  const codexMeta = JSON.stringify({ timestamp: '2026-12-11T22:13:43.000Z', type: 'session_meta', payload: { session_id: sessionId, cwd: CWD } }) + '\n';
+  const codexMsg = (id: string, role: 'user' | 'assistant', text: string) => JSON.stringify({
+    timestamp: '2026-12-13T14:43:40.000Z',
+    type: 'response_item',
+    payload: { type: 'message', id, role, content: [{ type: role === 'user' ? 'input_text' : 'output_text', text }] },
+  }) + '\n';
+  await writeFile(oldPath, codexMeta + codexMsg('m1', 'user', '旧文件提问') + codexMsg('m2', 'assistant', '旧文件回复'));
+  const oldTime = new Date('2026-12-13T06:43:45.000Z');
+  await utimes(oldPath, oldTime, oldTime);
+
+  const snapshots: Array<{ clientId: number; event: AgentChatSnapshotEvent }> = [];
+  const appends: Array<{ clientId: number; event: AgentChatAppendEvent }> = [];
+  const descriptor: ConversationDescriptor = {
+    conversationId: CONVERSATION, paneId: 'wZ:p3', agent: 'codex',
+    providerSessionId: sessionId, sessionRef: { kind: 'id', value: sessionId },
+    workspace: 'demo', title: '产品设计', cwd: CWD, status: 'working',
+  };
+  const service = new AgentChatService({
+    hostId: 'host-1',
+    home,
+    pollIntervalMs: 1_000_000,
+    rolloverCheckMs: 0,
+    backend: {
+      list: async () => [descriptor],
+      describe: async () => descriptor,
+      deliver: async () => {},
+    },
+    sink: {
+      snapshot: (clientId, event) => snapshots.push({ clientId, event }),
+      append: (clientId, event) => appends.push({ clientId, event }),
+      delivery: () => {},
+    },
+  });
+  try {
+    await service.subscribe(5, CONVERSATION, 1, 'req-codex');
+    assert.equal(snapshots.length, 1);
+    assert.deepEqual(
+      snapshots[0]!.event.messages.map((m) => m.blocks[0]!.type === 'text' ? m.blocks[0]!.text : ''),
+      ['旧文件提问', '旧文件回复'],
+    );
+
+    // Codex rolls over mid-session into a new continuation rollout file under a newer date dir.
+    await mkdir(newDir, { recursive: true });
+    const newPath = join(newDir, `rollout-2026-12-13T06-43-59-${sessionId}_01a26fdc-525f-78a1-bd9a-5852549a0cb1.jsonl`);
+    await writeFile(newPath, codexMeta + codexMsg('m3', 'assistant', '续写文件的新回复'));
+    const newTime = new Date('2026-12-14T22:00:43.000Z');
+    await utimes(newPath, newTime, newTime);
+
+    await service.poll(CONVERSATION);
+    assert.equal(snapshots.length, 2, 'rollover must push a replacement snapshot to active subscribers');
+    assert.deepEqual(
+      snapshots[1]!.event.messages.map((m) => m.blocks[0]!.type === 'text' ? m.blocks[0]!.text : ''),
+      ['续写文件的新回复'],
+    );
+
+    // Further appends to the new continuation file stream incrementally as appends.
+    await appendFile(newPath, codexMsg('m4', 'assistant', '后续实时输出'));
+    await service.poll(CONVERSATION);
+    assert.equal(appends.length >= 1, true);
+    const lastTexts = appends.at(-1)!.event.messages.map((m) => m.blocks[0]!.type === 'text' ? m.blocks[0]!.text : '');
+    assert.deepEqual(lastTexts, ['后续实时输出']);
+  } finally {
+    service.stop();
+    await rm(home, { recursive: true, force: true });
+  }
+});
+
+test('event-driven fs.watch pushes appended records immediately without waiting on poll interval or describe()', async () => {
+  const home = await mkdtemp(join(tmpdir(), 'tb-chat-watch-'));
+  const dir = join(home, '.claude', 'projects', claudeProjectSlug(CWD));
+  await mkdir(dir, { recursive: true });
+  const path = join(dir, `${SESSION}.jsonl`);
+  await writeFile(path, modeRecord() + userRecord('u1', '第一条'));
+
+  let describeCalls = 0;
+  const appends: Array<{ clientId: number; event: AgentChatAppendEvent }> = [];
+  const descriptor: ConversationDescriptor = {
+    conversationId: CONVERSATION, paneId: 'wZ:p1', agent: 'claude',
+    providerSessionId: SESSION, sessionRef: { kind: 'id', value: SESSION },
+    workspace: 'demo', title: 'demo', cwd: CWD, status: 'idle',
+  };
+  const service = new AgentChatService({
+    hostId: 'host-1',
+    home,
+    pollIntervalMs: 1_000_000,
+    watchFiles: true,
+    backend: {
+      list: async () => [descriptor],
+      describe: async () => { describeCalls += 1; return descriptor; },
+      deliver: async () => {},
+    },
+    sink: {
+      snapshot: () => {},
+      append: (clientId, event) => appends.push({ clientId, event }),
+      delivery: () => {},
+    },
+  });
+  try {
+    await service.subscribe(5, CONVERSATION, 1, 'req-watch');
+    const describeBefore = describeCalls;
+    await appendFile(path, assistantRecord('a-live', '毫秒级实时到达'));
+    const deadline = Date.now() + 2_000;
+    while (appends.length === 0 && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    assert.equal(appends.length >= 1, true, 'fs.watch should push new transcript records without timer tick');
+    assert.equal(appends[0]!.event.messages[0]!.blocks[0]!.type === 'text' && appends[0]!.event.messages[0]!.blocks[0]!.text, '毫秒级实时到达');
+    assert.equal(describeCalls, describeBefore, 'fast transcript push must not block on external describe() RPC');
+  } finally {
+    service.stop();
+    await rm(home, { recursive: true, force: true });
+  }
+});
+
+test('transcript appends are emitted immediately even while backend.describe() is stalled', async () => {
+  const h = await harness();
+  try {
+    await h.service.subscribe(5, CONVERSATION, 1, 'req-1');
+    await appendFile(h.path, assistantRecord('a-fast', '不被卡住的流式输出'));
+    let releaseDescribe!: () => void;
+    h.gate.hold = new Promise<void>((resolve) => { releaseDescribe = resolve; });
+
+    const pollPromise = h.service.poll(CONVERSATION);
+    const deadline = Date.now() + 1_000;
+    while (h.appends.length === 0 && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 15));
+    }
+    assert.equal(h.appends.length, 1, 'appended message must emit before slow describe() resolves');
+    assert.equal(
+      h.appends[0]!.event.messages[0]!.blocks[0]!.type === 'text' && h.appends[0]!.event.messages[0]!.blocks[0]!.text,
+      '不被卡住的流式输出',
+    );
+    releaseDescribe();
+    await pollPromise;
   } finally { await h.dispose(); }
 });

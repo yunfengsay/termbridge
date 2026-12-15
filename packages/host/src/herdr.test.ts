@@ -360,6 +360,44 @@ describe('HerdrBridge', () => {
     });
   });
 
+  it('re-checks idle panes after 4s or right after input even when revision and Herdr status stay flat', async () => {
+    const previousScreen = paneText;
+    const previousStatus = agentStatus;
+    try {
+      agentStatus = 'idle';
+      paneText = '● 上一轮已完成。\n────────────────────────────────────\n>\n────────────────────────────────────\nctx 27.4%\n';
+      requests.length = 0;
+      const bridge = new HerdrBridge({ socketPath, onOutput() {}, onExit() {} });
+      await bridge.refresh();
+      const session = bridge.sessions.get('herdr:w1:p1')!;
+      await bridge.getPreview(session);
+      assert.equal(effectiveHerdrStatus(session), 'idle');
+      assert.equal(requests.filter((r) => r.method === 'pane.read').length, 1);
+
+      // In-place spinner starts while Herdr keeps revision and status='idle'.
+      paneText = '⣿  Implementing a debounce... 20s\n>\nctx 27.4% · 74 tok/s\n';
+      session.lastScreenCheckAt = Date.now() - 5_000;
+      await bridge.getPreview(session);
+      assert.equal(session.liveWorking, true);
+      assert.equal(effectiveHerdrStatus(session), 'working');
+      assert.equal(requests.filter((r) => r.method === 'pane.read').length, 2);
+
+      // Back to idle, then user sends input: cache must invalidate immediately (<4s).
+      paneText = '● 这一轮完成了。\n────────────────────────────────────\n>\n────────────────────────────────────\nctx 28.0%\n';
+      await bridge.getPreview(session);
+      assert.equal(effectiveHerdrStatus(session), 'idle');
+      paneText = '⣿  Working...\n>\nctx 28.0%\n';
+      bridge.write(session, Buffer.from('test\r'));
+      await new Promise((resolve) => setTimeout(resolve, 40));
+      await bridge.getPreview(session);
+      assert.equal(session.liveWorking, true);
+      assert.equal(effectiveHerdrStatus(session), 'working');
+    } finally {
+      paneText = previousScreen;
+      agentStatus = previousStatus;
+    }
+  });
+
   for (const consumer of ['preview', 'context', 'mobile'] as const) {
     it(`observes an alternate-screen ${consumer} without scrolling the running application`, async () => {
       const previousRevision = paneRevision;
@@ -672,6 +710,51 @@ ctx ███████░······· 49.7% · -- tok/s · gemini-weekly 9.
 ctx ████··········· 27.6% · -- tok/s · gemini-weekly 9.7% (10h36m)
 `;
     assert.equal(detectPaneWorkingStatus(activeToolOnlyScreen), true);
+
+    // Narrow mobile-wrapped Agy braille spinner (`⣿` + wrapped ctx/weekly footer)
+    const wrappedAgySpinnerScreen = `
+> 自己测试一下，是不是 FIM 模式的？
+⣿  Implementing a debounce and in-flight
+cancellation mechanism prevents prediction
+request queu... 20s
+
+>
+
+ctx ████············ 27.4% · 74 tok/s · gemini-
+weekly 78% (5d9h)
+`;
+    assert.equal(detectPaneWorkingStatus(wrappedAgySpinnerScreen), true);
+
+    // Codex working line sits 5+ lines from bottom above Tip, composer, model and warnings.
+    const codexWorkingScreen = `
+• Ran ps -p 34559 -o pid=,ppid=,etime=,comm= …
+  └ before=13.64 GB after=10.38 GB
+• Working (6m 30s • esc to interrupt)
+  └ Tip: For models with adjustable reasoning, press ⌥. to increase reasoning effort.
+› Ask Codex to do anything
+  GPT-6.2-Sol high · ~/code/canvas-three-gpu · 清理磁盘
+  ← for agents · ? for shortcuts                       ⚠ 5 warnings · f2 to view
+`;
+    assert.equal(detectPaneWorkingStatus(codexWorkingScreen), true);
+
+    const codexIdleScreen = `
+• 发布完成，所有测试均已通过。
+─ Worked for 3m 52s ────────────────────
+› Ask Codex to do anything
+  GPT-6.2-Sol high · ~/code/canvas-three-gpu · 清理磁盘
+  ← for agents · ? for shortcuts
+`;
+    assert.equal(detectPaneWorkingStatus(codexIdleScreen), false);
+
+    // Prose mentioning "esc to cancel" on an idle/done screen must not false-positive.
+    const proseMentioningEscScreen = `
+  说明：用户可按 Tab / Esc to cancel 取消幽灵补全。
+────────────────────────────────────────────────────────────────────────────────
+>
+────────────────────────────────────────────────────────────────────────────────
+ctx ████··········· 28.0% · -- tok/s · gemini-weekly 78% (5d9h)
+`;
+    assert.equal(detectPaneWorkingStatus(proseMentioningEscScreen), false);
 
     assert.equal(effectiveHerdrStatus({ status: 'done', liveWorking: true }), 'working');
     assert.equal(effectiveHerdrStatus({ status: 'done', liveWorking: false }), 'done');
@@ -1379,6 +1462,94 @@ describe('HerdrBridge pane.process_info session identity fallback', () => {
           { method: 'pane.rename', params: { pane_id: 'w1:p7', label: '相机拍照' } },
         ],
       );
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('decodes Kitty CSI-u keys (including Shift+Enter and chunk splits) cleanly without alt+[ corruption', () => {
+    const decoder = new TerminalInputDecoder();
+    assert.deepEqual(decoder.decode(Buffer.from('\x1b[13;2u', 'utf8')), [{ keys: ['shift+enter'] }]);
+    assert.deepEqual(decoder.decode(Buffer.from('\x1b[13u\x1b[27u\x1b[127u', 'utf8')), [
+      { keys: ['enter', 'esc', 'backspace'] },
+    ]);
+    // Release events (:3) are ignored cleanly
+    assert.deepEqual(decoder.decode(Buffer.from('\x1b[13;1:3u', 'utf8')), []);
+    // Split CSI-u sequence across two chunks
+    assert.deepEqual(decoder.decode(Buffer.from('\x1b[13;', 'utf8')), []);
+    assert.deepEqual(decoder.decode(Buffer.from('2u', 'utf8')), [{ keys: ['shift+enter'] }]);
+  });
+
+  it('wakes compatible polling immediately after writeViewer so keystroke echo arrives well under 1s', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'tb-herdr-echo-'));
+    const socketPath = join(dir, 'herdr.sock');
+    let typed = '';
+    const server = net.createServer((socket) => {
+      let buf = '';
+      socket.on('data', (chunk) => {
+        buf += chunk.toString('utf8');
+        let idx: number;
+        while ((idx = buf.indexOf('\n')) >= 0) {
+          const req = JSON.parse(buf.slice(0, idx));
+          buf = buf.slice(idx + 1);
+          if (req.method === 'session.snapshot') {
+            socket.write(JSON.stringify({
+              id: req.id,
+              result: {
+                snapshot: {
+                  version: '0.9.3',
+                  protocol: 22,
+                  workspaces: [{ workspace_id: 'w1', label: 'EchoWS' }],
+                  panes: [{ pane_id: 'w1:p1', workspace_id: 'w1', tab_id: 't1', label: 'EchoPane', agent: 'agy', agent_status: 'idle', revision: 1 }],
+                  agents: [],
+                  layouts: [{ panes: [{ pane_id: 'w1:p1', rect: { width: 80, height: 24 } }] }],
+                },
+              },
+            }) + '\n');
+          } else if (req.method === 'events.wait') {
+            socket.write(JSON.stringify({
+              id: req.id,
+              error: { code: 'unsupported_event_wait_match', message: 'events.wait currently supports pane agent status matches' },
+            }) + '\n');
+          } else if (req.method === 'pane.send_input') {
+            if (typeof req.params?.text === 'string') typed += req.params.text;
+            socket.write(JSON.stringify({ id: req.id, result: { ok: true } }) + '\n');
+          } else if (req.method === 'pane.read') {
+            socket.write(JSON.stringify({
+              id: req.id,
+              result: { read: { text: `> ${typed}`, revision: 1 + typed.length } },
+            }) + '\n');
+          } else {
+            socket.write(JSON.stringify({ id: req.id, result: {} }) + '\n');
+          }
+        }
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(socketPath, resolve));
+    const outputs: string[] = [];
+    const bridge = new HerdrBridge({
+      socketPath,
+      onOutput: (_session, screens) => outputs.push(screens.terminal.toString('utf8')),
+      onExit: () => {},
+    });
+    try {
+      await bridge.refresh();
+      const session = bridge.sessions.get('herdr:w1:p1')!;
+      await bridge.addViewer(session, 1, 1, 'terminal', false, undefined, 24);
+      // Let events.wait switch outputMode -> 'poll' and enter the 1000ms idle poll sleep.
+      await new Promise((resolve) => setTimeout(resolve, 60));
+
+      const startedAt = Date.now();
+      await bridge.writeViewer(session, 1, 1, Buffer.from('hello', 'utf8'));
+      const deadline = Date.now() + 500;
+      while (!outputs.some((o) => o.includes('> hello')) && Date.now() < deadline) {
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+      const elapsedMs = Date.now() - startedAt;
+      assert.equal(outputs.some((o) => o.includes('> hello')), true, 'typed text should echo rapidly');
+      assert.equal(elapsedMs < 450, true, `expected fast post-input echo (<450ms), got ${elapsedMs}ms`);
+      bridge.removeViewer(session, 1, 1);
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));
       rmSync(dir, { recursive: true, force: true });

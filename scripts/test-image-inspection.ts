@@ -2,9 +2,10 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { crc32, deflateSync } from 'node:zlib';
-import { createAndroidArtifactTestReceiver } from '@termbridge/settings';
+import { createAndroidArtifactTestReceiver, loadLocalEnv } from '@termbridge/settings';
 import { inspectAttachedImages, createImageDescriber } from '../packages/host/src/imageInspection.js';
 
+loadLocalEnv();
 assert(process.env.DASHSCOPE_API_KEY, 'DASHSCOPE_API_KEY is required; credentials are never printed');
 function chunk(type: string, data: Buffer): Buffer {
   const tag = Buffer.from(type);

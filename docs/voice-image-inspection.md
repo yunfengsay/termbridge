@@ -18,7 +18,7 @@ Android 已有图片选择、一次性 MediaProjection 截屏、私有附件存�
 
 ## 配置与边界
 
-- Host 使用现有 `DASHSCOPE_API_KEY`、`DASHSCOPE_BASE_URL`；可选 `TB_VISION_MODEL`，默认 `qwen-vl-plus`。凭据在清理 Worker 子进程环境前捕获，不下发客户端。
+- Host 使用现有 `DASHSCOPE_API_KEY`、`DASHSCOPE_BASE_URL`；可选 `TB_VISION_MODEL`，默认 `qwen3.8-flash`（默认关闭思考 `enable_thinking: false`，可通过 `TB_VISION_THINKING=true` 开启）。凭据在清理 Worker 子进程环境前捕获，不下发客户端。
 - 单次最多 3 张 JPEG / PNG / WebP，每张最多 8 MiB。超限或不支持的格式明确失败，不能猜图。当前不自动压缩或转换。
 - 分块协议允许安全的 number/string/BigInt 整数，拒绝失真的整数；工具结果不带 BigInt、图片字节或 data URI。
 - 图片只在 Host 内存中处理，不写临时图片文件或像素日志。识图意味着用户所选内容会发送至百炼，不是端侧推理，也不声称云端零留存。
@@ -36,7 +36,7 @@ Android 已有图片选择、一次性 MediaProjection 截屏、私有附件存�
 - 共用加密实现：`packages/settings/src/artifactCrypto.ts`；原 CLI `androidArtifact.ts` 保留原有导出，避免 Host 依赖 CLI。
 - 回归：`imageInspection.test.ts` 覆盖加密读取到模型输入、结果 JSON-safe、无附件/越权 ID/撤销/超限/完整性错误、厂商错误脱敏；工具注册和被动更新分别有测试。
 - `scripts/test.ts` 的 19b 场景覆盖真实 Relay/Host/Execution Fork + 模拟加密手机 + 模拟视觉 API，验证结果卡片落入 History、像素不落入 History、简单识图不派发 Worker。所有测试 Host 使用隔离 socket，不覆盖部署服务。
-- `pnpm exec tsx scripts/test-image-inspection.ts` 是显式调用真实百炼的测试：程序生成红/蓝 PNG → 模拟加密 Phone Peer → 实际 qwen-vl-plus，断言返回红、蓝。不会读取私人照片。
+- `pnpm exec tsx scripts/test-image-inspection.ts` 是显式调用真实百炼的测试：程序生成红/蓝 PNG → 模拟加密 Phone Peer → 实际 `qwen3.8-flash`，断言返回红、蓝。不会读取私人照片。
 - 2026-09-05 该探针返回 completed，正确识别左右红蓝，单次 674 ms。仅说明小型合成图的真实云端链路成功；不等于真实手机选图、截屏、语音朗读或大图性能验收。
 - 本改动无 Android wire schema 变化，已有附件协议可复用；需要运行新 Host 才会启用新工具。
 
@@ -52,4 +52,4 @@ Android 已有图片选择、一次性 MediaProjection 截屏、私有附件存�
 
 - [百炼视觉理解与 Base64 图片输入](https://help.aliyun.com/zh/model-studio/vision/)
 - [百炼实时会话客户端事件](https://help.aliyun.com/zh/model-studio/client-events)
-- 本机百炼知识库参考：`raw/model-api-reference/qwen-api-reference.md`、`models/groups/qwen-vl-plus.json`（bailian-docs-llm-wiki）。
+- 本机百炼知识库参考：`raw/model-api-reference/qwen-api-reference.md`、`models/groups/qwen3.8-flash.json`（bailian-docs-llm-wiki）。
