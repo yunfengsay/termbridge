@@ -19,6 +19,7 @@ final class MacLocalProxyServer: @unchecked Sendable {
         case httpHeaders
         case opening(mode: OpenMode, trailing: Data)
         case streaming
+        case drainingRemoteClose
         case closed
     }
 
@@ -35,6 +36,9 @@ final class MacLocalProxyServer: @unchecked Sendable {
         var buffer = Data()
         var unackedBytes = 0
         var timeoutWork: DispatchWorkItem?
+        var drainTimeoutWork: DispatchWorkItem?
+        var remoteFinProcessed = false
+        var localReadClosed = false
         var loopbackHostRewrite: (alias: String, hostHeaderHost: String)?
         var passthroughStream = false
         init(id: String, connection: NWConnection) {
@@ -51,11 +55,17 @@ final class MacLocalProxyServer: @unchecked Sendable {
     private var listener: NWListener?
     private var sessions: [String: ClientSession] = [:]
     private var closed = false
+    private let remoteCloseDrainTimeout: TimeInterval
     private let readySemaphore = DispatchSemaphore(value: 0)
     private var startError: Error?
 
-    init(transport: MacProxyTunnelTransport, requireSocksAuth: Bool = true) throws {
+    init(
+        transport: MacProxyTunnelTransport,
+        requireSocksAuth: Bool = true,
+        remoteCloseDrainTimeout: TimeInterval = 2.0
+    ) throws {
         self.transport = transport
+        self.remoteCloseDrainTimeout = remoteCloseDrainTimeout
         self.authUsername = requireSocksAuth ? "tb" : ""
         self.authPassword = requireSocksAuth ? UUID().uuidString.replacingOccurrences(of: "-", with: "") : ""
 
@@ -125,14 +135,25 @@ final class MacLocalProxyServer: @unchecked Sendable {
         guard let bytes = Data(base64Encoded: base64Data), !bytes.isEmpty else { return }
         queue.async { [weak self] in
             guard let self, let session = self.sessions[id] else { return }
-            if case .closed = session.phase { return }
+            switch session.phase {
+            case .closed, .drainingRemoteClose:
+                return
+            default:
+                break
+            }
             session.connection.send(content: bytes, completion: .contentProcessed { [weak self] error in
                 guard let self else { return }
                 if error != nil {
-                    self.closeSession(id: id, notifyRemote: true, reason: "Local browser closed")
+                    let notifyRemote: Bool
+                    if let active = self.sessions[id], case .drainingRemoteClose = active.phase {
+                        notifyRemote = false
+                    } else {
+                        notifyRemote = true
+                    }
+                    self.closeSession(id: id, notifyRemote: notifyRemote, reason: "Local browser closed")
                     return
                 }
-                guard let active = self.sessions[id] else { return }
+                guard let active = self.sessions[id], case .streaming = active.phase else { return }
                 active.unackedBytes += bytes.count
                 if active.unackedBytes >= ProxyTunnelProtocol.ackBatchBytes {
                     let ack = active.unackedBytes
@@ -146,25 +167,77 @@ final class MacLocalProxyServer: @unchecked Sendable {
     func onTunnelClosed(id: String, reason: String?) {
         queue.async { [weak self] in
             guard let self, let session = self.sessions[id] else { return }
-            if case .opening(let mode, _) = session.phase {
+            switch session.phase {
+            case .closed, .drainingRemoteClose:
+                return
+            case .opening(let mode, _):
+                session.timeoutWork?.cancel(); session.timeoutWork = nil
+                session.phase = .drainingRemoteClose
+                let reply: Data
                 switch mode {
                 case .socks5:
-                    session.connection.send(content: Data([0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0]), completion: .contentProcessed { _ in
-                        self.closeSession(id: id, notifyRemote: false, reason: reason)
-                    })
+                    reply = Data([0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
                 case .httpConnect, .httpForward:
                     let msg = reason ?? "TermBridge Host could not reach target"
                     let body = Data("\(msg)\n".utf8)
                     let header = "HTTP/1.1 502 Bad Gateway\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: \(body.count)\r\nConnection: close\r\n\r\n"
                     var response = Data(header.utf8); response.append(body)
-                    session.connection.send(content: response, completion: .contentProcessed { _ in
-                        self.closeSession(id: id, notifyRemote: false, reason: reason)
-                    })
+                    reply = response
                 }
-                return
+                session.connection.send(
+                    content: reply,
+                    contentContext: .finalMessage,
+                    isComplete: true,
+                    completion: .contentProcessed { [weak self] error in
+                        self?.handleRemoteFinProcessed(
+                            id: id,
+                            reason: reason,
+                            error: error,
+                            timeout: min(0.5, self?.remoteCloseDrainTimeout ?? 0.5)
+                        )
+                    }
+                )
+            case .streaming:
+                session.timeoutWork?.cancel(); session.timeoutWork = nil
+                session.phase = .drainingRemoteClose
+                // Enqueue a serial TCP FIN behind all previously queued `onTunnelData` chunks
+                // so Network.framework flushes every byte to WKWebView and closes with FIN (not RST).
+                session.connection.send(
+                    content: nil,
+                    contentContext: .finalMessage,
+                    isComplete: true,
+                    completion: .contentProcessed { [weak self] error in
+                        self?.handleRemoteFinProcessed(
+                            id: id,
+                            reason: reason,
+                            error: error,
+                            timeout: self?.remoteCloseDrainTimeout ?? 2.0
+                        )
+                    }
+                )
+            case .detecting, .socks5Methods, .socks5Auth, .socks5Request, .httpHeaders:
+                self.closeSession(id: id, notifyRemote: false, reason: reason)
             }
-            self.closeSession(id: id, notifyRemote: false, reason: reason)
         }
+    }
+
+    private func handleRemoteFinProcessed(id: String, reason: String?, error: NWError?, timeout: TimeInterval) {
+        if error != nil {
+            closeSession(id: id, notifyRemote: false, reason: reason)
+            return
+        }
+        guard let active = sessions[id], case .drainingRemoteClose = active.phase else { return }
+        active.remoteFinProcessed = true
+        if active.localReadClosed {
+            closeSession(id: id, notifyRemote: false, reason: reason)
+            return
+        }
+        let work = DispatchWorkItem { [weak self] in
+            self?.closeSession(id: id, notifyRemote: false, reason: reason)
+        }
+        active.drainTimeoutWork?.cancel()
+        active.drainTimeoutWork = work
+        queue.asyncAfter(deadline: .now() + timeout, execute: work)
     }
 
     func resetAllTunnels(reason: String) {
@@ -198,7 +271,13 @@ final class MacLocalProxyServer: @unchecked Sendable {
             guard let self else { return }
             switch state {
             case .failed, .cancelled:
-                self.closeSession(id: session.id, notifyRemote: true, reason: nil)
+                let notifyRemote: Bool
+                if let active = self.sessions[session.id], case .drainingRemoteClose = active.phase {
+                    notifyRemote = false
+                } else {
+                    notifyRemote = true
+                }
+                self.closeSession(id: session.id, notifyRemote: notifyRemote, reason: nil)
             default:
                 break
             }
@@ -213,7 +292,24 @@ final class MacLocalProxyServer: @unchecked Sendable {
             if let data, !data.isEmpty {
                 self.handleIncoming(session, data: data)
             }
-            if isComplete || error != nil {
+            if error != nil {
+                let notifyRemote: Bool
+                if case .drainingRemoteClose = session.phase {
+                    notifyRemote = false
+                } else {
+                    notifyRemote = true
+                }
+                self.closeSession(id: session.id, notifyRemote: notifyRemote, reason: nil)
+                return
+            }
+            if isComplete {
+                if case .drainingRemoteClose = session.phase {
+                    session.localReadClosed = true
+                    if session.remoteFinProcessed {
+                        self.closeSession(id: session.id, notifyRemote: false, reason: nil)
+                    }
+                    return
+                }
                 self.closeSession(id: session.id, notifyRemote: true, reason: nil)
                 return
             }
@@ -223,15 +319,19 @@ final class MacLocalProxyServer: @unchecked Sendable {
     }
 
     private func handleIncoming(_ session: ClientSession, data: Data) {
-        if case .streaming = session.phase {
+        switch session.phase {
+        case .closed, .drainingRemoteClose:
+            return
+        case .streaming:
             let out = Self.maybeRewriteLoopbackHostHeader(session: session, chunk: data)
             sendUpstream(id: session.id, data: out)
             return
-        }
-        if case .opening(let mode, var trailing) = session.phase {
+        case .opening(let mode, var trailing):
             trailing.append(data)
             session.phase = .opening(mode: mode, trailing: trailing)
             return
+        default:
+            break
         }
         session.buffer.append(data)
         if session.buffer.count > 64 * 1024 {
@@ -382,7 +482,7 @@ final class MacLocalProxyServer: @unchecked Sendable {
                 beginRemoteOpen(session, host: target.host, port: target.port,
                                 mode: .httpForward(rewrittenHeader: Data(rewritten.utf8)), trailing: trailing)
                 return
-            case .opening, .streaming, .closed:
+            case .opening, .streaming, .drainingRemoteClose, .closed:
                 return
             }
         }
@@ -496,6 +596,7 @@ final class MacLocalProxyServer: @unchecked Sendable {
         if case .closed = session.phase { return }
         session.phase = .closed
         session.timeoutWork?.cancel(); session.timeoutWork = nil
+        session.drainTimeoutWork?.cancel(); session.drainTimeoutWork = nil
         if session.unackedBytes > 0 && notifyRemote {
             _ = transport?.sendTunnelAck(id: id, bytes: session.unackedBytes)
             session.unackedBytes = 0

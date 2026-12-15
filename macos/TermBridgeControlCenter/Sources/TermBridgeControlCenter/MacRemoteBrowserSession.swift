@@ -115,9 +115,14 @@ final class MacRemoteBrowserSession: NSObject, ObservableObject, WKNavigationDel
             return
         }
         urlText = url.absoluteString
-        isError = false
+        clearNavigationError()
         pendingURL = url
         maybeLoadPending()
+    }
+
+    private func clearNavigationError() {
+        isError = false
+        status = connected ? "代理 · \(profile.displayName)" : "正在连接 \(profile.displayName) 代理通道…"
     }
 
     func open(url: URL) {
@@ -273,10 +278,27 @@ final class MacRemoteBrowserSession: NSObject, ObservableObject, WKNavigationDel
         return nil
     }
 
+    func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
+        guard !closed, connected else { return }
+        clearNavigationError()
+    }
+
+    func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+        guard !closed, connected else { return }
+        clearNavigationError()
+    }
+
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         guard !closed, connected else { return }
-        isError = false
-        status = "代理 · \(profile.displayName)"
+        clearNavigationError()
+    }
+
+    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        guard !closed else { return }
+        let nsError = error as NSError
+        if nsError.domain == NSURLErrorDomain && nsError.code == NSURLErrorCancelled { return }
+        isError = true
+        status = "加载失败：\(error.localizedDescription)"
     }
 
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {

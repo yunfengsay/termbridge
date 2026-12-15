@@ -33,6 +33,7 @@ final class SessionNavigatorState: ObservableObject {
     var chooseHost: (String) -> Void = { _ in }
     var refresh: () -> Void = {}
     var prepareNewSession: () -> Void = {}
+    var openQuickSearch: () -> Void = {}
     var clearHostIDAndRediscover: () -> Void = {}
 
     var rows: [SessionDirectory.Row] { groups.flatMap(\.rows) }
@@ -152,6 +153,7 @@ final class SessionNavigatorController: NSWindowController, NSWindowDelegate, NS
         }
         state.refresh = { [weak model] in model?.refresh() }
         state.prepareNewSession = { [weak model] in model?.prepareNewSession() }
+        state.openQuickSearch = { [weak model] in model?.toggleQuickSearch() }
         state.clearHostIDAndRediscover = { [weak model] in _ = try? model?.clearActiveHostIDAndRediscover() }
         // `@Published` delivers the new value before the property changes, so
         // each sink uses the value it is given rather than reading the model.
@@ -333,6 +335,20 @@ final class SessionNavigatorController: NSWindowController, NSWindowDelegate, NS
         }
         state.placeholder = nil
         session.activate(focus: focus)
+        // Defeat synchronous NSOutlineView/SwiftUI List mouseDown focus-steal
+        // after a real sidebar click, while leaving keyboard arrow browsing untouched.
+        if focus, let eventType = NSApp.currentEvent?.type,
+           eventType == .leftMouseDown || eventType == .leftMouseUp {
+            let expectedKey = Self.key(session)
+            DispatchQueue.main.async { [weak self, weak session] in
+                guard let self, let session,
+                      self.visibleSession === session,
+                      self.target?.key == expectedKey,
+                      self.target?.focus == true,
+                      self.window?.isKeyWindow == true else { return }
+                session.focus()
+            }
+        }
         updateTitle()
         evict()
     }
@@ -509,6 +525,12 @@ struct SessionNavigatorSidebar: View {
                 .buttonStyle(.borderless)
                 .help("在当前 Host 新建 Agent 会话（⌘N）")
                 Spacer()
+                Button(action: state.openQuickSearch) {
+                    Image(systemName: "magnifyingglass")
+                }
+                .buttonStyle(.borderless)
+                .help("快捷搜索对话（⇧⌘P）")
+                .accessibilityLabel("快捷搜索对话")
                 Button { activeOnly.toggle() } label: {
                     ZStack(alignment: .topTrailing) {
                         Image(systemName: activeOnly ? "eye.fill" : "eye")

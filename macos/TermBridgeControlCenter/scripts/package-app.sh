@@ -62,7 +62,14 @@ if [[ -z "${TB_MACOS_RUNTIME_DIR:-}" ]]; then
 fi
 [[ -x "$runtime_dir/node" && -f "$runtime_dir/package/dist/cli.js" ]] || { print -u2 "Missing embedded Host runtime"; exit 2; }
 
-swift build -c release
+swift_build_args=(-c release)
+if [[ -n "${TB_MACOS_SWIFT_BUILD_SYSTEM:-}" ]]; then
+  swift_build_args+=(--build-system "$TB_MACOS_SWIFT_BUILD_SYSTEM")
+elif ! /usr/bin/xcrun metal -v >/dev/null 2>&1; then
+  print "[package-app] Metal Toolchain unavailable; using --build-system native"
+  swift_build_args+=(--build-system native)
+fi
+swift build "${swift_build_args[@]}"
 mkdir -p "$project_dir/dist"
 staging_dir=$(mktemp -d "$project_dir/dist/.package.XXXXXX")
 trap 'rm -rf "$staging_dir"' EXIT

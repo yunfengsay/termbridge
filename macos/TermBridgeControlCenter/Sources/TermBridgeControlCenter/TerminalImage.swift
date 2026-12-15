@@ -215,6 +215,13 @@ final class AttachmentTerminalView: LocalProcessTerminalView {
                                                           options: .regularExpression) != nil
     }
 
+    override func mouseDown(with event: NSEvent) {
+        if window?.firstResponder !== self {
+            window?.makeFirstResponder(self)
+        }
+        super.mouseDown(with: event)
+    }
+
     override func dataReceived(slice: ArraySlice<UInt8>) {
         super.dataReceived(slice: slice)
         if !slice.isEmpty { receivedLocalOutput?() }

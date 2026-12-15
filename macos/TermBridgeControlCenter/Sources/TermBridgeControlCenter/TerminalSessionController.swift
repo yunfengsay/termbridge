@@ -810,8 +810,14 @@ final class TerminalSessionController: NSObject, @preconcurrency LocalProcessTer
         forwardNativeCommandIfReady()
         if usingCompatibleTerminal && !supportsHistoryScroll {
             setStatus("已连接 · 更新 Host 后可滚动历史", color: .systemOrange)
-        } else { setStatus("已连接", color: .systemGreen) }
-        status.toolTip = "Ctrl+C 中断当前程序 · ⌘C 复制 · ⌘V 粘贴 · 关闭窗口只断开连接"
+            status.toolTip = "当前 Host 需要更新才能滚动历史 · Ctrl+C 中断当前程序 · ⌘C 复制 · ⌘V 粘贴"
+        } else if usingCompatibleTerminal {
+            setStatus("已连接 · 兼容模式", color: .systemGreen)
+            status.toolTip = "此窗格的原生终端控制权正被本机 Herdr 占用，当前以兼容快照模式收发输入；光标位置以实际窗格为准"
+        } else {
+            setStatus("已连接", color: .systemGreen)
+            status.toolTip = "Ctrl+C 中断当前程序 · ⌘C 复制 · ⌘V 粘贴 · 关闭窗口只断开连接"
+        }
     }
     private func remoteDisconnected(_ message: String, title: String = "终端连接中断") {
         pendingNativeCommand = nil

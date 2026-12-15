@@ -45,6 +45,8 @@ struct TermBridgeControlCenterApp: App {
             // where the conversation cannot be shown and the user needs the
             // terminal for *this* session rather than whichever Host is current.
             CommandGroup(after: .toolbar) {
+                Button("快捷搜索对话…", action: model.toggleQuickSearch)
+                    .keyboardShortcut("p", modifiers: [.command, .shift])
                 Button("全局 Agent 悬浮对话", action: model.toggleGlobalAgent)
                     .keyboardShortcut("k", modifiers: [.command, .shift])
                 Divider()

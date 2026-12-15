@@ -101,12 +101,15 @@ final class ControlCenterModel: ObservableObject, @preconcurrency TermbridgeClie
     private let contextSnapshotCache = ContextSnapshotCache()
     private var localRefresh: Task<Void, Never>?
     private var liveLocalAgents: [AgentRecord] = []
+    private var localSearchContents: [String: String] = [:]
     private var terminals: [String: TerminalWindowController] = [:]
     /// The single window of the navigator mode, created on first use.
     private var navigator: SessionNavigatorController?
     private var desktops: [UUID: MacRemoteDesktopWindow] = [:]
     private var openingSessions: Set<String> = []
     private var terminationObserver: AnyCancellable?
+    private var quickSearchPanel: SessionQuickSearchPanelController?
+    private var quickSearchKeyMonitor: Any?
     let globalAgentDraft = GlobalAgentDraftState()
     private(set) lazy var globalAgent: GlobalAgentRuntime = {
         let rt = GlobalAgentRuntime(enableSubprocess: servicesEnabled)
@@ -187,9 +190,64 @@ final class ControlCenterModel: ObservableObject, @preconcurrency TermbridgeClie
         self.notifications.refreshPermission(requestIfNeeded: notificationsEnabled)
         fleetEvents.startTicking()
         reloadGlobalHotKey()
+        installQuickSearchShortcutMonitor()
     }
 
-    deinit { timer?.invalidate(); connectionLoad?.cancel(); localRefresh?.cancel() }
+    deinit {
+        timer?.invalidate(); connectionLoad?.cancel(); localRefresh?.cancel()
+        if let quickSearchKeyMonitor { NSEvent.removeMonitor(quickSearchKeyMonitor) }
+    }
+
+    private func installQuickSearchShortcutMonitor() {
+        guard quickSearchKeyMonitor == nil else { return }
+        quickSearchKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            let flags = event.modifierFlags.intersection([.command, .option, .control, .shift])
+            guard flags == [.command, .shift],
+                  event.charactersIgnoringModifiers?.lowercased() == "p" else {
+                return event
+            }
+            Task { @MainActor [weak self] in self?.toggleQuickSearch() }
+            return nil
+        }
+    }
+
+    func toggleQuickSearch() {
+        ensureQuickSearchPanel().toggle()
+    }
+
+    func showQuickSearch() {
+        ensureQuickSearchPanel().present()
+    }
+
+    private func ensureQuickSearchPanel() -> SessionQuickSearchPanelController {
+        if let quickSearchPanel { return quickSearchPanel }
+        let created = SessionQuickSearchPanelController(model: self)
+        quickSearchPanel = created
+        return created
+    }
+
+    func quickSearchCorpus() -> (agents: [AgentRecord], herdrContents: [String: String], hostTitle: String) {
+        var contents: [String: String] = activeProfileID == nil ? localSearchContents : [:]
+        // Supplement with live terminal buffer text from currently connected sessions
+        // (covers both local sessions and remote Host sessions already open in this app).
+        let openSessions: [TerminalSessionController] = (navigator?.liveSessions ?? []) + terminals.values.map(\.session)
+        for session in openSessions where session.connection?.id == activeProfileID {
+            let raw = String(decoding: session.terminal.getTerminal().getBufferAsData(), as: UTF8.self)
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+            let tail = trimmed.count > 16_000 ? String(trimmed.suffix(16_000)) : trimmed
+            if let existing = contents[session.agent.sessionId], !existing.isEmpty {
+                contents[session.agent.sessionId] = existing + "\n" + tail
+            } else {
+                contents[session.agent.sessionId] = tail
+            }
+        }
+        return (agents: agents, herdrContents: contents, hostTitle: sourceName)
+    }
+
+    func openFromQuickSearch(_ agent: AgentRecord) {
+        open(agent)
+    }
 
     func toggleGlobalAgent() {
         ensureGlobalAgentPanel().toggle()
@@ -353,13 +411,16 @@ final class ControlCenterModel: ObservableObject, @preconcurrency TermbridgeClie
             return
         }
         if loadLocalAgents == nil { do {
-            let snapshot = try contextSnapshotCache.loadRequired(from: contextURL)
+            let loaded = try contextSnapshotCache.loadRequired(from: contextURL)
+            let snapshot = loaded.snapshot
+            localSearchContents = loaded.searchContents
             let nextAgents = AgentRecord.prioritized(snapshot.records)
             agents = nextAgents
             generatedAt = Date(timeIntervalSince1970: snapshot.generatedAt / 1_000)
             state = .ready
         } catch {
             agents = []
+            localSearchContents = [:]
             generatedAt = nil
             state = .error("Host context is unavailable")
         } }
@@ -375,18 +436,22 @@ final class ControlCenterModel: ObservableObject, @preconcurrency TermbridgeClie
         let cache = contextSnapshotCache
         localRefresh = Task { [weak self] in
             guard !Task.isCancelled else { return }
-            let (result, snapshot) = await Task.detached(priority: .utility) { () -> (Result<[AgentRecord], Error>, AgentContextSnapshot?) in
+            let (result, loaded) = await Task.detached(priority: .utility) { () -> (Result<[AgentRecord], Error>, ContextSnapshotCache.Loaded?) in
                 // Keep both Herdr snapshot & multi-MB context.json parsing off @MainActor.
                 (Result { try loader() }, cache.loadIfChanged(from: contextURL))
             }.value
             guard !Task.isCancelled, let self else { return }
             self.localRefresh = nil
+            let snapshot = loaded?.snapshot
             // Only recent Host-owned PTYs may supplement the live Herdr list.
             // Cached Herdr rows can never make a missing pane selectable, but fresh Host
             // context metadata (preview, cwd, statusChangedAt, OSC progress/title) enriches
             // panes confirmed present in the live Herdr snapshot.
             let age = snapshot.map { Date().timeIntervalSince1970 - $0.generatedAt / 1000 } ?? .infinity
             let isFreshContext = age >= -5 && age <= 30
+            if let loaded {
+                self.localSearchContents = loaded.searchContents
+            }
             let ptys = isFreshContext ? snapshot?.records.filter { $0.source != "herdr" && $0.present } ?? [] : []
             let cachedHerdrByID: [String: AgentRecord] = isFreshContext
                 ? Dictionary((snapshot?.records.filter { $0.source == "herdr" } ?? []).map { ($0.sessionId, $0) },
@@ -1002,8 +1067,9 @@ final class ControlCenterModel: ObservableObject, @preconcurrency TermbridgeClie
                 }
             }
         }
-        if loadLocalAgents == nil, let snapshot = contextSnapshotCache.loadIfChanged(from: contextURL) {
-            let localRecords = AgentRecord.prioritized(snapshot.records)
+        if loadLocalAgents == nil, let loaded = contextSnapshotCache.loadIfChanged(from: contextURL) {
+            localSearchContents = loaded.searchContents
+            let localRecords = AgentRecord.prioritized(loaded.snapshot.records)
             fleetEvents.ingestSnapshot(
                 hostKey: "local",
                 hostName: "本机",
@@ -1120,39 +1186,67 @@ private extension Sequence {
 
 /// Avoids re-reading and re-decoding multi-MB `context.json` every 3 seconds when untouched on disk.
 private final class ContextSnapshotCache: @unchecked Sendable {
+    struct Loaded: Sendable {
+        let snapshot: AgentContextSnapshot
+        let searchContents: [String: String]
+    }
+
+    private struct RawSearchEnvelope: Decodable {
+        struct Entry: Decodable {
+            let sessionId: String
+            let context: String?
+            let lastCompletionSummary: String?
+        }
+        let records: [Entry]
+    }
+
     private let lock = NSLock()
     private var cachedURL: URL?
     private var cachedModifiedAt: Date?
     private var cachedSize: Int?
     private var cachedInode: UInt64?
-    private var cachedSnapshot: AgentContextSnapshot?
+    private var cachedLoaded: Loaded?
 
-    func loadIfChanged(from url: URL) -> AgentContextSnapshot? {
+    func loadIfChanged(from url: URL) -> Loaded? {
         try? loadRequired(from: url)
     }
 
-    func loadRequired(from url: URL) throws -> AgentContextSnapshot {
+    func loadRequired(from url: URL) throws -> Loaded {
         // Use FileManager.attributesOfItem rather than URL.resourceValues so cached URL metadata
         // never hides an updated context.json written atomically via rename().
         let attrs = try FileManager.default.attributesOfItem(atPath: url.path)
         let modifiedAt = attrs[.modificationDate] as? Date
         let size = (attrs[.size] as? NSNumber)?.intValue
         let inode = (attrs[.systemFileNumber] as? NSNumber)?.uint64Value
-        if let hit = lock.withLock({ () -> AgentContextSnapshot? in
+        if let hit = lock.withLock({ () -> Loaded? in
             guard cachedURL == url, cachedModifiedAt == modifiedAt, cachedSize == size, cachedInode == inode else { return nil }
-            return cachedSnapshot
+            return cachedLoaded
         }) {
             return hit
         }
         let data = try Data(contentsOf: url)
-        let decoded = try JSONDecoder().decode(AgentContextSnapshot.self, from: data)
+        let decoder = JSONDecoder()
+        let decoded = try decoder.decode(AgentContextSnapshot.self, from: data)
+        var searchContents: [String: String] = [:]
+        if let envelope = try? decoder.decode(RawSearchEnvelope.self, from: data) {
+            searchContents.reserveCapacity(envelope.records.count)
+            for entry in envelope.records {
+                let parts = [entry.lastCompletionSummary, entry.context]
+                    .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+                    .filter { !$0.isEmpty }
+                if !parts.isEmpty {
+                    searchContents[entry.sessionId] = parts.joined(separator: "\n")
+                }
+            }
+        }
+        let loaded = Loaded(snapshot: decoded, searchContents: searchContents)
         lock.withLock {
             cachedURL = url
             cachedModifiedAt = modifiedAt
             cachedSize = size
             cachedInode = inode
-            cachedSnapshot = decoded
+            cachedLoaded = loaded
         }
-        return decoded
+        return loaded
     }
 }
