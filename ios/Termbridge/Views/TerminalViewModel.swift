@@ -88,7 +88,8 @@ final class TerminalViewModel: ObservableObject {
 
   var reviewRoute: ReviewRoute? {
     guard let sessionID, reviewAvailable else { return nil }
-    return ReviewRoute.open(sessionID: sessionID, displayName: title, mode: reviewMode)
+    return ReviewRoute.open(
+      sessionID: sessionID, displayName: title, mode: reviewMode, profileID: pinnedSettings.profileID)
   }
 
   func start() {

@@ -207,3 +207,72 @@ final class SessionFileChunkGzipTests: XCTestCase {
     XCTAssertNil(GzipCodec.decompress(Data([0x00, 0x01, 0x02]), maxLength: 1024))
   }
 }
+
+final class AppDetailStackRouterTests: XCTestCase {
+  func testNotificationPushPreservesPreviousDetailSoBackReturnsToIt() {
+    let macA = UUID()
+    let sessionA = AppDetailRoute.terminal(
+      TerminalRoute.attach(sessionID: "herdr:w1:p1", displayName: "Session A", source: "herdr", profileID: macA))
+    let sessionB = AppDetailRoute.terminal(
+      TerminalRoute.attach(sessionID: "herdr:w1:p2", displayName: "Session B", source: "herdr", profileID: macA))
+
+    let stack1 = AppDetailStackRouter.push(sessionA, onto: [])
+    XCTAssertEqual(stack1, [sessionA])
+
+    // Tapping a notification for Session B pushes on top instead of clearing Session A
+    let stack2 = AppDetailStackRouter.push(sessionB, onto: stack1)
+    XCTAssertEqual(stack2, [sessionA, sessionB])
+
+    // Popping back returns to Session A, not directly to the session list
+    var popped = stack2
+    _ = popped.popLast()
+    XCTAssertEqual(popped, [sessionA])
+  }
+
+  func testDuplicateTopIsNoOpAndRevisitingEarlierDetailAvoidsCycles() {
+    let macA = UUID()
+    let sessionA = AppDetailRoute.terminal(
+      TerminalRoute.attach(sessionID: "herdr:w1:p1", displayName: "Session A", source: "herdr", profileID: macA))
+    let sessionB = AppDetailRoute.terminal(
+      TerminalRoute.attach(sessionID: "herdr:w1:p2", displayName: "Session B", source: "herdr", profileID: macA))
+    let sessionBUpdatedTitle = AppDetailRoute.terminal(
+      TerminalRoute.attach(sessionID: "herdr:w1:p2", displayName: "Session B (Done)", source: "herdr", profileID: macA))
+
+    let initial = [sessionA, sessionB]
+    // Tapping a notification for the already-visible session does not push a duplicate
+    XCTAssertEqual(AppDetailStackRouter.push(sessionBUpdatedTitle, onto: initial), initial)
+
+    // Tapping a notification for Session A while viewing Session B promotes A to top without cycling [A, B, A]
+    let revisited = AppDetailStackRouter.push(sessionA, onto: initial)
+    XCTAssertEqual(revisited, [sessionB, sessionA])
+  }
+
+  func testSupportsGlobalAndCrossMacDetailStackWithoutCollision() {
+    let macA = UUID()
+    let macB = UUID()
+    let sessionAOnMacA = AppDetailRoute.terminal(
+      TerminalRoute.attach(sessionID: "herdr:w1:p1", displayName: "Mac A Pane", source: "herdr", profileID: macA))
+    let globalOnMacA = AppDetailRoute.globalChat(GlobalChatRoute(profileID: macA))
+    // Same raw sessionID on a second Mac must remain a distinct route in the stack
+    let sameIDOnMacB = AppDetailRoute.terminal(
+      TerminalRoute.attach(sessionID: "herdr:w1:p1", displayName: "Mac B Pane", source: "herdr", profileID: macB))
+
+    let s1 = AppDetailStackRouter.push(sessionAOnMacA, onto: [])
+    let s2 = AppDetailStackRouter.push(globalOnMacA, onto: s1)
+    let s3 = AppDetailStackRouter.push(sameIDOnMacB, onto: s2)
+    XCTAssertEqual(s3, [sessionAOnMacA, globalOnMacA, sameIDOnMacB])
+  }
+
+  func testCapsStackDepthToMostRecentEntries() {
+    let macA = UUID()
+    var stack: [AppDetailRoute] = []
+    for idx in 1...12 {
+      let route = AppDetailRoute.terminal(
+        TerminalRoute.attach(sessionID: "herdr:w1:p\(idx)", displayName: "S\(idx)", source: "herdr", profileID: macA))
+      stack = AppDetailStackRouter.push(route, onto: stack)
+    }
+    XCTAssertEqual(stack.count, AppDetailStackRouter.maxDepth)
+    XCTAssertEqual(stack.first?.id, "terminal:\(macA.uuidString):herdr:w1:p5")
+    XCTAssertEqual(stack.last?.id, "terminal:\(macA.uuidString):herdr:w1:p12")
+  }
+}

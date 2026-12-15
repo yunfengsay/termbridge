@@ -379,6 +379,81 @@ final class PhaseP0Tests: XCTestCase {
     } else { XCTFail("Expected code block") }
   }
 
+  func testMarkdownBlockParserParsesGFMTablesAndHorizontalRules() {
+    let md = """
+    最近半小时 (约 16:44 之后) 完成的 6 个：
+
+    |时间|会话|结果摘要 |
+    |---|---|---|
+    | 09:14 | 相机UI液态玻璃交互 (agy) | 收尾，产出 1 个 artifact 待 review |
+    | 09:08 | Colab资源申请方案 C (agy) | Strata 评测跑完；可删 `~/experiments/strata-eval` |
+
+    ---
+
+    再往前超出半小时。
+    """
+    let blocks = MarkdownBlockParser.parse(md)
+    XCTAssertEqual(blocks.count, 4)
+    if case .paragraph(let intro, _) = blocks[0] {
+      XCTAssertEqual(intro, "最近半小时 (约 16:44 之后) 完成的 6 个：")
+    } else { XCTFail("Expected intro paragraph") }
+
+    if case .table(let headers, let alignments, let rows, _) = blocks[1] {
+      XCTAssertEqual(headers, ["时间", "会话", "结果摘要"])
+      XCTAssertEqual(alignments, [.leading, .leading, .leading])
+      XCTAssertEqual(rows.count, 2)
+      XCTAssertEqual(rows[0], ["09:14", "相机UI液态玻璃交互 (agy)", "收尾，产出 1 个 artifact 待 review"])
+      XCTAssertEqual(rows[1][2], "Strata 评测跑完；可删 `~/experiments/strata-eval`")
+    } else { XCTFail("Expected GFM table block") }
+
+    if case .thematicBreak = blocks[2] {
+      // ok
+    } else { XCTFail("Expected thematic break") }
+
+    if case .paragraph(let outro, _) = blocks[3] {
+      XCTAssertEqual(outro, "再往前超出半小时。")
+    } else { XCTFail("Expected outro paragraph") }
+  }
+
+  func testMarkdownTableHandlesAlignmentsEscapedPipesCodeSpansLineBreaksAndIrregularRows() {
+    let md = """
+    Intro without blank line
+    Name | Count | Notes
+    :--- | :---: | ---:
+    Alpha \\| One | `a | b` | line1<br/>line2
+    ShortRow |
+    Extra | 2 | Tail | Overflow
+    After table paragraph
+    """
+    let blocks = MarkdownBlockParser.parse(md)
+    XCTAssertEqual(blocks.count, 3)
+    if case .paragraph(let intro, _) = blocks[0] {
+      XCTAssertEqual(intro, "Intro without blank line")
+    } else { XCTFail("Expected intro paragraph") }
+
+    guard case .table(let headers, let alignments, let rows, _) = blocks[1] else {
+      return XCTFail("Expected table")
+    }
+    XCTAssertEqual(headers, ["Name", "Count", "Notes"])
+    XCTAssertEqual(alignments, [.leading, .center, .trailing])
+    XCTAssertEqual(rows.count, 3)
+    XCTAssertEqual(rows[0], ["Alpha | One", "`a | b`", "line1\nline2"])
+    XCTAssertEqual(rows[1], ["ShortRow", "", ""])
+    XCTAssertEqual(rows[2], ["Extra", "2", "Tail | Overflow"])
+    if case .paragraph(let outro, _) = blocks[2] {
+      XCTAssertEqual(outro, "After table paragraph")
+    } else { XCTFail("Expected trailing paragraph") }
+
+    let roundTrip = MarkdownBlockParser.formatTableMarkdown(
+      headers: headers,
+      alignments: alignments,
+      rows: rows
+    )
+    XCTAssertTrue(roundTrip.contains("| :--- | :---: | ---: |") || roundTrip.contains("| --- | :---: | ---: |"))
+    XCTAssertTrue(roundTrip.contains("Alpha \\| One"))
+    XCTAssertTrue(roundTrip.contains("line1<br>line2"))
+  }
+
   func testSelectedAssetStoreEncryptedChunkRoundTrip() throws {
     let tempDir = FileManager.default.temporaryDirectory
       .appendingPathComponent("termbridge-assets-\(UUID().uuidString)", isDirectory: true)

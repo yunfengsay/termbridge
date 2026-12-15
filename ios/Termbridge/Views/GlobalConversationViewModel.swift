@@ -72,10 +72,12 @@ final class GlobalConversationViewModel: ObservableObject {
   private var pendingAccepted = false
   private var consecutiveReconnectFailures = 0
   private var handledNavigationIDs: Set<String> = []
+  private let profileID: UUID?
   private var fatal = false
   var started = false
 
-  init() {
+  init(profileID: UUID? = nil) {
+    self.profileID = profileID
     call.send = { [weak self] fields in
       self?.client?.sendControl(fields) == true
     }
@@ -122,7 +124,7 @@ final class GlobalConversationViewModel: ObservableObject {
     switch connectionState {
     case .connecting: return "正在连接…"
     case .authenticating: return "正在认证…"
-    case .connected: return SettingsStore.load().displayName
+    case .connected: return SettingsStore.profile(id: profileID).displayName
     case .disconnected: return "未连接"
     case .failed(let message): return message
     }
@@ -423,7 +425,7 @@ final class GlobalConversationViewModel: ObservableObject {
     client = nil
     fatal = false
 
-    let settings = SettingsStore.load()
+    let settings = SettingsStore.profile(id: profileID)
     guard SettingsStore.isConfigured else {
       connectionState = .disconnected
       isLoading = false

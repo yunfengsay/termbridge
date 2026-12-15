@@ -241,6 +241,18 @@ private struct ProxiedBrowserWebView: UIViewRepresentable {
       return nil
     }
 
+    func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
+      Task { @MainActor in model.clearNavigationError() }
+    }
+
+    func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+      Task { @MainActor in model.clearNavigationError() }
+    }
+
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+      Task { @MainActor in model.clearNavigationError() }
+    }
+
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
       Task { @MainActor in model.reportNavigationError(error) }
     }

@@ -120,6 +120,10 @@ final class RemoteBrowserViewModel: ObservableObject, IOSProxyTunnelTransport {
     self.estimatedProgress = progress
   }
 
+  func clearNavigationError() {
+    errorMessage = nil
+  }
+
   func reportNavigationError(_ error: Error) {
     let nsError = error as NSError
     if nsError.domain == NSURLErrorDomain && nsError.code == NSURLErrorCancelled { return }

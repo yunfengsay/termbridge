@@ -7,7 +7,7 @@ struct SessionListView: View {
   @StateObject private var model = SessionListViewModel()
   @State private var preferredCompactColumn: NavigationSplitViewColumn = .detail
   @State private var sidebarItem: SidebarItem?
-  @State private var terminalPath = NavigationPath()
+  @State private var detailStack: [AppDetailRoute] = []
   @State private var suppressNextSidebarClear = false
   @State private var hasAppeared = false
   @State private var navigationGeneration = 0
@@ -28,21 +28,34 @@ struct SessionListView: View {
       sidebar
         .navigationSplitViewColumnWidth(min: 220, ideal: 260, max: 320)
     } detail: {
-      NavigationStack(path: $terminalPath) {
+      NavigationStack(path: $detailStack) {
         ZStack {
           if sidebarItem == .global {
             GlobalConversationView(
-              callPresentationID: callPresentationID,
+              profileID: model.activeProfile.profileID,
+              callPresentationID: detailStack.isEmpty ? callPresentationID : nil,
               phoneActions: model.phoneActions
             ) { sessionID, displayName, source in
-              openSessionFromGlobal(sessionID: sessionID, displayName: displayName, source: source)
+              openSessionFromGlobal(
+                sessionID: sessionID, displayName: displayName, source: source,
+                profileID: model.activeProfile.profileID)
             }
             .id(model.activeProfile.profileID)
           } else {
             SessionsPane(
               model: model,
-              open: { terminalPath.append(TerminalRoute.attach($0)) },
-              showGlobal: { terminalPath.append(GlobalChatRoute(profileID: model.activeProfile.profileID)) },
+              open: {
+                detailStack = AppDetailStackRouter.push(
+                  .terminal(TerminalRoute.attach($0, profileID: model.activeProfile.profileID)),
+                  onto: detailStack
+                )
+              },
+              showGlobal: {
+                detailStack = AppDetailStackRouter.push(
+                  .globalChat(GlobalChatRoute(profileID: model.activeProfile.profileID)),
+                  onto: detailStack
+                )
+              },
               showSettings: { showSettings = true },
               showNew: { showNewSession = true },
               showDesktop: { showDesktop = true },
@@ -55,17 +68,29 @@ struct SessionListView: View {
             )
           }
         }
-        .navigationDestination(for: GlobalChatRoute.self) { route in
-          GlobalConversationView(
-            callPresentationID: nil,
-            phoneActions: model.phoneActions
-          ) { sessionID, displayName, source in
-            openSessionFromGlobal(sessionID: sessionID, displayName: displayName, source: source)
+        .navigationDestination(for: AppDetailRoute.self) { route in
+          switch route {
+          case .globalChat(let chatRoute):
+            GlobalConversationView(
+              profileID: chatRoute.profileID,
+              callPresentationID: detailStack.last == route ? callPresentationID : nil,
+              phoneActions: model.phoneActions
+            ) { sessionID, displayName, source in
+              openSessionFromGlobal(
+                sessionID: sessionID, displayName: displayName, source: source,
+                profileID: chatRoute.profileID)
+            }
+            .id(chatRoute.id)
+          case .terminal(let terminalRoute):
+            SessionScreen(route: terminalRoute) { reviewRoute in
+              detailStack = AppDetailStackRouter.push(.review(reviewRoute), onto: detailStack)
+            }
+            .id(terminalRoute.id)
+          case .review(let reviewRoute):
+            ReviewScreen(route: reviewRoute)
+              .id(reviewRoute.id)
           }
-          .id(route.profileID)
         }
-        .navigationDestination(for: TerminalRoute.self) { SessionScreen(route: $0).id($0.id) }
-        .navigationDestination(for: ReviewRoute.self) { ReviewScreen(route: $0).id($0.id) }
       }
     }
     .navigationSplitViewStyle(.balanced)
@@ -91,15 +116,25 @@ struct SessionListView: View {
       )
     }
     .confirmationDialog("New session", isPresented: $showNewSession, titleVisibility: .visible) {
-      Button("Shell") { terminalPath.append(TerminalRoute.create(agent: "shell")) }
+      Button("Shell") {
+        detailStack = AppDetailStackRouter.push(
+          .terminal(TerminalRoute.create(agent: "shell", profileID: model.activeProfile.profileID)),
+          onto: detailStack
+        )
+      }
       ForEach(model.agents.filter { $0 != "shell" }, id: \.self) { agent in
-        Button(agent) { terminalPath.append(TerminalRoute.create(agent: agent)) }
+        Button(agent) {
+          detailStack = AppDetailStackRouter.push(
+            .terminal(TerminalRoute.create(agent: agent, profileID: model.activeProfile.profileID)),
+            onto: detailStack
+          )
+        }
       }
       Button("Cancel", role: .cancel) {}
     } message: { Text("Choose an agent preset on \(model.activeProfile.displayName)") }
     .sheet(isPresented: $showSettings, onDismiss: { editingProfile = nil }) {
       ConnectionSettingsView(canCancel: SettingsStore.isConfigured, settings: editingProfile) {
-        terminalPath = NavigationPath()
+        detailStack = []
         model.settingsDidChange()
         NotificationCoordinator.shared.requestAuthorization()
       }
@@ -129,18 +164,37 @@ struct SessionListView: View {
     .onChange(of: scenePhase) { oldPhase, phase in
       if phase == .active {
         AgentLiveActivityManager.shared.refreshAuthorizationStatus()
+        if oldPhase != .active { model.refresh() }
         flushPendingExternalNavigation(afterActivationBeat: oldPhase != .active)
         checkPendingSharedInbox()
+      }
+    }
+    .onChange(of: detailStack) { oldStack, newStack in
+      if newStack.isEmpty && !oldStack.isEmpty {
+        model.refresh()
+      } else if newStack.count < oldStack.count,
+        let topProfileID = newStack.last?.profileID,
+        topProfileID != model.activeProfile.profileID
+      {
+        // When popping back to a detail view from another Mac, restore that Mac as active
+        // without clearing the remaining navigation stack.
+        if SettingsStore.select(topProfileID) {
+          model.settingsDidChange()
+          if sidebarItem != .global {
+            suppressNextSidebarClear = true
+            sidebarItem = .mac(topProfileID)
+          }
+        }
       }
     }
     .onDisappear { model.stop() }
     .onChange(of: sidebarItem) { oldItem, item in
       // Initial default assignment (`nil -> .mac(...)`) or programmatic deep-link routing must not
-      // wipe a freshly-pushed notification/widget destination from `terminalPath`.
+      // wipe a freshly-pushed notification/widget destination from `detailStack`.
       if suppressNextSidebarClear {
         suppressNextSidebarClear = false
       } else if oldItem != nil && oldItem != item {
-        terminalPath = NavigationPath()
+        detailStack = []
       }
       // Picking a Mac is the act of switching to it; the detail column then shows
       // that Mac's sessions, so the sidebar can never disagree with what is shown.
@@ -259,7 +313,7 @@ struct SessionListView: View {
     if PairingCode.isPairingURL(url) {
       do {
         SettingsStore.save(try PairingCode.parse(url.absoluteString))
-        terminalPath = NavigationPath()
+        detailStack = []
         model.settingsDidChange()
         sidebarItem = .mac(model.activeProfile.profileID)
         showSettings = false
@@ -377,9 +431,12 @@ struct SessionListView: View {
           routeShare(payload, to: existing)
         } else {
           ShareHandoffStore.shared.stage(payload, forSession: id)
-          let macItem = SidebarItem.mac(model.activeProfile.profileID)
-          if !(sidebarItem == macItem && ShareHandoffStore.shared.activeSessionID == id) {
-            push(TerminalRoute.attach(sessionID: id, displayName: displayName, source: source))
+          let activeProfileID = model.activeProfile.profileID
+          let targetRoute = AppDetailRoute.terminal(
+            TerminalRoute.attach(
+              sessionID: id, displayName: displayName, source: source, profileID: activeProfileID))
+          if detailStack.last?.id != targetRoute.id {
+            push(targetRoute)
           }
         }
       }
@@ -395,69 +452,85 @@ struct SessionListView: View {
     incomingShare = nil
     ShareHandoffStore.shared.stageForGlobal(payload)
     preferredCompactColumn = .detail
-    if sidebarItem != .global {
-      sidebarItem = .global
+    if sidebarItem == .global && detailStack.isEmpty {
+      return
     }
+    push(.globalChat(GlobalChatRoute(profileID: model.activeProfile.profileID)))
   }
 
   private func routeShare(_ payload: SharedIncomingPayload, to session: SessionInfo) {
     incomingShare = nil
     ShareHandoffStore.shared.stage(payload, forSession: session.sessionID)
-    let macItem = SidebarItem.mac(model.activeProfile.profileID)
-    if sidebarItem == macItem && ShareHandoffStore.shared.activeSessionID == session.sessionID {
+    let targetRoute = AppDetailRoute.terminal(
+      TerminalRoute.attach(session, profileID: model.activeProfile.profileID))
+    if detailStack.last?.id == targetRoute.id {
       return
     }
-    push(TerminalRoute.attach(session))
+    push(targetRoute)
   }
 
   private func openGlobal(hostID: String) {
     guard selectProfile(hostID: hostID) else { return }
-    dismissActiveModals()
-    terminalPath = NavigationPath()
-    sidebarItem = .global
-    preferredCompactColumn = .detail
+    let hadModal = dismissActiveModals()
+    if sidebarItem == .global && detailStack.isEmpty {
+      preferredCompactColumn = .detail
+      return
+    }
+    push(.globalChat(GlobalChatRoute(profileID: model.activeProfile.profileID)), hadModal: hadModal)
   }
 
   private func openGlobalCall(hostID: String) {
     guard selectProfile(hostID: hostID) else { return }
-    dismissActiveModals()
-    terminalPath = NavigationPath()
-    sidebarItem = .global
-    preferredCompactColumn = .detail
-    callPresentationID = UUID()
+    let hadModal = dismissActiveModals()
+    let callID = UUID()
+    if sidebarItem == .global && detailStack.isEmpty {
+      preferredCompactColumn = .detail
+      callPresentationID = callID
+      return
+    }
+    push(
+      .globalChat(GlobalChatRoute(profileID: model.activeProfile.profileID)),
+      hadModal: hadModal,
+      onComplete: { callPresentationID = callID }
+    )
   }
 
   private func openReview(_ deepLink: ReviewDeepLink) {
     guard selectProfile(hostID: deepLink.hostID) else { return }
     let hadModal = dismissActiveModals()
-    push(deepLink.route, hadModal: hadModal)
+    push(.review(deepLink.route(profileID: model.activeProfile.profileID)), hadModal: hadModal)
   }
 
-  private func openSessionFromGlobal(sessionID: String, displayName: String, source: String) {
+  private func openSessionFromGlobal(
+    sessionID: String, displayName: String, source: String, profileID: UUID
+  ) {
     UIApplication.shared.sendAction(
       #selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
     let route: TerminalRoute
-    if let existing = model.sessions.first(where: { $0.sessionID == sessionID }) {
-      route = TerminalRoute.attach(existing)
+    if profileID == model.activeProfile.profileID,
+      let existing = model.sessions.first(where: { $0.sessionID == sessionID })
+    {
+      route = TerminalRoute.attach(existing, profileID: profileID)
     } else {
       route = TerminalRoute.attach(
-        sessionID: sessionID, displayName: displayName, source: source)
+        sessionID: sessionID, displayName: displayName, source: source, profileID: profileID)
     }
-    terminalPath.append(route)
+    detailStack = AppDetailStackRouter.push(.terminal(route), onto: detailStack)
   }
 
   private func openSession(_ deepLink: SessionDeepLink) {
     guard selectProfile(hostID: deepLink.hostID) else { return }
     let hadModal = dismissActiveModals()
+    let profileID = model.activeProfile.profileID
     let route: TerminalRoute
     if let existing = model.sessions.first(where: { $0.sessionID == deepLink.sessionID }) {
-      route = TerminalRoute.attach(existing)
+      route = TerminalRoute.attach(existing, profileID: profileID)
     } else {
       route = TerminalRoute.attach(
         sessionID: deepLink.sessionID, displayName: deepLink.displayName,
-        source: deepLink.source)
+        source: deepLink.source, profileID: profileID)
     }
-    push(route, hadModal: hadModal)
+    push(.terminal(route), hadModal: hadModal)
   }
 
   private func selectProfile(hostID: String) -> Bool {
@@ -476,37 +549,32 @@ struct SessionListView: View {
     return true
   }
 
-  private func push<Route: Hashable>(_ route: Route, hadModal: Bool = false) {
+  private func push(
+    _ route: AppDetailRoute,
+    hadModal: Bool = false,
+    onComplete: (() -> Void)? = nil
+  ) {
     navigationGeneration += 1
     let gen = navigationGeneration
-    let target = SidebarItem.mac(model.activeProfile.profileID)
     let needsColumnChange = preferredCompactColumn != .detail
-    let needsSidebarChange = sidebarItem != target
-    let hadExistingStack = !terminalPath.isEmpty
+    // Preserve `.global` sidebar root when already viewing Global so Back returns directly to it.
+    // Otherwise sync the sidebar selection to the target Mac without clearing the detail stack.
+    let targetSidebar = SidebarItem.mac(route.profileID ?? model.activeProfile.profileID)
+    let shouldUpdateSidebar = sidebarItem != .global && sidebarItem != targetSidebar
 
-    if needsSidebarChange {
+    if shouldUpdateSidebar {
       suppressNextSidebarClear = true
-      sidebarItem = target
+      sidebarItem = targetSidebar
     }
     if needsColumnChange {
       preferredCompactColumn = .detail
-    }
-    if hadExistingStack {
-      // Clear without animation so UIKit never runs a 0.35s pop transition that drops the push.
-      var tx = Transaction()
-      tx.disablesAnimations = true
-      withTransaction(tx) {
-        terminalPath = NavigationPath()
-      }
     }
 
     let delay: TimeInterval
     if hadModal {
       delay = 0.38
-    } else if needsSidebarChange || needsColumnChange {
+    } else if needsColumnChange {
       delay = 0.18
-    } else if hadExistingStack {
-      delay = 0.08
     } else {
       delay = 0
     }
@@ -514,7 +582,8 @@ struct SessionListView: View {
     let performPush = {
       guard navigationGeneration == gen else { return }
       preferredCompactColumn = .detail
-      terminalPath.append(route)
+      detailStack = AppDetailStackRouter.push(route, onto: detailStack)
+      onComplete?()
     }
 
     if delay > 0 {
@@ -523,10 +592,6 @@ struct SessionListView: View {
       performPush()
     }
   }
-}
-
-private struct GlobalChatRoute: Hashable {
-  let profileID: UUID
 }
 
 private struct SessionsPane: View {

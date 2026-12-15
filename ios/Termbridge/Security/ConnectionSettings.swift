@@ -499,6 +499,12 @@ enum SettingsStore {
   static var isConfigured: Bool { !profiles().isEmpty }
   static func load() -> ConnectionSettings { state().active ?? ConnectionSettings.defaults }
   static func profiles() -> [ConnectionSettings] { state().profiles }
+  static func profile(id: UUID?) -> ConnectionSettings {
+    if let id, let matched = profiles().first(where: { $0.profileID == id }) {
+      return matched
+    }
+    return load()
+  }
   static func save(_ settings: ConnectionSettings) { persist(state().upserting(settings)) }
 
   static func select(_ profileID: UUID) -> Bool {

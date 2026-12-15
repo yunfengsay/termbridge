@@ -5,6 +5,7 @@ import UniformTypeIdentifiers
 struct TerminalScreen: View {
   @ObservedObject var model: TerminalViewModel
   var switchToChat: (() -> Void)? = nil
+  var onOpenReview: ((ReviewRoute) -> Void)? = nil
   @Environment(\.colorScheme) private var colorScheme
   @AppStorage(TerminalThemePreset.defaultsKey) private var terminalThemeRaw = TerminalThemePreset.auto.rawValue
   @AppStorage(ThemePreference.defaultsKey) private var themePreferenceRaw = ThemePreference.system.rawValue
@@ -134,7 +135,13 @@ struct TerminalScreen: View {
         .accessibilityLabel(isComposerFocused ? "收起键盘" : "显示键盘")
 
         Button {
-          if model.reviewRoute != nil { showReview = true }
+          if let route = model.reviewRoute {
+            if let onOpenReview {
+              onOpenReview(route)
+            } else {
+              showReview = true
+            }
+          }
         } label: {
           Image(systemName: "arrow.triangle.branch")
         }

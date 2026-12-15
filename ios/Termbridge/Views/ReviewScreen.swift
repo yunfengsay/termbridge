@@ -8,7 +8,11 @@ struct ReviewScreen: View {
   @State private var branchCandidate: String?
 
   init(route: ReviewRoute) {
-    _model = StateObject(wrappedValue: ReviewViewModel(route: route))
+    _model = StateObject(
+      wrappedValue: ReviewViewModel(
+        route: route,
+        settings: SettingsStore.profile(id: route.profileID)
+      ))
   }
 
   /// iPad keeps the navigator beside the file. iPhone reuses the Android flow

@@ -6,13 +6,15 @@ import UniformTypeIdentifiers
 /// The picker changes this device's view only; neither path starts a second Agent.
 struct SessionScreen: View {
   let route: TerminalRoute
+  let onOpenReview: ((ReviewRoute) -> Void)?
   @State private var chatMode: Bool
   @State private var autoFallback: Bool
   @StateObject private var chat: AgentChatViewModel
   @StateObject private var terminal: TerminalViewModel
 
-  init(route: TerminalRoute) {
+  init(route: TerminalRoute, onOpenReview: ((ReviewRoute) -> Void)? = nil) {
     self.route = route
+    self.onOpenReview = onOpenReview
     let preference = SessionUIPreference.load()
     let pendingHasFiles = route.sessionID.map {
       ShareHandoffStore.shared.peekForSession($0).contains(where: { !$0.files.isEmpty })
@@ -21,7 +23,7 @@ struct SessionScreen: View {
       && preference.startsInChat(sessionID: route.sessionID, source: route.source)
     _chatMode = State(initialValue: initialChat)
     _autoFallback = State(initialValue: !pendingHasFiles && preference == .auto)
-    let settings = SettingsStore.load()
+    let settings = SettingsStore.profile(id: route.profileID)
     _chat = StateObject(wrappedValue: AgentChatViewModel(sessionID: route.sessionID ?? "", settings: settings))
     _terminal = StateObject(wrappedValue: TerminalViewModel(route: route, settings: settings))
   }
@@ -39,7 +41,8 @@ struct SessionScreen: View {
           switchToChat: route.sessionID != nil ? {
             chatMode = true
             autoFallback = false
-          } : nil
+          } : nil,
+          onOpenReview: onOpenReview
         )
       }
     }

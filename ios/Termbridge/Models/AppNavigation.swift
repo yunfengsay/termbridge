@@ -19,26 +19,49 @@ struct TerminalRoute: Hashable, Identifiable {
   let agent: String
   let displayName: String
   let source: String
+  let profileID: UUID?
 
-  var id: String { sessionID ?? "new:\(agent)" }
+  init(
+    sessionID: String?,
+    agent: String,
+    displayName: String,
+    source: String,
+    profileID: UUID? = nil
+  ) {
+    self.sessionID = sessionID
+    self.agent = agent
+    self.displayName = displayName
+    self.source = source
+    self.profileID = profileID
+  }
+
+  var id: String {
+    let base = sessionID ?? "new:\(agent)"
+    if let profileID {
+      return "\(profileID.uuidString):\(base)"
+    }
+    return base
+  }
   var isHerdr: Bool { source == "herdr" || source == "rex" }
 
-  static func attach(_ session: SessionInfo) -> TerminalRoute {
+  static func attach(_ session: SessionInfo, profileID: UUID? = nil) -> TerminalRoute {
     TerminalRoute(
       sessionID: session.sessionID, agent: session.agent ?? "shell",
-      displayName: session.displayName, source: session.source)
+      displayName: session.displayName, source: session.source, profileID: profileID)
   }
 
   static func attach(
-    sessionID: String, displayName: String, source: String = "pty"
+    sessionID: String, displayName: String, source: String = "pty", profileID: UUID? = nil
   ) -> TerminalRoute {
-    TerminalRoute(sessionID: sessionID, agent: "shell", displayName: displayName, source: source)
+    TerminalRoute(
+      sessionID: sessionID, agent: "shell", displayName: displayName, source: source,
+      profileID: profileID)
   }
 
-  static func create(agent: String) -> TerminalRoute {
+  static func create(agent: String, profileID: UUID? = nil) -> TerminalRoute {
     TerminalRoute(
       sessionID: nil, agent: agent, displayName: agent == "shell" ? "Shell" : agent,
-      source: "pty")
+      source: "pty", profileID: profileID)
   }
 }
 
@@ -48,12 +71,94 @@ struct ReviewRoute: Hashable, Identifiable {
   let sessionID: String
   let displayName: String
   let mode: ReviewMode
+  let profileID: UUID?
 
-  var id: String { "review:\(sessionID):\(mode.rawValue)" }
+  init(
+    sessionID: String,
+    displayName: String,
+    mode: ReviewMode,
+    profileID: UUID? = nil
+  ) {
+    self.sessionID = sessionID
+    self.displayName = displayName
+    self.mode = mode
+    self.profileID = profileID
+  }
 
-  static func open(sessionID: String, displayName: String, mode: String?) -> ReviewRoute {
+  var id: String {
+    if let profileID {
+      return "review:\(profileID.uuidString):\(sessionID):\(mode.rawValue)"
+    }
+    return "review:\(sessionID):\(mode.rawValue)"
+  }
+
+  static func open(
+    sessionID: String, displayName: String, mode: String?, profileID: UUID? = nil
+  ) -> ReviewRoute {
     ReviewRoute(
-      sessionID: sessionID, displayName: displayName, mode: ReviewMode.named(mode) ?? .files)
+      sessionID: sessionID, displayName: displayName, mode: ReviewMode.named(mode) ?? .files,
+      profileID: profileID)
+  }
+}
+
+struct GlobalChatRoute: Hashable, Identifiable {
+  let profileID: UUID
+
+  var id: String { "global:\(profileID.uuidString)" }
+}
+
+/// Typed navigation stack element inside the primary `NavigationStack`, allowing
+/// notification/deep-link navigation to push onto an existing detail view so Back
+/// returns to the user's previous detail screen instead of resetting to the list.
+enum AppDetailRoute: Hashable, Identifiable {
+  case terminal(TerminalRoute)
+  case globalChat(GlobalChatRoute)
+  case review(ReviewRoute)
+
+  var id: String {
+    switch self {
+    case .terminal(let route): return "terminal:\(route.id)"
+    case .globalChat(let route): return route.id
+    case .review(let route): return route.id
+    }
+  }
+
+  var profileID: UUID? {
+    switch self {
+    case .terminal(let route): return route.profileID
+    case .globalChat(let route): return route.profileID
+    case .review(let route): return route.profileID
+    }
+  }
+}
+
+/// Pure navigation stack policy for detail-to-detail transitions (notifications, deep links,
+/// Global session links, and share handoffs).
+enum AppDetailStackRouter {
+  static let maxDepth = 8
+
+  /// Pushes `target` on top of `stack` while preserving prior detail screens so Back returns to
+  /// the screen the user was viewing before tapping a notification.
+  ///
+  /// - If `target` is already on top (`id` matches), returns `stack` unchanged so the mounted
+  ///   view and live connection are not disturbed.
+  /// - If `target` already exists deeper in `stack`, moves it to the top so Back returns to the
+  ///   immediately preceding detail screen without creating unbounded `[A, B, A, B]` loops.
+  /// - Caps stack depth to `maxDepth` by trimming the oldest entries.
+  static func push(
+    _ target: AppDetailRoute,
+    onto stack: [AppDetailRoute],
+    maxDepth: Int = AppDetailStackRouter.maxDepth
+  ) -> [AppDetailRoute] {
+    if stack.last?.id == target.id {
+      return stack
+    }
+    var next = stack.filter { $0.id != target.id }
+    next.append(target)
+    if maxDepth > 0 && next.count > maxDepth {
+      next = Array(next.suffix(maxDepth))
+    }
+    return next
   }
 }
 
@@ -158,8 +263,12 @@ struct ReviewDeepLink: Equatable {
     mode = ReviewMode.named(value("mode")) ?? .working
   }
 
+  func route(profileID: UUID? = nil) -> ReviewRoute {
+    ReviewRoute(sessionID: sessionID, displayName: displayName, mode: mode, profileID: profileID)
+  }
+
   var route: ReviewRoute {
-    ReviewRoute(sessionID: sessionID, displayName: displayName, mode: mode)
+    route(profileID: nil)
   }
 }
 

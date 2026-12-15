@@ -7,7 +7,7 @@ struct GlobalConversationView: View {
   @Environment(\.colorScheme) private var colorScheme
   @AppStorage(TerminalThemePreset.defaultsKey) private var terminalThemeRaw = TerminalThemePreset.auto.rawValue
   @AppStorage(ThemePreference.defaultsKey) private var themePreferenceRaw = ThemePreference.system.rawValue
-  @StateObject private var model = GlobalConversationViewModel()
+  @StateObject private var model: GlobalConversationViewModel
   @State private var showClearConfirmation = false
   @State private var showCancelConfirmation = false
   @State private var showPhotosPicker = false
@@ -20,9 +20,21 @@ struct GlobalConversationView: View {
   @State private var hasRenderedOnce = false
   @State private var lastTimelineID: String?
 
-  var callPresentationID: UUID? = nil
-  var phoneActions: IOSPhoneActionCenter? = nil
+  var callPresentationID: UUID?
+  var phoneActions: IOSPhoneActionCenter?
   let openSession: (String, String, String) -> Void
+
+  init(
+    profileID: UUID? = nil,
+    callPresentationID: UUID? = nil,
+    phoneActions: IOSPhoneActionCenter? = nil,
+    openSession: @escaping (String, String, String) -> Void
+  ) {
+    _model = StateObject(wrappedValue: GlobalConversationViewModel(profileID: profileID))
+    self.callPresentationID = callPresentationID
+    self.phoneActions = phoneActions
+    self.openSession = openSession
+  }
 
   private var theme: ResolvedTerminalTheme {
     TerminalThemePreset.from(rawValue: terminalThemeRaw).resolve(for: colorScheme)
@@ -599,7 +611,7 @@ private struct BrainMessageBubble: View {
         isUser ? userSurface : assistantSurface,
         in: RoundedRectangle(cornerRadius: 16, style: .continuous)
       )
-      if !isUser { Spacer(minLength: 32) }
+      if !isUser { Spacer(minLength: message.text.contains("|") ? 16 : 32) }
     }
   }
 }
@@ -637,6 +649,14 @@ struct MarkdownMessageContent: View {
             inlineText(content)
               .textSelection(.enabled)
           }
+        case .table(let headers, let alignments, let rows, _):
+          MarkdownTableView(headers: headers, alignments: alignments, rows: rows)
+            .padding(.vertical, 2)
+        case .thematicBreak:
+          Rectangle()
+            .fill(Color.primary.opacity(0.12))
+            .frame(height: 0.75)
+            .padding(.vertical, 4)
         case .paragraph(let content, _):
           inlineText(content)
             .textSelection(.enabled)
@@ -646,6 +666,10 @@ struct MarkdownMessageContent: View {
   }
 
   private func inlineText(_ value: String) -> Text {
+    Self.renderInlineText(value)
+  }
+
+  static func renderInlineText(_ value: String) -> Text {
     let options = AttributedString.MarkdownParsingOptions(
       interpretedSyntax: .inlineOnlyPreservingWhitespace
     )
@@ -653,6 +677,140 @@ struct MarkdownMessageContent: View {
       return Text(attributed)
     }
     return Text(value)
+  }
+}
+
+private extension MarkdownTableAlignment {
+  var textAlignment: TextAlignment {
+    switch self {
+    case .leading: return .leading
+    case .center: return .center
+    case .trailing: return .trailing
+    }
+  }
+
+  var frameAlignment: Alignment {
+    switch self {
+    case .leading: return .leading
+    case .center: return .center
+    case .trailing: return .trailing
+    }
+  }
+}
+
+private struct MarkdownTableView: View {
+  let headers: [String]
+  let alignments: [MarkdownTableAlignment]
+  let rows: [[String]]
+
+  private let headerFontSize: CGFloat = 12.5
+  private let bodyFontSize: CGFloat = 13.0
+  private let cellPadH: CGFloat = 10
+  private let cellPadV: CGFloat = 7
+
+  private var columnWidths: [CGFloat] {
+    let count = headers.count
+    guard count > 0 else { return [] }
+    let minColWidth: CGFloat = 54
+    let maxColWidth: CGFloat = count <= 2 ? 240 : (count == 3 ? 235 : 195)
+    return (0..<count).map { col in
+      var best = estimateWidth(headers[col], fontSize: headerFontSize * 1.05) + cellPadH * 2 + 4
+      for row in rows where col < row.count {
+        let candidate = estimateWidth(row[col], fontSize: bodyFontSize) + cellPadH * 2 + 4
+        if candidate > best { best = candidate }
+      }
+      return max(minColWidth, min(maxColWidth, ceil(best)))
+    }
+  }
+
+  private func estimateWidth(_ raw: String, fontSize: CGFloat) -> CGFloat {
+    let plain = raw
+      .replacingOccurrences(of: "**", with: "")
+      .replacingOccurrences(of: "__", with: "")
+      .replacingOccurrences(of: "`", with: "")
+    var maxLineWidth: CGFloat = 0
+    for segment in plain.split(separator: "\n", omittingEmptySubsequences: false) {
+      var lineWidth: CGFloat = 0
+      for scalar in segment.unicodeScalars {
+        lineWidth += scalar.value <= 0x7E ? fontSize * 0.58 : fontSize * 1.04
+      }
+      if lineWidth > maxLineWidth { maxLineWidth = lineWidth }
+    }
+    return maxLineWidth
+  }
+
+  var body: some View {
+    let widths = columnWidths
+    let totalWidth = widths.reduce(0, +)
+
+    ScrollView(.horizontal, showsIndicators: false) {
+      VStack(alignment: .leading, spacing: 0) {
+        HStack(alignment: .top, spacing: 0) {
+          ForEach(headers.indices, id: \.self) { col in
+            let align = col < alignments.count ? alignments[col] : .leading
+            MarkdownMessageContent.renderInlineText(headers[col])
+              .font(.system(size: headerFontSize, weight: .semibold))
+              .monospacedDigit()
+              .foregroundStyle(.primary)
+              .multilineTextAlignment(align.textAlignment)
+              .lineSpacing(2)
+              .fixedSize(horizontal: false, vertical: true)
+              .frame(width: max(32, widths[col] - cellPadH * 2), alignment: align.frameAlignment)
+              .padding(.horizontal, cellPadH)
+              .padding(.vertical, cellPadV)
+          }
+        }
+        .frame(width: totalWidth, alignment: .leading)
+        .background(Color.primary.opacity(0.06))
+
+        Rectangle()
+          .fill(Color.primary.opacity(0.14))
+          .frame(width: totalWidth, height: 0.75)
+
+        ForEach(rows.indices, id: \.self) { rowIdx in
+          let row = rows[rowIdx]
+          HStack(alignment: .top, spacing: 0) {
+            ForEach(headers.indices, id: \.self) { col in
+              let align = col < alignments.count ? alignments[col] : .leading
+              let cell = col < row.count ? row[col] : ""
+              MarkdownMessageContent.renderInlineText(cell)
+                .font(.system(size: bodyFontSize))
+                .monospacedDigit()
+                .foregroundStyle(.primary)
+                .multilineTextAlignment(align.textAlignment)
+                .lineSpacing(2.5)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(width: max(32, widths[col] - cellPadH * 2), alignment: align.frameAlignment)
+                .padding(.horizontal, cellPadH)
+                .padding(.vertical, cellPadV)
+            }
+          }
+          .frame(width: totalWidth, alignment: .leading)
+          .background(rowIdx % 2 == 1 ? Color.primary.opacity(0.028) : Color.clear)
+
+          if rowIdx + 1 < rows.count {
+            Rectangle()
+              .fill(Color.primary.opacity(0.08))
+              .frame(width: totalWidth, height: 0.5)
+          }
+        }
+      }
+      .frame(width: totalWidth, alignment: .leading)
+      .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+      .overlay(
+        RoundedRectangle(cornerRadius: 10, style: .continuous)
+          .strokeBorder(Color.primary.opacity(0.12), lineWidth: 0.75)
+      )
+      .contextMenu {
+        Button("复制表格 (Markdown)", systemImage: "doc.on.doc") {
+          UIPasteboard.general.string = MarkdownBlockParser.formatTableMarkdown(
+            headers: headers,
+            alignments: alignments,
+            rows: rows
+          )
+        }
+      }
+    }
   }
 }
 
