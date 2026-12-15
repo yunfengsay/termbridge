@@ -1,3 +1,15 @@
+## TermBridge 0.3.69
+
+- **代理浏览器彻底修复 `HTTP/1.0 + Connection: close` 页面卡在 30% 与报错残留**：
+  - 修复 macOS / iOS 本地代理服务端在收到 `proxy_tunnel(close)` 时直接 `connection.cancel()` 发送 TCP RST 导致响应截断的问题，现改为串行排入 `.finalMessage` 发送标准 TCP FIN 并等待内核排空缓冲后再回收连接。
+  - 修复 Host 侧中继优先级调度中 `proxy_tunnel(close)` 走高优通道超车 `bulk` 通道 `data` 导致并发拉取子资源（如 Python `ThreadingHTTPServer` / Strata）丢包的问题；同步将单客户端代理并发隧道上限提升至 `128`，正常关闭时先 `socket.end()` 排空。
+  - 修复代理浏览器新导航开始或加载完成时右上角残留历史红字 URL 错误提示的问题。
+- **新增 `Cmd+Shift+P` 悬浮快捷搜索（BM25F + Liquid Glass）**：
+  - 在 TermBridge 任意窗口/终端内按下 `⇧⌘P`（或点击侧边栏搜索按钮）即可唤出原生 Liquid Glass 悬浮搜索面板，采用字段加权 BM25F 算法按「标题最高 → 工作区/元数据 → Herdr 终端内容」排序，完整支持中英文分词、驼峰缩写、方向键循环选择与中文输入法选词。
+- **macOS 终端输入与内置 Host 运行时全面增强**：
+  - 修复按目录导航点击会话后焦点被侧边栏回抢、兼容模式下 1 秒轮询回显延迟（优化至 45ms 快速唤醒）与 Kitty CSI-u 扩展按键错译，兼容模式状态栏清晰标示提示。
+  - 内置 Host 升级标准终端协议优先消费（OSC 7501/7577/9;4/133/633/7/0/2 与 Rex 恢复记录）、AgentChat 续段自动发现与 40ms 实时推送、以及 Global 识图模型端点修复。
+
 ## TermBridge 0.3.68
 
 - **原生感知与控制 Superlogical Rex 终端会话（Host/CLI `0.1.40` + macOS / iOS / Android 全端同步）**：
