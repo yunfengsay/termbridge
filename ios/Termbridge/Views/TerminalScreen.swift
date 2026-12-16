@@ -7,6 +7,7 @@ struct TerminalScreen: View {
   var switchToChat: (() -> Void)? = nil
   var onOpenReview: ((ReviewRoute) -> Void)? = nil
   @Environment(\.colorScheme) private var colorScheme
+  @Environment(\.scenePhase) private var scenePhase
   @AppStorage(TerminalThemePreset.defaultsKey) private var terminalThemeRaw = TerminalThemePreset.auto.rawValue
   @AppStorage(ThemePreference.defaultsKey) private var themePreferenceRaw = ThemePreference.system.rawValue
   @State private var focusTrigger = 0
@@ -226,6 +227,11 @@ struct TerminalScreen: View {
       model.consumeStagedShares()
     }
     .onDisappear { model.stop() }
+    .onChange(of: scenePhase) { _, phase in
+      if phase == .active {
+        model.handleForegroundReturn()
+      }
+    }
   }
 
   /// In mobile presentation the xterm surface is hidden, so it can never take the

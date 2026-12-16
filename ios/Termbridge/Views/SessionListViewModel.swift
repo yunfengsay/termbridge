@@ -93,6 +93,19 @@ final class SessionListViewModel: ObservableObject {
     client.sendControl(["t": .string("agents")])
   }
 
+  /// Foreground return probe: verifies the existing socket is alive rather than
+  /// assuming a half-open backgrounded connection can still deliver frames.
+  func handleForegroundReturn() {
+    guard started else { return }
+    if let client, isConnected {
+      client.probeAlive(timeout: 2.0)
+      refresh()
+    } else {
+      consecutiveReconnectFailures = 0
+      connectNow()
+    }
+  }
+
   func settingsDidChange() {
     loaded = false
     consecutiveReconnectFailures = 0

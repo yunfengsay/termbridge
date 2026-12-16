@@ -64,8 +64,10 @@ final class GlobalConversationViewModel: ObservableObject {
   private var client: TermbridgeClient?
   private var reconnectWork: DispatchWorkItem?
   private var pollWork: DispatchWorkItem?
+  private var unacceptedWatchdog: DispatchWorkItem?
   private var pendingRequestID: String?
   private var pendingText: String?
+  private var pendingCreatedAtMilliseconds: Double = 0
   private var pendingWorkflow: BrainWorkflow = .standard
   private var pendingModelTier: BrainModelTier = .advanced
   private var pendingAttachment: BrainImageAttachmentInfo?
@@ -112,7 +114,7 @@ final class GlobalConversationViewModel: ObservableObject {
   }
 
   var canSend: Bool {
-    isConnected
+    !fatal
       && !isPreparingAttachments
       && pendingRequestID == nil
       && (!draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -143,10 +145,26 @@ final class GlobalConversationViewModel: ObservableObject {
     dictation.cancel()
     reconnectWork?.cancel()
     pollWork?.cancel()
+    unacceptedWatchdog?.cancel()
     reconnectWork = nil
     pollWork = nil
+    unacceptedWatchdog = nil
     client?.disconnect()
     client = nil
+  }
+
+  /// Actively probes liveness when returning to foreground so zombie sockets are
+  /// replaced before the user taps Send.
+  func handleForegroundReturn() {
+    guard started, !fatal else { return }
+    if let client, isConnected {
+      client.probeAlive(timeout: 2.0)
+    } else if client == nil || connectionState == .disconnected {
+      consecutiveReconnectFailures = 0
+      reconnectWork?.cancel()
+      reconnectWork = nil
+      connectNow()
+    }
   }
 
   func consumePendingOpenSession(_ id: String) {
@@ -181,6 +199,7 @@ final class GlobalConversationViewModel: ObservableObject {
   }
 
   func send() {
+    IMEComposerResponder.commitActiveMarkedText()
     if dictation.isActive {
       dictation.finish(shouldSubmit: true)
       return
@@ -213,30 +232,47 @@ final class GlobalConversationViewModel: ObservableObject {
     let tier = modelTier
     pendingRequestID = requestID
     pendingText = text
+    pendingCreatedAtMilliseconds = Date().timeIntervalSince1970 * 1_000
     pendingWorkflow = workflow
     pendingModelTier = tier
     pendingAttachment = importedAttachment
     pendingAccepted = false
     isCancelling = false
-    composerStatus = "正在发送…"
+    draft = ""
+    sharedLinks = []
+    pendingImages = []
 
-    if sendRequest(
-      requestID: requestID,
-      text: text,
-      workflow: workflow,
-      modelTier: tier,
-      attachment: importedAttachment
-    ) {
-      draft = ""
-      sharedLinks = []
-      pendingImages = []
-      schedulePoll()
-    } else {
-      if let importedAttachment {
-        IOSSelectedAssetStore.shared.delete(actionID: importedAttachment.actionID)
+    if isConnected, client != nil {
+      composerStatus = "正在发送…"
+      syncPublishedTimeline()
+      let sent = sendRequest(
+        requestID: requestID,
+        text: text,
+        workflow: workflow,
+        modelTier: tier,
+        attachment: importedAttachment,
+        completion: { [weak self] error in
+          guard let self, error != nil, self.pendingRequestID == requestID, !self.pendingAccepted else { return }
+          self.composerStatus = "连接中断，正在重连并自动重发…"
+        }
+      )
+      if sent {
+        armUnacceptedWatchdog(for: requestID)
+        schedulePoll()
+      } else {
+        composerStatus = "正在重连，就绪后自动发送…"
+        consecutiveReconnectFailures = 0
+        connectNow()
       }
-      clearPendingState()
-      composerStatus = "发送失败，请重试"
+    } else {
+      composerStatus = "正在连接，就绪后自动发送…"
+      syncPublishedTimeline()
+      if client == nil {
+        consecutiveReconnectFailures = 0
+        reconnectWork?.cancel()
+        reconnectWork = nil
+        connectNow()
+      }
     }
   }
 
@@ -401,19 +437,50 @@ final class GlobalConversationViewModel: ObservableObject {
   }
 
   private func syncPublishedTimeline() {
-    messages = timeline.mergedMessages()
+    var merged = timeline.mergedMessages()
+    var items = timeline.buildTimelineItems()
+    if let pendingRequestID, let pendingText, !pendingText.isEmpty,
+      !merged.contains(where: { $0.id == pendingRequestID })
+    {
+      let optimistic = BrainMessageInfo(
+        id: pendingRequestID,
+        role: "user",
+        text: pendingText,
+        createdAtMilliseconds: pendingCreatedAtMilliseconds
+      )
+      merged.append(optimistic)
+      items.append(.message(optimistic))
+    }
+    messages = merged
     tasks = timeline.tasks
     deliverables = timeline.deliverables
     history = timeline.history
-    timelineItems = timeline.buildTimelineItems()
+    timelineItems = items
   }
 
   private func clearPendingState() {
+    unacceptedWatchdog?.cancel()
+    unacceptedWatchdog = nil
     pendingRequestID = nil
     pendingText = nil
+    pendingCreatedAtMilliseconds = 0
     pendingAttachment = nil
     pendingAccepted = false
     isCancelling = false
+  }
+
+  private func armUnacceptedWatchdog(for requestID: String) {
+    unacceptedWatchdog?.cancel()
+    let work = DispatchWorkItem { [weak self] in
+      guard let self, self.pendingRequestID == requestID, !self.pendingAccepted else { return }
+      if let client = self.client, self.isConnected {
+        client.probeAlive(timeout: 2.0)
+      } else if self.started, !self.fatal {
+        self.connectNow()
+      }
+    }
+    unacceptedWatchdog = work
+    DispatchQueue.main.asyncAfter(deadline: .now() + 8.0, execute: work)
   }
 
   private func connectNow() {
@@ -451,7 +518,8 @@ final class GlobalConversationViewModel: ObservableObject {
     text: String,
     workflow: BrainWorkflow,
     modelTier: BrainModelTier,
-    attachment: BrainImageAttachmentInfo?
+    attachment: BrainImageAttachmentInfo?,
+    completion: ((Error?) -> Void)? = nil
   ) -> Bool {
     var fields: [String: MessagePackValue] = [
       "t": .string("brain_send"),
@@ -466,7 +534,7 @@ final class GlobalConversationViewModel: ObservableObject {
     if let attachment {
       fields["imageAttachment"] = attachment.messagePackValue
     }
-    return client?.sendControl(fields) == true
+    return client?.sendControl(fields, completion: completion) == true
   }
 
   private func schedulePoll() {
@@ -484,7 +552,9 @@ final class GlobalConversationViewModel: ObservableObject {
     isLoading = false
     fatal = !shouldRetry(message)
     guard started, !fatal else { return }
-    let delay = BrainTimelineState.reconnectDelaySeconds(attempt: consecutiveReconnectFailures)
+    let delay: TimeInterval = (pendingRequestID != nil && !pendingAccepted && consecutiveReconnectFailures == 0)
+      ? 0.45
+      : BrainTimelineState.reconnectDelaySeconds(attempt: consecutiveReconnectFailures)
     consecutiveReconnectFailures += 1
     let work = DispatchWorkItem { [weak self] in self?.connectNow() }
     reconnectWork?.cancel()
@@ -524,13 +594,17 @@ extension GlobalConversationViewModel: TermbridgeClientListener {
       consecutiveReconnectFailures = 0
       refresh()
       if let pendingRequestID, let pendingText, !pendingAccepted {
-        sendRequest(
+        composerStatus = "正在发送…"
+        let sent = sendRequest(
           requestID: pendingRequestID,
           text: pendingText,
           workflow: pendingWorkflow,
           modelTier: pendingModelTier,
           attachment: pendingAttachment
         )
+        if sent {
+          armUnacceptedWatchdog(for: pendingRequestID)
+        }
       }
     }
   }
@@ -642,6 +716,8 @@ extension GlobalConversationViewModel: TermbridgeClientListener {
       case "brain_accepted":
         if message.string("requestId") == pendingRequestID {
           pendingAccepted = true
+          unacceptedWatchdog?.cancel()
+          unacceptedWatchdog = nil
           composerStatus = pendingWorkflow == .silent ? "正在执行…" : "已接收…"
         }
 
@@ -652,6 +728,7 @@ extension GlobalConversationViewModel: TermbridgeClientListener {
           draft = pendingText
         }
         clearPendingState()
+        syncPublishedTimeline()
         if !shouldRetry(detail) {
           client.disconnect()
           self.client = nil

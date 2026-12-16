@@ -1429,6 +1429,19 @@ struct ControlMessage {
       proxyDetected: bool("proxyDetected") ?? false)
   }
   func sessions() -> [SessionInfo] { mappedArray("sessions", SessionInfo.init(map:)) }
+  func sessionSearchCorpus() -> [String: String] {
+    guard let entries = fields["entries"]?.arrayValue else { return [:] }
+    var result: [String: String] = [:]
+    result.reserveCapacity(entries.count)
+    for item in entries {
+      guard let map = item.mapValue,
+        let sessionID = map["sessionId"]?.stringValue, !sessionID.isEmpty,
+        let content = map["content"]?.stringValue
+      else { continue }
+      result[sessionID] = content
+    }
+    return result
+  }
   func hosts() -> [HostInfo] { mappedArray("hosts", HostInfo.init(map:)) }
   func brainMessages() -> [BrainMessageInfo] {
     mappedArray("messages", BrainMessageInfo.init(map:))

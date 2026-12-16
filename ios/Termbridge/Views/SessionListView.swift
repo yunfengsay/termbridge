@@ -164,7 +164,7 @@ struct SessionListView: View {
     .onChange(of: scenePhase) { oldPhase, phase in
       if phase == .active {
         AgentLiveActivityManager.shared.refreshAuthorizationStatus()
-        if oldPhase != .active { model.refresh() }
+        if oldPhase != .active { model.handleForegroundReturn() }
         flushPendingExternalNavigation(afterActivationBeat: oldPhase != .active)
         checkPendingSharedInbox()
       }

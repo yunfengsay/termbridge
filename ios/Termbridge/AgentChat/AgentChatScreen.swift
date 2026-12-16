@@ -246,7 +246,7 @@ struct AgentChatScreen: View {
     }
     .onDisappear { model.stop() }
     .onChange(of: scenePhase) { _, phase in
-      if phase == .active { model.start() }
+      if phase == .active { model.handleForegroundReturn() }
       else if phase == .background { model.stop() }
     }
   }

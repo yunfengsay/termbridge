@@ -1,6 +1,43 @@
 import SwiftUI
 import UIKit
 
+private extension UIResponder {
+  private static weak var tbCapturedFirstResponder: UIResponder?
+
+  static func tbCurrentFirstResponder() -> UIResponder? {
+    tbCapturedFirstResponder = nil
+    UIApplication.shared.sendAction(
+      #selector(tbCaptureFirstResponder),
+      to: nil,
+      from: nil,
+      for: nil
+    )
+    let found = tbCapturedFirstResponder
+    tbCapturedFirstResponder = nil
+    return found
+  }
+
+  @objc private func tbCaptureFirstResponder() {
+    Self.tbCapturedFirstResponder = self
+  }
+}
+
+enum IMEComposerResponder {
+  /// Synchronously commits any active Chinese/third-party IME marked text on the
+  /// focused composer before a SwiftUI Send button reads the bound draft.
+  @MainActor
+  static func commitActiveMarkedText() {
+    guard let responder = UIResponder.tbCurrentFirstResponder() else { return }
+    if let field = responder as? UITextField, field.markedTextRange != nil {
+      field.unmarkText()
+      field.sendActions(for: .editingChanged)
+    } else if let view = responder as? UITextView, view.markedTextRange != nil {
+      view.unmarkText()
+      view.delegate?.textViewDidChange?(view)
+    }
+  }
+}
+
 /// Single-line UIKit-backed composer for `TerminalScreen` that flushes UIKit & third-party IME
 /// (`WeType`, Sogou, Pinyin) buffers synchronously via `UITextInputDelegate` so submitted text
 /// disappears at 0ms with zero keyboard bounce.
@@ -73,8 +110,9 @@ struct SingleLineComposerField: UIViewRepresentable {
       }
     }
     let current = field.text ?? ""
+    let modelCleared = !context.coordinator.lastReportedText.isEmpty && text.isEmpty
 
-    if text.isEmpty && (!current.isEmpty || field.markedTextRange != nil) {
+    if text.isEmpty && (modelCleared || (field.markedTextRange == nil && !current.isEmpty)) {
       context.coordinator.forceClear(field)
     } else if field.markedTextRange == nil && current != text {
       field.text = text
@@ -218,10 +256,12 @@ struct MultiLineComposerField: UIViewRepresentable {
     placeholderView?.placeholderLabel.text = placeholder
 
     let current = view.text ?? ""
-    if text.isEmpty && (!current.isEmpty || view.markedTextRange != nil) {
+    let modelCleared = !context.coordinator.lastReportedText.isEmpty && text.isEmpty
+    if text.isEmpty && (modelCleared || (view.markedTextRange == nil && !current.isEmpty)) {
       context.coordinator.forceClear(view)
     } else if view.markedTextRange == nil && current != text {
       view.text = text
+      context.coordinator.lastReportedText = text
       placeholderView?.placeholderLabel.isHidden = !text.isEmpty
     } else {
       placeholderView?.placeholderLabel.isHidden = !current.isEmpty
@@ -251,11 +291,13 @@ struct MultiLineComposerField: UIViewRepresentable {
 
   final class Coordinator: NSObject, UITextViewDelegate {
     var parent: MultiLineComposerField
+    var lastReportedText = ""
     var lastFocusTrigger = 0
     private var isProgrammaticUpdate = false
 
     init(parent: MultiLineComposerField) {
       self.parent = parent
+      self.lastReportedText = parent.text
     }
 
     func forceClear(_ view: UITextView) {
@@ -265,6 +307,7 @@ struct MultiLineComposerField: UIViewRepresentable {
       view.text = ""
       view.inputDelegate?.textDidChange(view)
       (view as? PlaceholderTextView)?.placeholderLabel.isHidden = false
+      lastReportedText = ""
       isProgrammaticUpdate = false
 
       DispatchQueue.main.async { [weak self, weak view] in
@@ -276,6 +319,7 @@ struct MultiLineComposerField: UIViewRepresentable {
           view.text = ""
           view.inputDelegate?.textDidChange(view)
           (view as? PlaceholderTextView)?.placeholderLabel.isHidden = false
+          self.lastReportedText = ""
           self.isProgrammaticUpdate = false
         }
       }
@@ -284,6 +328,7 @@ struct MultiLineComposerField: UIViewRepresentable {
     func textViewDidChange(_ textView: UITextView) {
       guard !isProgrammaticUpdate else { return }
       let next = textView.text ?? ""
+      lastReportedText = next
       (textView as? PlaceholderTextView)?.placeholderLabel.isHidden = !next.isEmpty
       if parent.text != next {
         parent.text = next

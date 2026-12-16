@@ -5,6 +5,7 @@ import UniformTypeIdentifiers
 
 struct GlobalConversationView: View {
   @Environment(\.colorScheme) private var colorScheme
+  @Environment(\.scenePhase) private var scenePhase
   @AppStorage(TerminalThemePreset.defaultsKey) private var terminalThemeRaw = TerminalThemePreset.auto.rawValue
   @AppStorage(ThemePreference.defaultsKey) private var themePreferenceRaw = ThemePreference.system.rawValue
   @StateObject private var model: GlobalConversationViewModel
@@ -286,6 +287,11 @@ struct GlobalConversationView: View {
       }
     }
     .onDisappear { model.stop() }
+    .onChange(of: scenePhase) { _, phase in
+      if phase == .active {
+        model.handleForegroundReturn()
+      }
+    }
   }
 
   @ViewBuilder

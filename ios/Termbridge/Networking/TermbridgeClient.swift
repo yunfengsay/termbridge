@@ -1,10 +1,41 @@
 import CryptoKit
 import Foundation
+import Network
 import Security
 
 #if canImport(UIKit)
   import UIKit
 #endif
+
+/// Monitors OS network interface / route transitions (Wi-Fi <-> 5G, VPN/proxy flips)
+/// so active `TermbridgeClient` connections immediately probe liveness instead of
+/// waiting up to a full heartbeat interval on a half-open zombie socket.
+private final class NetworkPathObserver: @unchecked Sendable {
+  static let shared = NetworkPathObserver()
+  static let pathDidChangeNotification = Notification.Name("TermbridgeClient.networkPathDidChange")
+
+  private let monitor = NWPathMonitor()
+  private let queue = DispatchQueue(label: "com.termbridge.network-path-monitor")
+  private var lastSignature: String?
+
+  private init() {
+    monitor.pathUpdateHandler = { [weak self] path in
+      guard let self else { return }
+      let interfaces = path.availableInterfaces
+        .map { "\($0.type):\($0.name)" }
+        .sorted()
+        .joined(separator: ",")
+      let signature = "\(path.status)|\(interfaces)|\(path.isExpensive)|\(path.isConstrained)"
+      let previous = self.lastSignature
+      self.lastSignature = signature
+      guard previous != nil, previous != signature else { return }
+      DispatchQueue.main.async {
+        NotificationCenter.default.post(name: Self.pathDidChangeNotification, object: nil)
+      }
+    }
+    monitor.start(queue: queue)
+  }
+}
 
 enum ConnectionState: Equatable {
   case connecting
@@ -41,8 +72,11 @@ final class TermbridgeClient: NSObject {
   private let socketLock = NSLock()
   private var socket: RelayWebSocket?
   private var pingTimer: DispatchSourceTimer?
+  private var helloConfirmTimer: DispatchWorkItem?
+  private var handshakeReadyEmitted = false
   private var pingSequence: UInt64 = 0
   private var awaitingPongSequence: UInt64 = 0
+  private var pathObserverToken: NSObjectProtocol?
   private let transportQueue = DispatchQueue(label: "com.termbridge.ios.websocket")
   private var closedByClient = false
   private var failureReported = false
@@ -56,6 +90,8 @@ final class TermbridgeClient: NSObject {
     let task: RelayWebSocket?
     let session: URLSession?
     let timer: DispatchSourceTimer?
+    let helloTimer: DispatchWorkItem?
+    let pathObserver: NSObjectProtocol?
   }
 
   /// Breaks the strong `URLSession -> delegate` cycle so sessions are always invalidated and released.
@@ -120,11 +156,14 @@ final class TermbridgeClient: NSObject {
       guard socket == nil else { return false }
       closedByClient = false
       failureReported = false
+      handshakeReadyEmitted = false
       _transportError = nil
       loggedControlEvents.removeAll()
       return true
     }
     guard canConnect else { return }
+    _ = NetworkPathObserver.shared
+    installPathObserver()
     diagnose("connect")
     emitState(.connecting)
 
@@ -204,6 +243,7 @@ final class TermbridgeClient: NSObject {
       guard socket == nil else { return false }
       closedByClient = false
       failureReported = false
+      handshakeReadyEmitted = false
       _transportError = nil
       loggedControlEvents.removeAll()
       socket = task
@@ -234,10 +274,19 @@ final class TermbridgeClient: NSObject {
   /// Caller must hold `socketLock`. Atomically extracts all transport objects and nils
   /// them out so no other thread can retain a DispatchSourceTimer / task while it is being torn down.
   private func extractTransportLocked() -> TornDownTransport {
-    let tornDown = TornDownTransport(task: socket, session: urlSession, timer: pingTimer)
+    let tornDown = TornDownTransport(
+      task: socket,
+      session: urlSession,
+      timer: pingTimer,
+      helloTimer: helloConfirmTimer,
+      pathObserver: pathObserverToken
+    )
     socket = nil
     urlSession = nil
     pingTimer = nil
+    helloConfirmTimer = nil
+    pathObserverToken = nil
+    handshakeReadyEmitted = false
     awaitingPongSequence = 0
     return tornDown
   }
@@ -249,10 +298,98 @@ final class TermbridgeClient: NSObject {
     reason: Data?
   ) {
     tornDown.timer?.cancel()
+    tornDown.helloTimer?.cancel()
+    if let observer = tornDown.pathObserver {
+      NotificationCenter.default.removeObserver(observer)
+    }
     if let closeCode {
       tornDown.task?.cancel(with: closeCode, reason: reason)
     }
     tornDown.session?.invalidateAndCancel()
+  }
+
+  private func installPathObserver() {
+    let token = NotificationCenter.default.addObserver(
+      forName: NetworkPathObserver.pathDidChangeNotification,
+      object: nil,
+      queue: .main
+    ) { [weak self] _ in
+      self?.probeAlive(timeout: 2.0)
+    }
+    let previous = socketLock.withLock { () -> NSObjectProtocol? in
+      let old = pathObserverToken
+      pathObserverToken = token
+      return old
+    }
+    if let previous {
+      NotificationCenter.default.removeObserver(previous)
+    }
+  }
+
+  /// Actively verifies that the current WebSocket is truly alive (not a half-open
+  /// zombie left over after iOS background suspension or Wi-Fi/5G handover).
+  /// On timeout or error, tears down the dead socket immediately so callers reconnect now.
+  func probeAlive(timeout: TimeInterval = 2.5, completion: ((Bool) -> Void)? = nil) {
+    let target: (task: RelayWebSocket, seq: UInt64)? = socketLock.withLock {
+      guard let task = socket, !closedByClient, !failureReported, task.state == .running else {
+        return nil
+      }
+      pingSequence &+= 1
+      if pingSequence == 0 { pingSequence = 1 }
+      awaitingPongSequence = pingSequence
+      return (task, pingSequence)
+    }
+    guard let target else {
+      if let completion {
+        DispatchQueue.main.async { completion(false) }
+      }
+      return
+    }
+    let queue = settings.isDirectConnection ? DispatchQueue.main : transportQueue
+    let boundedTimeout = max(0.5, min(10.0, timeout))
+    let completionLock = NSLock()
+    var settled = false
+    let finish: (Bool) -> Void = { alive in
+      let shouldRun = completionLock.withLock { () -> Bool in
+        guard !settled else { return false }
+        settled = true
+        return true
+      }
+      guard shouldRun, let completion else { return }
+      DispatchQueue.main.async { completion(alive) }
+    }
+    queue.asyncAfter(deadline: .now() + boundedTimeout) { [weak self, weak task = target.task] in
+      guard let self, let task else { finish(false); return }
+      let timedOut = self.socketLock.withLock {
+        self.socket === task && !self.closedByClient && !self.failureReported && self.awaitingPongSequence == target.seq
+      }
+      if timedOut {
+        self.diagnose("probe_timeout")
+        self.fail("WebSocket liveness probe timed out", from: task)
+        finish(false)
+      } else {
+        let stillAlive = self.socketLock.withLock {
+          self.socket === task && !self.closedByClient && !self.failureReported
+        }
+        finish(stillAlive)
+      }
+    }
+    target.task.sendPing { [weak self, weak task = target.task] error in
+      guard let self, let task else { finish(false); return }
+      let active = self.socketLock.withLock { () -> Bool in
+        guard self.socket === task, !self.closedByClient, !self.failureReported else { return false }
+        if self.awaitingPongSequence == target.seq { self.awaitingPongSequence = 0 }
+        return true
+      }
+      guard active else { finish(false); return }
+      if let error {
+        self.diagnose("probe_failed")
+        self.fail(error, from: task)
+        finish(false)
+      } else {
+        finish(true)
+      }
+    }
   }
 
   func disconnect() {
@@ -266,14 +403,41 @@ final class TermbridgeClient: NSObject {
 
   @discardableResult
   func sendControl(_ fields: [String: MessagePackValue]) -> Bool {
-    guard let data = try? FrameCodec.control(fields) else { return false }
-    return send(data)
+    sendControl(fields, completion: nil)
+  }
+
+  @discardableResult
+  func sendControl(
+    _ fields: [String: MessagePackValue],
+    completion: ((Error?) -> Void)?
+  ) -> Bool {
+    guard let data = try? FrameCodec.control(fields) else {
+      if let completion {
+        DispatchQueue.main.async { completion(URLError(.cannotParseResponse)) }
+      }
+      return false
+    }
+    return send(data, completion: completion)
   }
 
   @discardableResult
   func sendPTYInput(sid: Int, data: Data) -> Bool {
-    guard !data.isEmpty else { return false }
-    return send(FrameCodec.ptyInput(sid: sid, data: data))
+    sendPTYInput(sid: sid, data: data, completion: nil)
+  }
+
+  @discardableResult
+  func sendPTYInput(
+    sid: Int,
+    data: Data,
+    completion: ((Error?) -> Void)?
+  ) -> Bool {
+    guard !data.isEmpty else {
+      if let completion {
+        DispatchQueue.main.async { completion(nil) }
+      }
+      return false
+    }
+    return send(FrameCodec.ptyInput(sid: sid, data: data), completion: completion)
   }
 
   @discardableResult
@@ -326,10 +490,17 @@ final class TermbridgeClient: NSObject {
           let shouldLog = socketLock.withLock { loggedControlEvents.insert(message.type).inserted }
           if shouldLog { diagnose(message.type) }
         }
-        if message.type == "error" { diagnose("server_rejected", ["cause": Self.failureCategory(message.string("message") ?? "")]) }
+        if message.type == "error" {
+          diagnose("server_rejected", ["cause": Self.failureCategory(message.string("message") ?? "")])
+        } else {
+          // Any non-error control frame after `hello` (such as `host_list_result` or
+          // `relay_topology`) confirms the relay accepted routing to the target Host.
+          confirmHandshakeReady(for: task)
+        }
         emit { $0.client(self, receivedControl: message) }
       }
     case .ptyOutput(let sid, let payload):
+      confirmHandshakeReady(for: task)
       emit { $0.client(self, receivedPTYOutput: payload, sid: sid) }
     case .ptyInput, .resize:
       break
@@ -379,16 +550,55 @@ final class TermbridgeClient: NSObject {
           return
         }
         self.diagnose("hello_sent")
-        self.emitState(.connected)
-        self.emit { $0.clientIsReady(self) }
+        // Wait briefly for the relay's immediate `host_list_result` / `relay_topology`
+        // (or rejection close) before declaring `.connected` + `clientIsReady`, with a
+        // short 350ms fallback for legacy/mock relays that do not echo a host list.
+        let fallback = DispatchWorkItem { [weak self, weak task] in
+          guard let self, let task else { return }
+          self.confirmHandshakeReady(for: task)
+        }
+        let installed = self.socketLock.withLock { () -> Bool in
+          guard self.socket === task, !self.closedByClient, !self.failureReported, !self.handshakeReadyEmitted else {
+            return false
+          }
+          self.helloConfirmTimer?.cancel()
+          self.helloConfirmTimer = fallback
+          return true
+        }
+        if installed {
+          self.transportQueue.asyncAfter(deadline: .now() + 0.35, execute: fallback)
+        }
       }
     }
   }
 
+  private func confirmHandshakeReady(for task: RelayWebSocket) {
+    let shouldEmit = socketLock.withLock { () -> Bool in
+      guard socket === task, !closedByClient, !failureReported, !handshakeReadyEmitted else {
+        return false
+      }
+      handshakeReadyEmitted = true
+      helloConfirmTimer?.cancel()
+      helloConfirmTimer = nil
+      return true
+    }
+    guard shouldEmit else { return }
+    emitState(.connected)
+    emit { $0.clientIsReady(self) }
+  }
+
   @discardableResult
-  private func send(_ data: Data) -> Bool {
-    guard let task = socketLock.withLock({ socket }), task.state == .running else { return false }
+  private func send(_ data: Data, completion: ((Error?) -> Void)? = nil) -> Bool {
+    guard let task = socketLock.withLock({ socket }), task.state == .running else {
+      if let completion {
+        DispatchQueue.main.async { completion(URLError(.networkConnectionLost)) }
+      }
+      return false
+    }
     task.send(.data(data)) { [weak self, weak task] error in
+      if let completion {
+        DispatchQueue.main.async { completion(error) }
+      }
       guard let self, let task, self.isCurrentSocket(task), let error else { return }
       self.fail(error, from: task)
     }
@@ -398,7 +608,7 @@ final class TermbridgeClient: NSObject {
   private func startPingTimer(for task: RelayWebSocket) {
     let queue = settings.isDirectConnection ? DispatchQueue.main : transportQueue
     let timer = DispatchSource.makeTimerSource(queue: queue)
-    timer.schedule(deadline: .now() + 25, repeating: 25)
+    timer.schedule(deadline: .now() + 15, repeating: 15)
     timer.setEventHandler { [weak self, weak task] in
       guard let self, let task else { return }
       let seq: UInt64? = self.socketLock.withLock {
@@ -411,7 +621,7 @@ final class TermbridgeClient: NSObject {
       guard let seq else { return }
       // URLSessionWebSocketTask.sendPing can hang indefinitely across local HTTP proxies
       // when an upstream relay connection silently drops; enforce a bounded pong deadline.
-      queue.asyncAfter(deadline: .now() + 15) { [weak self, weak task] in
+      queue.asyncAfter(deadline: .now() + 6) { [weak self, weak task] in
         guard let self, let task else { return }
         let timedOut = self.socketLock.withLock {
           self.socket === task && !self.closedByClient && !self.failureReported && self.awaitingPongSequence == seq

@@ -92,4 +92,27 @@ final class AgentChatStateTests: XCTestCase {
     XCTAssertFalse(second.pending)
     XCTAssertEqual(second.draft, "session B")
   }
+  func testLocalTransportFailureTransitionsAcceptedToFailedWithoutDowngradingDelivered() {
+    var state = AgentChatComposerState()
+    state.draft = "first message on zombie socket"
+    state.begin(requestID: "req-1", generation: 2)
+    XCTAssertTrue(state.pending)
+    XCTAssertEqual(state.draft, "")
+
+    // Local OS socket write error before any Host receipt is honestly `.failed` (safe to retry/auto-resend).
+    XCTAssertTrue(state.markTransportFailed("EPIPE", requestID: "req-1", generation: 2))
+    XCTAssertEqual(state.state, .failed)
+    XCTAssertTrue(state.canRetry)
+    XCTAssertEqual(state.draft, "first message on zombie socket")
+
+    // A subsequent disconnect callback must not overwrite `.failed` with `.uncertain`.
+    state.loseConfirmation("connection lost")
+    XCTAssertEqual(state.state, .failed)
+
+    // Once Host already confirmed `.delivered`, markTransportFailed must refuse to downgrade it.
+    state.begin(requestID: "req-2", generation: 2)
+    XCTAssertTrue(state.apply(receipt("delivered", request: "req-2", generation: 2)))
+    XCTAssertFalse(state.markTransportFailed("late error", requestID: "req-2", generation: 2))
+    XCTAssertEqual(state.state, .delivered)
+  }
 }

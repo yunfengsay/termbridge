@@ -27,6 +27,15 @@ final class TerminalViewModel: ObservableObject {
   /// The Host answers `review_probe` only when this Session's cwd is inside a Git
   /// repository, so the entry point never offers a review that cannot open.
   @Published private(set) var reviewAvailable = false
+  @Published private(set) var pendingSubmitCount = 0
+
+  private struct PendingTerminalSubmit {
+    let id = UUID()
+    let message: String
+    let payload: Data
+    var inFlight = false
+  }
+  private var pendingSubmits: [PendingTerminalSubmit] = []
 
   let terminal = TerminalController()
   var settings: ConnectionSettings { pinnedSettings }
@@ -80,7 +89,7 @@ final class TerminalViewModel: ObservableObject {
   var subtitle: String { sessionID ?? "Connecting" }
 
   var canSubmitComposer: Bool {
-    isAttached && attachmentQueue.allReady
+    !fatal && attachmentQueue.allReady
       && !ComposerPayload.build(
         draft: draft, links: sharedLinks, references: attachmentQueue.references
       ).isEmpty
@@ -113,6 +122,19 @@ final class TerminalViewModel: ObservableObject {
   func reconnect() {
     fatal = false
     connectNow()
+  }
+
+  /// Called when the app returns to foreground so half-open zombie sockets are
+  /// detected and replaced within <=2s instead of silently swallowing the first send.
+  func handleForegroundReturn() {
+    guard started, !fatal else { return }
+    if let client, isAttached {
+      client.probeAlive(timeout: 2.0)
+    } else if client == nil {
+      reconnectWork?.cancel()
+      reconnectWork = nil
+      connectNow()
+    }
   }
 
   func focusTerminal() { terminal.focus() }
@@ -221,32 +243,97 @@ final class TerminalViewModel: ObservableObject {
     activeModifiers.encodeText(text)
   }
 
-  /// The composer sends the line as PTY bytes plus Return, then records the same
-  /// semantic `session_message` Android sends so Global knows which Agent was
-  /// addressed instead of trying to reconstruct it from keystrokes.
+  /// The composer queues the line as PTY bytes plus Return and confirms OS socket
+  /// write completion before retiring it, so first sends during connect/reconnect or
+  /// over half-open sockets are never silently swallowed.
+  @MainActor
   func submitComposer() {
-    guard canSubmitComposer, let sid else { return }
+    IMEComposerResponder.commitActiveMarkedText()
+    guard canSubmitComposer else { return }
     let message = ComposerPayload.build(
       draft: draft, links: sharedLinks, references: attachmentQueue.references)
+    guard !message.isEmpty else { return }
     let payload = ComposerPayload.submitBytes(
       modified(message),
       bracketedPaste: terminal.bracketedPasteMode && !activeModifiers.anyActive)
-    guard client?.sendPTYInput(sid: sid, data: payload) == true else {
-      showStatus("Terminal is not ready", persistent: false)
-      return
-    }
     clearModifiers()
-    if let sessionID {
-      client?.sendControl([
-        "t": .string("session_message"),
-        "sessionId": .string(sessionID),
-        "text": .string(String(message.prefix(16_000))),
-        "clientPlatform": .string("ios"),
-      ])
-    }
     draft = ""
     sharedLinks = []
     attachmentQueue.clear()
+
+    if pendingSubmits.count >= 5 {
+      pendingSubmits.removeFirst()
+    }
+    pendingSubmits.append(PendingTerminalSubmit(message: message, payload: payload))
+    pendingSubmitCount = pendingSubmits.count
+
+    if isAttached, sid != nil, client != nil {
+      flushPendingSubmits()
+    } else {
+      showStatus("正在连接，就绪后自动发送…", persistent: true)
+      if started, !fatal, client == nil {
+        reconnectWork?.cancel()
+        reconnectWork = nil
+        connectNow()
+      }
+    }
+  }
+
+  private func flushPendingSubmits() {
+    guard isAttached, let sid, let activeClient = client else { return }
+    guard !pendingSubmits.isEmpty, !pendingSubmits[0].inFlight else { return }
+    pendingSubmits[0].inFlight = true
+    let item = pendingSubmits[0]
+    let sent = activeClient.sendPTYInput(sid: sid, data: item.payload) { [weak self, weak activeClient] error in
+      guard let self else { return }
+      guard let index = self.pendingSubmits.firstIndex(where: { $0.id == item.id }) else { return }
+      if let error {
+        _ = error
+        self.pendingSubmits[index].inFlight = false
+        self.pendingSubmitCount = self.pendingSubmits.count
+        self.showStatus("连接中断，重连后自动发送…", persistent: true)
+        return
+      }
+      self.pendingSubmits.remove(at: index)
+      self.pendingSubmitCount = self.pendingSubmits.count
+      if self.client === activeClient, let sessionID = self.sessionID {
+        activeClient?.sendControl([
+          "t": .string("session_message"),
+          "sessionId": .string(sessionID),
+          "text": .string(String(item.message.prefix(16_000))),
+          "clientPlatform": .string("ios"),
+        ])
+      }
+      if self.pendingSubmits.isEmpty {
+        if self.status.contains("自动发送") {
+          self.showsStatus = false
+        }
+      } else {
+        self.flushPendingSubmits()
+      }
+    }
+    if !sent {
+      if let index = pendingSubmits.firstIndex(where: { $0.id == item.id }) {
+        pendingSubmits[index].inFlight = false
+      }
+      showStatus("连接未就绪，重连后自动发送…", persistent: true)
+    }
+  }
+
+  private func resetInFlightSubmits() {
+    for idx in pendingSubmits.indices {
+      pendingSubmits[idx].inFlight = false
+    }
+    pendingSubmitCount = pendingSubmits.count
+  }
+
+  private func restorePendingSubmitsToDraft() {
+    guard !pendingSubmits.isEmpty else { return }
+    if draft.isEmpty {
+      draft = pendingSubmits.map(\.message).joined(separator: "\n")
+    }
+    pendingSubmits.removeAll()
+    pendingSubmitCount = 0
   }
 
   func removeSharedLink(_ id: UUID) {
@@ -393,8 +480,20 @@ final class TerminalViewModel: ObservableObject {
   }
 
   private func sendInput(_ data: Data) {
-    guard let sid else { return }
-    client?.sendPTYInput(sid: sid, data: data)
+    guard let sid, let client else {
+      showStatus("终端尚未就绪，正在重连…", persistent: false)
+      handleForegroundReturn()
+      return
+    }
+    let sent = client.sendPTYInput(sid: sid, data: data) { [weak self] error in
+      if error != nil {
+        self?.showStatus("连接中断，正在重连…", persistent: false)
+      }
+    }
+    if !sent {
+      showStatus("连接未就绪，正在重连…", persistent: false)
+      handleForegroundReturn()
+    }
   }
 
   private func requestReviewProbe() {
@@ -435,14 +534,20 @@ final class TerminalViewModel: ObservableObject {
 
   private func onTransientDisconnect(_ message: String) {
     interruptUploads()
+    resetInFlightSubmits()
     sid = nil
     isAttached = false
-    showStatus(message, persistent: true)
+    if fatal {
+      restorePendingSubmitsToDraft()
+    }
+    let banner = !pendingSubmits.isEmpty && !fatal ? "连接中断，重连后自动发送…" : message
+    showStatus(banner, persistent: true)
     guard started, !fatal else { return }
+    let delay: TimeInterval = pendingSubmits.isEmpty ? 2.0 : 0.45
     let work = DispatchWorkItem { [weak self] in self?.connectNow() }
     reconnectWork?.cancel()
     reconnectWork = work
-    DispatchQueue.main.asyncAfter(deadline: .now() + 3, execute: work)
+    DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
   }
 
   private func shouldRetry(_ message: String) -> Bool {
@@ -526,10 +631,12 @@ extension TerminalViewModel: TermbridgeClientListener {
       showsStatus = false
       requestReviewProbe()
       flushAttachments()
+      flushPendingSubmits()
     case "session_upload_result":
       handleUploadResult(message)
     case "session_exit":
       interruptUploads()
+      restorePendingSubmitsToDraft()
       sid = nil
       isAttached = false
       fatal = true
@@ -548,10 +655,17 @@ extension TerminalViewModel: TermbridgeClientListener {
       terminal.applyMobilePatch(baseRevision: baseRevision, revision: revision, payload: payload)
     case "error":
       let detail = message.string("message") ?? "Host rejected the request"
+      if detail.localizedCaseInsensitiveContains("not attached") {
+        onTransientDisconnect("会话未绑定，正在重新连接…")
+        return
+      }
       let missingSession = detail.localizedCaseInsensitiveContains("no session")
       fatal =
         missingSession
         || detail.localizedCaseInsensitiveContains("unknown agent")
+      if fatal {
+        restorePendingSubmitsToDraft()
+      }
       if missingSession, sessionID?.hasPrefix("sess-") == true {
         showStatus("该后台任务已结束，完整结果请返回 Global 查看", persistent: true)
       } else {

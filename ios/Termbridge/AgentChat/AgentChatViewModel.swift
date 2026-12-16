@@ -16,6 +16,7 @@ final class AgentChatViewModel: ObservableObject {
   @Published private(set) var sharedLinks: [SharedLinkCard] = []
   @Published private(set) var attachmentQueue = ComposerAttachmentQueue()
   @Published var attachmentError: String?
+  @Published private(set) var queuedDraftText: String?
   let web = AgentChatWebController()
   let conversationID: String
   var onUnavailable: ((String) -> Void)?
@@ -70,8 +71,10 @@ final class AgentChatViewModel: ObservableObject {
   }
 
   var canSend: Bool {
-    connected && subscription.active && surfaceReady && snapshot != nil
-      && unavailable == nil && capabilities.send && !composer.pending
+    unavailable == nil
+      && (snapshot == nil || capabilities.send)
+      && !composer.pending
+      && queuedDraftText == nil
       && attachmentQueue.allReady
       && !outgoingText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
       && outgoingText.utf16.count <= 16_000
@@ -86,6 +89,7 @@ final class AgentChatViewModel: ObservableObject {
   }
 
   var receiptLabel: String? {
+    if queuedDraftText != nil { return "正在连接，就绪后自动发送…" }
     switch composer.state {
     case .accepted: return "正在发送…"
     case .delivered: return "已送达，等待 Agent 确认"
@@ -125,6 +129,22 @@ final class AgentChatViewModel: ObservableObject {
     disconnect()
   }
   func reconnect() { guard started else { return }; disconnect(); connect() }
+
+  /// Called when returning to `.active`: starts if stopped on `.background`, or probes
+  /// the live socket if the app only transitioned through `.inactive` (brief lock / shade).
+  func handleForegroundReturn() {
+    if !started {
+      start()
+      return
+    }
+    if let client, connected {
+      client.probeAlive(timeout: 2.0)
+    } else if client == nil {
+      reconnectWork?.cancel()
+      reconnectWork = nil
+      connect()
+    }
+  }
 
   private func disconnect() {
     connectionTimeout?.cancel(); reconnectWork?.cancel(); receiptTimeout?.cancel(); earlierTimeout?.cancel()
@@ -186,6 +206,10 @@ final class AgentChatViewModel: ObservableObject {
     unavailable = reason
     status = "对话模式不可用"
     capabilities = AgentChatCapabilities(map: nil)
+    if let queued = queuedDraftText {
+      queuedDraftText = nil
+      if composer.draft.isEmpty { composer.draft = queued }
+    }
     composer.loseConfirmation("对话已不可用，请检查终端中的发送结果")
     onUnavailable?(reason)
   }
@@ -382,27 +406,98 @@ final class AgentChatViewModel: ObservableObject {
     }
   }
 
+  @MainActor
   func send() {
-    guard canSend, let client else { return }
+    IMEComposerResponder.commitActiveMarkedText()
+    guard canSend else { return }
+    let text: String
     if !sharedLinks.isEmpty || !attachmentQueue.items.isEmpty {
-      composer.draft = outgoingText
+      text = outgoingText
+      composer.draft = text
       sharedLinks = []
       attachmentQueue.clear()
+    } else {
+      text = composer.draft
     }
+    guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+
+    // If the session is still handshaking / reconnecting or the WebView is warming up,
+    // queue this prompt instead of silently dropping the user's first tap.
+    if !connected || !subscription.active || !surfaceReady || snapshot == nil || client == nil {
+      queuedDraftText = text
+      composer.draft = ""
+      status = "正在连接，就绪后自动发送…"
+      if started, client == nil {
+        reconnectWork?.cancel()
+        reconnectWork = nil
+        connect()
+      }
+      return
+    }
+    dispatchSend(text)
+  }
+
+  private func flushQueuedSendIfReady() {
+    guard let queued = queuedDraftText else { return }
+    guard unavailable == nil else {
+      queuedDraftText = nil
+      if composer.draft.isEmpty { composer.draft = queued }
+      return
+    }
+    guard connected, subscription.active, surfaceReady, snapshot != nil, client != nil else { return }
+    guard capabilities.send else {
+      queuedDraftText = nil
+      if composer.draft.isEmpty { composer.draft = queued }
+      return
+    }
+    guard !composer.pending else { return }
+    queuedDraftText = nil
+    dispatchSend(queued)
+  }
+
+  private func dispatchSend(_ text: String) {
+    guard let activeClient = client, connected, subscription.active, capabilities.send else {
+      queuedDraftText = text
+      return
+    }
+    composer.draft = text
     let requestID = UUID().uuidString
-    composer.begin(requestID: requestID, generation: subscription.generation)
-    let sent = client.sendControl(["t": .string(AgentChatProtocol.send),
-      "requestId": .string(requestID), "conversationId": .string(conversationID),
-      "text": .string(composer.submittedText ?? "")])
+    let generation = subscription.generation
+    composer.begin(requestID: requestID, generation: generation)
+    let submitted = composer.submittedText ?? text
+    let sent = activeClient.sendControl(
+      [
+        "t": .string(AgentChatProtocol.send),
+        "requestId": .string(requestID),
+        "conversationId": .string(conversationID),
+        "text": .string(submitted),
+      ],
+      completion: { [weak self, weak activeClient] error in
+        guard let self, let error else { return }
+        _ = error
+        // Local OS socket write failed BEFORE bytes left the device: honestly mark as
+        // `.failed` (never delivered) and auto-queue for resend once reconnected.
+        if self.composer.markTransportFailed("连接已断开，正在重连并自动重发…", requestID: requestID, generation: generation) {
+          self.receiptTimeout?.cancel()
+          self.composer.draft = ""
+          self.queuedDraftText = submitted
+          if self.client === activeClient {
+            self.status = "连接中断，正在重连…"
+          }
+        }
+      }
+    )
     if !sent {
       let receipt = AgentChatDelivery(map: ["requestId": .string(requestID),
-        "conversationId": .string(conversationID), "generation": .int(Int64(subscription.generation)),
-        "state": .string("failed"), "error": .string("消息未写入连接，请重连后重试")])!
+        "conversationId": .string(conversationID), "generation": .int(Int64(generation)),
+        "state": .string("failed"), "error": .string("消息未写入连接，正在重连并自动重发…")])!
       composer.apply(receipt)
+      composer.draft = ""
+      queuedDraftText = submitted
+      if started { reconnect() }
       return
     }
     receiptTimeout?.cancel()
-    let generation = subscription.generation
     let work = DispatchWorkItem { [weak self] in
       guard let self, self.composer.requestID == requestID,
         self.composer.generation == generation else { return }
@@ -455,6 +550,7 @@ final class AgentChatViewModel: ObservableObject {
     web.receive(agentChatSurfaceMessage(snapshot, op: "snapshot"))
     for message in pendingSurface { web.receive(agentChatSurfaceMessage(message, op: "append")) }
     pendingSurface.removeAll()
+    flushQueuedSendIfReady()
   }
 
   private func handle(_ message: ControlMessage) {
@@ -487,6 +583,7 @@ final class AgentChatViewModel: ObservableObject {
         setUnavailable(message.string("error") ?? capabilities.degraded ?? "对话模式不可用")
       } else {
         flushAttachments()
+        flushQueuedSendIfReady()
       }
       if surfaceReady {
         web.receive(agentChatSurfaceMessage(message, op: message.type == AgentChatProtocol.snapshot ? "snapshot" : "append"))
@@ -548,17 +645,19 @@ extension AgentChatViewModel: TermbridgeClientListener {
       } else { fatal = false }
       guard !fatal else { return }
       reconnectWork?.cancel()
+      let delay: TimeInterval = queuedDraftText != nil ? 0.45 : 2.0
       let work = DispatchWorkItem { [weak self] in self?.reconnect() }
       reconnectWork = work
-      DispatchQueue.main.asyncAfter(deadline: .now() + 3, execute: work)
+      DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
     }
   }
   func clientIsReady(_ client: TermbridgeClient) {
     guard self.client === client, started else { return }
     connected = true
-    let requestID = UUID().uuidString
-    listRequestID = requestID
-    client.sendControl(["t": .string(AgentChatProtocol.list), "requestId": .string(requestID)])
+    // Subscribe directly instead of blocking on a full-fleet `agent_chat_list` round-trip.
+    // The Host's `agent_chat_subscribe` handler refreshes only this conversation's backend
+    // and returns an authoritative `unavailable` snapshot if chat is unsupported.
+    subscribe()
   }
   func client(_ client: TermbridgeClient, receivedControl message: ControlMessage) {
     guard self.client === client, started else { return }

@@ -71,6 +71,21 @@ struct AgentChatComposerState: Equatable {
     restoreDraft()
   }
 
+  /// Called ONLY when the local transport failed before delivering bytes to the wire
+  /// (and before the Host ever acknowledged the send). Unlike `loseConfirmation`,
+  /// the prompt is guaranteed never to have reached the Agent, so `.failed` is honest
+  /// and safe to retry or auto-resend after reconnect.
+  @discardableResult
+  mutating func markTransportFailed(_ reason: String, requestID: String, generation: Int) -> Bool {
+    guard self.requestID == requestID, self.generation == generation, state == .accepted else {
+      return false
+    }
+    state = .failed
+    detail = reason
+    restoreDraft()
+    return true
+  }
+
   private mutating func restoreDraft() {
     guard draft.isEmpty, let submittedText else { return }
     draft = submittedText
