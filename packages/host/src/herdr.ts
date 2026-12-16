@@ -800,10 +800,13 @@ export class HerdrBridge {
     return !/^(0|off|false)$/i.test(process.env.TB_HERDR || 'auto');
   }
 
+  get available(): boolean {
+    return this.enabled && existsSync(this.socketPath);
+  }
+
   get canCreate(): boolean {
-    return this.enabled
-      && !/^(0|off|false)$/i.test(process.env.TB_HERDR_CREATE || 'auto')
-      && existsSync(this.socketPath);
+    return this.available
+      && !/^(0|off|false)$/i.test(process.env.TB_HERDR_CREATE || 'auto');
   }
 
   async init(): Promise<void> {

@@ -1,5 +1,5 @@
-import { mkdirSync, rmSync } from 'node:fs';
-import { join } from 'node:path';
+import { mkdirSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import {
   DELIVERABLE_INSTRUCTIONS,
   type AgentRegistry,
@@ -10,10 +10,21 @@ import type { PeerBridge } from '../bridge.js';
 import type { BrainMemory } from '../brainMemory.js';
 import type { ExistingAgentDispatchTracker } from '../brainDispatch.js';
 import type { CompletionSupervisor } from '../completionSupervisor.js';
-import { resolveAgent, resolveBrainAgent, type Config } from '../config.js';
+import {
+  resolveAgent,
+  resolveBrainAgent,
+  resolveInteractiveAgentPromptCommand,
+  type Config,
+} from '../config.js';
 import type { AgentContextIndex } from '../contextIndex.js';
 import { pasteAndSubmit, type HerdrBridge } from '../herdr.js';
 import type { RexBridge } from '../rex.js';
+import {
+  deriveTaskSessionLabel,
+  resolveManagedCreateCwd,
+  type ExternalSessionSource,
+  type SessionHostRouter,
+} from '../sessionHost.js';
 import type { SessionManager } from '../sessionManager.js';
 import type { SilentExecutions } from '../silentExecution.js';
 import type { ToolScripts } from '../toolScripts.js';
@@ -26,6 +37,7 @@ export interface WorkerDispatchDeps {
   agentContexts: AgentContextIndex;
   herdr: HerdrBridge;
   rex?: RexBridge;
+  sessionHost?: SessionHostRouter;
   mgr: SessionManager;
   getBridge(): PeerBridge;
   toolScripts: ToolScripts;
@@ -33,8 +45,11 @@ export interface WorkerDispatchDeps {
   existingAgentDispatches: ExistingAgentDispatchTracker;
   completionSupervisor?: CompletionSupervisor;
   brainResultDirectory: string;
+  brainPromptDirectory?: string;
   brainResultPaths: Map<string, string>;
   prefillDelayMs: number;
+  resolveCwd?: (rawCwd?: string) => string;
+  refreshAgentContexts?: () => Promise<void>;
   broadcastBrainSnapshot(): void;
 }
 
@@ -42,6 +57,8 @@ export interface DispatchWorkerAgentInput {
   requestId: string;
   text: string;
   requestedAgent?: string;
+  title?: string;
+  cwd?: string;
   clientPlatform?: string;
 }
 
@@ -191,7 +208,14 @@ export function createBrainWorkerController(deps: WorkerDispatchDeps): BrainWork
     };
   }
 
-  /** The only path from Global conversation into a new local worker process. */
+  /**
+   * The only path from Global conversation into a new local worker session.
+   * Prefers the active external interactive host (Herdr today, Rex tomorrow) via
+   * `SessionHostRouter` so Global-dispatched work looks, behaves, and renders
+   * identically to user-created interactive sessions (including Agent Chat tool
+   * grouping and desktop visibility), falling back to built-in PTY only when no
+   * external host is available.
+   */
   async function dispatchWorkerAgent(input: DispatchWorkerAgentInput): Promise<Record<string, unknown>> {
     const existing = deps.brain.findTaskByRequestId(input.requestId);
     if (existing) return workerDispatchResult(existing);
@@ -199,6 +223,10 @@ export function createBrainWorkerController(deps: WorkerDispatchDeps): BrainWork
     if (input.requestedAgent && !availableAgents.includes(input.requestedAgent)) {
       throw new Error(`Agent ${input.requestedAgent} is not configured`);
     }
+
+    const targetCwd = deps.resolveCwd
+      ? deps.resolveCwd(input.cwd)
+      : resolveManagedCreateCwd(input.cwd);
 
     const snapshot = deps.brain.getSnapshot();
     const runtimeContext = deps.agentContexts.buildPromptContext({
@@ -220,6 +248,64 @@ export function createBrainWorkerController(deps: WorkerDispatchDeps): BrainWork
     deps.broadcastBrainSnapshot();
 
     const config = deps.getConfig();
+    const label = deriveTaskSessionLabel({
+      title: input.title,
+      task: input.text,
+      agent: task.agent,
+      cwd: targetCwd,
+    });
+
+    if (deps.sessionHost?.canCreateExternal()) {
+      const promptDir = deps.brainPromptDirectory ?? join(dirname(deps.brainResultDirectory), 'brain-prompts');
+      mkdirSync(promptDir, { recursive: true, mode: 0o700 });
+      pruneStalePromptFiles(promptDir);
+      const promptPath = join(promptDir, `${task.taskId.replace(/[^a-zA-Z0-9._-]/g, '-')}.txt`);
+      const interactiveLaunch = resolveInteractiveAgentPromptCommand(config, task.agent, promptPath);
+      if (interactiveLaunch) {
+        if (interactiveLaunch.usesInitialPromptFlag) {
+          writeFileSync(promptPath, dispatchPrompt, { encoding: 'utf8', mode: 0o600 });
+        }
+        try {
+          const created = await deps.sessionHost.createExternalSession({
+            label,
+            cwd: targetCwd,
+            shellCommand: interactiveLaunch.shellCommand,
+            deferLaunch: false,
+          });
+          if (created) {
+            if (!interactiveLaunch.usesInitialPromptFlag) {
+              rmSync(promptPath, { force: true });
+              const hostRouter = deps.sessionHost;
+              setTimeout(() => {
+                void hostRouter.write(created.source, created.id, pasteAndSubmit(dispatchPrompt)).catch(() => undefined);
+              }, deps.prefillDelayMs);
+            }
+            deps.brain.bindSession(task.taskId, created.id);
+            deps.existingAgentDispatches.begin({
+              taskId: task.taskId,
+              sessionId: created.id,
+              status: created.status,
+              revision: created.revision,
+              requireWorking: true,
+            });
+            deps.broadcastBrainSnapshot();
+            void deps.refreshAgentContexts?.().catch(() => {});
+            return workerDispatchResult(deps.brain.findTaskByRequestId(input.requestId) || task, {
+              name: created.name || label,
+              source: created.source,
+              cwd: targetCwd,
+            });
+          }
+          rmSync(promptPath, { force: true });
+        } catch (error) {
+          rmSync(promptPath, { force: true });
+          deps.brain.failTask(task.taskId, (error as Error).message);
+          deps.broadcastBrainSnapshot();
+          return { ok: false, error: (error as Error).message };
+        }
+      }
+    }
+
     mkdirSync(deps.brainResultDirectory, { recursive: true });
     const resultPath = join(deps.brainResultDirectory, `${task.taskId.replace(/[^a-zA-Z0-9._-]/g, '-')}.md`);
     rmSync(resultPath, { force: true });
@@ -237,7 +323,8 @@ export function createBrainWorkerController(deps: WorkerDispatchDeps): BrainWork
         args: resolved.args,
         cols: 100,
         rows: 30,
-        label: task.agent,
+        cwd: targetCwd,
+        label,
         ...(brainAgent ? { env: brainAgent.env, durable: false } : {}),
         onCreated: (createdSession) => {
           if (brainAgent) deps.brainResultPaths.set(createdSession.id, resultPath);
@@ -258,13 +345,36 @@ export function createBrainWorkerController(deps: WorkerDispatchDeps): BrainWork
       deps.broadcastBrainSnapshot();
       return { ok: false, error: (error as Error).message };
     }
-    return workerDispatchResult(deps.brain.findTaskByRequestId(input.requestId) || task);
+    return workerDispatchResult(deps.brain.findTaskByRequestId(input.requestId) || task, {
+      name: label,
+      source: 'pty',
+      cwd: targetCwd,
+    });
   }
 
   return { continueVoiceAgent, cancelExecutionById, dispatchWorkerAgent };
 }
 
-function workerDispatchResult(task: BrainTask): Record<string, unknown> {
+function pruneStalePromptFiles(dir: string, maxAgeMs = 60 * 60 * 1000): void {
+  try {
+    const cutoff = Date.now() - maxAgeMs;
+    for (const entry of readdirSync(dir)) {
+      const fullPath = join(dir, entry);
+      try {
+        if (statSync(fullPath).mtimeMs < cutoff) rmSync(fullPath, { force: true });
+      } catch {
+        // Ignore concurrent removals.
+      }
+    }
+  } catch {
+    // Best-effort cleanup only.
+  }
+}
+
+function workerDispatchResult(
+  task: BrainTask,
+  meta?: { name?: string; source?: ExternalSessionSource | 'pty'; cwd?: string },
+): Record<string, unknown> {
   return {
     ok: task.status !== 'failed',
     requestId: task.requestId,
@@ -273,6 +383,9 @@ function workerDispatchResult(task: BrainTask): Record<string, unknown> {
     agent: task.agent,
     status: task.status,
     ...(task.sessionId ? { sessionId: task.sessionId } : {}),
+    ...(meta?.name ? { name: meta.name } : {}),
+    ...(meta?.source ? { source: meta.source } : {}),
+    ...(meta?.cwd ? { cwd: meta.cwd } : {}),
     ...(task.error ? { error: task.error } : {}),
   };
 }

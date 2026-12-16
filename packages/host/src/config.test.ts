@@ -1,6 +1,13 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { createAgentRegistry, resolveAgent, resolveAgentShellCommand, resolveBrainAgent, type Config } from './config.js';
+import {
+  createAgentRegistry,
+  resolveAgent,
+  resolveAgentShellCommand,
+  resolveBrainAgent,
+  resolveInteractiveAgentPromptCommand,
+  type Config,
+} from './config.js';
 import { createAgyStreamState, finalizeAgyStreamResult, formatAgyStreamLine } from './brain/agyStream.js';
 
 test('coding agents unset the Brain API key after interactive shell startup', () => {
@@ -75,6 +82,60 @@ test('formatAgyStreamLine streams tool steps and text deltas and preserves final
   );
   assert.match(resOut, /已完成 \(3\.4s\)/);
   assert.equal(finalizeAgyStreamResult(state), '选题一：完整方案');
+
+  // Missing model must not print misleading "模型: agy", and generic `tool` steps suppress noisy ACTIVE ticks.
+  const cleanState = createAgyStreamState();
+  const bareInit = formatAgyStreamLine(
+    JSON.stringify({ event: 'init', init: { model: 'agy', cwd: '/Users/u' } }),
+    cleanState,
+  );
+  assert.doesNotMatch(bareInit, /模型:/);
+  assert.match(bareInit, /\/Users\/u/);
+  assert.equal(
+    formatAgyStreamLine(JSON.stringify({ event: 'step_update', step_update: { step_index: 1, state: 'ACTIVE', step_type: 'tool' } }), cleanState),
+    '',
+  );
+  const genericDone = formatAgyStreamLine(
+    JSON.stringify({ event: 'step_update', step_update: { step_index: 1, state: 'DONE', step_type: 'tool', duration_seconds: 2.5 } }),
+    cleanState,
+  );
+  assert.match(genericDone, /已完成第 1 步工具调用 \(2\.5s\)/);
+  const namedActive = formatAgyStreamLine(
+    JSON.stringify({ event: 'step_update', step_update: { step_index: 2, state: 'ACTIVE', step_type: 'tool', tool_name: 'read_file', path: 'src/app.ts' } }),
+    cleanState,
+  );
+  assert.match(namedActive, /read_file · src\/app\.ts/);
+});
+
+test('resolveInteractiveAgentPromptCommand builds native interactive prompt launch lines for agy, codex, and claude', () => {
+  const zsh: Config = {
+    shell: '/bin/zsh',
+    agents: {
+      agy: 'proxy && agy --dangerously-skip-permissions',
+      codex: 'proxy && codex --dangerously-bypass-approvals-and-sandbox',
+      claude: 'proxy && claude --dangerously-skip-permissions',
+      custom: 'my-agent',
+    },
+  };
+  const agy = resolveInteractiveAgentPromptCommand(zsh, 'agy', "/tmp/p'1.txt");
+  assert.equal(agy?.usesInitialPromptFlag, true);
+  assert.match(agy?.shellCommand ?? '', /^unset DASHSCOPE_API_KEY; __tb_p="\$\(cat '\/tmp\/p'\\''1\.txt'\)"; rm -f '\/tmp\/p'\\''1\.txt'; proxy && agy --dangerously-skip-permissions --prompt-interactive="\$__tb_p"$/);
+
+  const codex = resolveInteractiveAgentPromptCommand(zsh, 'codex', '/tmp/p.txt');
+  assert.equal(codex?.usesInitialPromptFlag, true);
+  assert.match(codex?.shellCommand ?? '', /codex --dangerously-bypass-approvals-and-sandbox -- "\$__tb_p"$/);
+
+  const claude = resolveInteractiveAgentPromptCommand(zsh, 'claude', '/tmp/p.txt');
+  assert.equal(claude?.usesInitialPromptFlag, true);
+  assert.match(claude?.shellCommand ?? '', /claude --dangerously-skip-permissions -- "\$__tb_p"$/);
+
+  const custom = resolveInteractiveAgentPromptCommand(zsh, 'custom', '/tmp/p.txt');
+  assert.equal(custom?.usesInitialPromptFlag, false);
+  assert.equal(custom?.shellCommand, 'unset DASHSCOPE_API_KEY; my-agent');
+
+  const fish: Config = { shell: '/opt/homebrew/bin/fish', agents: { agy: 'agy' } };
+  const fishAgy = resolveInteractiveAgentPromptCommand(fish, 'agy', '/tmp/p.txt');
+  assert.match(fishAgy?.shellCommand ?? '', /^set -e DASHSCOPE_API_KEY; set __tb_p \(cat '\/tmp\/p\.txt' \| string collect\); rm -f '\/tmp\/p\.txt'; agy --prompt-interactive="\$__tb_p"$/);
 });
 
 test('Agent Registry exposes routing metadata without leaking commands', () => {

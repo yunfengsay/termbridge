@@ -325,12 +325,14 @@ export const CONTINUE_AGENT_TOOL: ControlToolRegistration = registerControlTool(
 export const DISPATCH_AGENT_TOOL: ControlToolRegistration = registerControlTool({
   name: 'dispatch_agent',
   readOnly: false,
-  description: 'Create a new task with a configured worker Agent (such as agy, codex, or claude). Use this instead of claiming execution work was performed in the conversation model.',
+  description: 'Create a new interactive task session with a configured worker Agent (such as agy, codex, or claude) inside the active terminal host (Herdr / Rex, falling back to PTY). Always pass a concise title and target project cwd when known.',
   parameters: {
     type: 'object',
     properties: {
       task: { type: 'string', description: 'Complete standalone task for the local worker.' },
       agent: { type: 'string', description: 'Optional configured Agent preset such as agy, codex, or claude.' },
+      title: { type: 'string', description: 'Optional concise display title for the new session tab/sidebar (max 60 chars).' },
+      cwd: { type: 'string', description: 'Optional working directory inside the user home or projects root.' },
       reason: { type: 'string', description: 'Brief reason this Agent profile is the correct target.' },
       confidence: { type: 'number', description: 'Routing confidence from 0 to 1.' },
     },
@@ -341,13 +343,20 @@ export const DISPATCH_AGENT_TOOL: ControlToolRegistration = registerControlTool(
   async execute(environment, call) {
     const task = stringArgument(call, 'task');
     const agent = stringArgument(call, 'agent', false);
+    const title = stringArgument(call, 'title', false) || undefined;
+    const cwd = stringArgument(call, 'cwd', false) || undefined;
     if (task.length > MAX_TOOL_TEXT_CHARS) throw new Error('The Agent task is too large');
-    return environment.dispatchAgent(task, agent, call.callId);
+    return environment.dispatchAgent(
+      task,
+      agent,
+      call.callId,
+      title || cwd ? { ...(title ? { title } : {}), ...(cwd ? { cwd } : {}) } : undefined,
+    );
   },
   progress: {
     started: () => '正在派发新的 Agent 任务…',
     completed: (_call, result) => {
-      const target = inlineArgument(result.agent) || inlineArgument(result.sessionId);
+      const target = inlineArgument(result.name) || inlineArgument(result.agent) || inlineArgument(result.sessionId);
       return target ? `任务已派发给 ${target}` : 'Agent 任务已派发';
     },
     failed: '派发 Agent 任务失败',
@@ -355,11 +364,21 @@ export const DISPATCH_AGENT_TOOL: ControlToolRegistration = registerControlTool(
   ui: (_call, result) => {
     const id = viewText(result.taskId, 128) || viewText(result.requestId, 128);
     if (!id) return undefined;
-    const agent = viewText(result.agent, 160) || 'Agent';
+    const sessionId = viewText(result.sessionId, 128) || undefined;
+    const source = sessionId ? sessionSource(result.source, sessionId) : undefined;
+    const agent = viewText(result.agent, 80) || 'Agent';
+    const name = viewText(result.name, 160);
     return {
       kind: 'receipt',
       title: 'Task dispatched',
-      items: [{ id, title: agent, subtitle: id, status: viewText(result.status, 64) || 'dispatched' }],
+      items: [{
+        id,
+        title: name || agent,
+        subtitle: name && name !== agent ? agent : id,
+        status: viewText(result.status, 64) || 'dispatched',
+        ...(sessionId ? { sessionId } : {}),
+        ...(source ? { source } : {}),
+      }],
     };
   },
 });

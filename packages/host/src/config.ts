@@ -20,6 +20,8 @@ export interface Config {
   remoteAutomation?: boolean;
   /** Policy for client proxy_tunnel TCP forwarding: 'full' (default), 'loopback', or 'off'. */
   proxyTunnel?: 'full' | 'loopback' | 'off';
+  /** Preferred interactive session host: 'auto' (default: live Herdr/Rex), 'herdr', 'rex', or 'pty'. */
+  sessionHost?: 'auto' | 'herdr' | 'rex' | 'pty';
   shell: string;
   agents: Record<string, string>;
   agentProfiles?: Record<string, AgentProfileConfig>;
@@ -92,10 +94,17 @@ export function loadConfig(): Config {
     const proxyTunnel = parsed.proxyTunnel === 'off' || parsed.proxyTunnel === 'loopback' || parsed.proxyTunnel === 'full'
       ? parsed.proxyTunnel
       : 'full';
+    const sessionHost = parsed.sessionHost === 'herdr'
+      || parsed.sessionHost === 'rex'
+      || parsed.sessionHost === 'pty'
+      || parsed.sessionHost === 'auto'
+      ? parsed.sessionHost
+      : undefined;
     return {
       shell: parsed.shell || DEFAULTS.shell,
       remoteAutomation: parsed.remoteAutomation !== false,
       proxyTunnel,
+      ...(sessionHost ? { sessionHost } : {}),
       agents: { ...DEFAULTS.agents, ...(parsed.agents ?? {}) },
       agentProfiles: { ...DEFAULTS.agentProfiles, ...(parsed.agentProfiles ?? {}) },
     };
@@ -184,6 +193,50 @@ export function resolveAgentShellCommand(
   if (!cmd) return null;
   const shell = cfg.shell || process.env.SHELL || 'zsh';
   return { label: name, shellCommand: shellScrubPrefix(shell) + cmd };
+}
+
+function shellQuoteSingle(value: string): string {
+  return `'${value.replace(/'/g, "'\\''")}'`;
+}
+
+/**
+ * Resolve an interactive shell launch line that starts a coding agent inside an
+ * external terminal host (Herdr pane / Rex terminal block) WITH an initial task
+ * prompt read safely from a temporary `0o600` file and deleted immediately.
+ *
+ * Unlike `resolveBrainAgent`, the agent stays in full interactive TUI mode so
+ * it remains visible in the host app, supports graphical Agent Chat, and lets
+ * the user continue the conversation directly after the first turn finishes.
+ */
+export function resolveInteractiveAgentPromptCommand(
+  cfg: Config,
+  name: string,
+  promptFilePath: string,
+): { label: string; shellCommand: string; usesInitialPromptFlag: boolean } | null {
+  const cmd = cfg.agents[name];
+  if (!cmd) return null;
+  const shell = cfg.shell || process.env.SHELL || 'zsh';
+  const isFish = basename(shell) === 'fish';
+  const scrub = shellScrubPrefix(shell);
+  const quotedPath = shellQuoteSingle(promptFilePath);
+  const runtime = cfg.agentProfiles?.[name]?.runtime ?? inferAgentRuntime(name, cmd);
+  const isAgy = name === 'agy' || /\bagy\b/.test(cmd.toLowerCase());
+  const isCodex = name === 'codex' || runtime === 'codex';
+  const isClaude = name === 'claude' || runtime === 'claude';
+
+  if (isAgy) {
+    const readAndLaunch = isFish
+      ? `set __tb_p (cat ${quotedPath} | string collect); rm -f ${quotedPath}; ${cmd} --prompt-interactive="$__tb_p"`
+      : `__tb_p="$(cat ${quotedPath})"; rm -f ${quotedPath}; ${cmd} --prompt-interactive="$__tb_p"`;
+    return { label: name, shellCommand: scrub + readAndLaunch, usesInitialPromptFlag: true };
+  }
+  if (isCodex || isClaude) {
+    const readAndLaunch = isFish
+      ? `set __tb_p (cat ${quotedPath} | string collect); rm -f ${quotedPath}; ${cmd} -- "$__tb_p"`
+      : `__tb_p="$(cat ${quotedPath})"; rm -f ${quotedPath}; ${cmd} -- "$__tb_p"`;
+    return { label: name, shellCommand: scrub + readAndLaunch, usesInitialPromptFlag: true };
+  }
+  return { label: name, shellCommand: scrub + cmd, usesInitialPromptFlag: false };
 }
 
 export function resolveBrainAgent(

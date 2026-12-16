@@ -46,6 +46,11 @@ export interface ManageSessionRequest {
   force?: boolean;
 }
 
+export interface DispatchAgentOptions {
+  title?: string;
+  cwd?: string;
+}
+
 export interface ControlToolEnvironment {
   now(): number;
   refreshAgents(): Promise<void>;
@@ -62,7 +67,12 @@ export interface ControlToolEnvironment {
   brainMemory?(args: Record<string, unknown>): Promise<Record<string, unknown>>;
   phoneAction(request: PhoneActionRequest, callId: string): Promise<Record<string, unknown>>;
   homeAssistant(args: Record<string, unknown>, callId: string): Promise<Record<string, unknown>>;
-  dispatchAgent(task: string, agent: string | undefined, callId: string): Promise<Record<string, unknown>>;
+  dispatchAgent(
+    task: string,
+    agent: string | undefined,
+    callId: string,
+    options?: DispatchAgentOptions,
+  ): Promise<Record<string, unknown>>;
   continueAgent(sessionId: string, text: string): Promise<Record<string, unknown>>;
   cancelExecution(id: string): Promise<Record<string, unknown>>;
   manageSession?(request: ManageSessionRequest): Promise<Record<string, unknown>>;

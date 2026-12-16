@@ -2,6 +2,13 @@ import { Automation } from './automation/index.js';
 import { PriorityRelaySender, type FramePriority } from './priorityQueue.js';
 import { ProxyTunnelManager, proxyTunnelFramePriority } from './proxyTunnel.js';
 import { readSessionFile, readSessionRevision, listSessionDirectory } from './sessionFiles.js';
+import {
+  createHerdrSessionHostProvider,
+  createRexSessionHostProvider,
+  createSessionHostRouter,
+  resolveManagedCreateCwd,
+  resolveSessionHostPreference,
+} from './sessionHost.js';
 import { ConversationFiles } from './conversationFiles.js';
 import { createHostCompletionSupervisor, observeSupervisorCompletions } from './brain/completionWiring.js';
 import { createBrainWorkerController } from './brain/workerDispatch.js';
@@ -767,6 +774,13 @@ const completionSupervisor = createHostCompletionSupervisor({
   realtimeVoiceRoute,
   sendToClient,
 });
+const sessionHost = createSessionHostRouter({
+  providers: [
+    createHerdrSessionHostProvider(herdr),
+    createRexSessionHostProvider(rex),
+  ],
+  getPreference: () => resolveSessionHostPreference(config.sessionHost),
+});
 const workerController = createBrainWorkerController({
   getConfig: () => config,
   getAgentRegistry: () => agentRegistry,
@@ -775,6 +789,7 @@ const workerController = createBrainWorkerController({
   agentContexts,
   herdr,
   rex,
+  sessionHost,
   mgr,
   getBridge: () => bridge,
   toolScripts,
@@ -784,6 +799,8 @@ const workerController = createBrainWorkerController({
   brainResultDirectory,
   brainResultPaths,
   prefillDelayMs: PREFILL_DELAY_MS,
+  resolveCwd: (rawCwd) => resolveManagedCreateCwd(rawCwd),
+  refreshAgentContexts,
   broadcastBrainSnapshot,
 });
 const brainRouter = createBrainRouter({
@@ -1169,7 +1186,7 @@ async function runGlobalExecutionFork(input: GlobalExecutionForkInput) {
         error: 'Screen capture completed without a valid image attachment; cannot inspect pixels.' };
       return captured;
     },
-    dispatchAgent: async (task, agent, callId) => {
+    dispatchAgent: async (task, agent, callId, options) => {
       const requestId = brainToolRequestId(input.requestId, callId);
       const staged = input.imageAttachment
         ? await stageAttachedImagesForSession({
@@ -1184,6 +1201,8 @@ async function runGlobalExecutionFork(input: GlobalExecutionForkInput) {
         requestId,
         text: workerTaskWithImageAttachment(task, input.imageAttachment, staged),
         requestedAgent: input.requestedAgent || agent || undefined,
+        ...(options?.title ? { title: options.title } : {}),
+        ...(options?.cwd ? { cwd: options.cwd } : {}),
         clientPlatform: input.clientPlatform,
       });
     },
@@ -1230,31 +1249,6 @@ async function runGlobalExecutionFork(input: GlobalExecutionForkInput) {
         return targets.size > 0;
       };
 
-      const resolveManagedCreateCwd = (rawCwd?: string): string => {
-        const home = os.homedir();
-        const projectsRoot = process.env.TB_BRAIN_FILES_ROOT || join(home, 'code');
-        const defaultDir = existsSync(projectsRoot) ? projectsRoot : home;
-        if (!rawCwd) return defaultDir;
-        const expanded = rawCwd === '~'
-          ? home
-          : rawCwd.startsWith('~/')
-            ? resolve(home, rawCwd.slice(2))
-            : isAbsolute(rawCwd)
-              ? resolve(rawCwd)
-              : resolve(defaultDir, rawCwd);
-        const within = (root: string, candidate: string): boolean => {
-          const rel = relative(resolve(root), candidate);
-          return rel === '' || (rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel));
-        };
-        if (!within(home, expanded) && !within(projectsRoot, expanded)) {
-          throw new Error('Working directory must stay inside the user home or projects root');
-        }
-        if (!existsSync(expanded) || !statSync(expanded).isDirectory()) {
-          throw new Error(`Working directory does not exist: ${rawCwd}`);
-        }
-        return expanded;
-      };
-
       if (req.action === 'open') {
         const sid = req.sessionId!;
         await refreshAgentContexts();
@@ -1284,20 +1278,20 @@ async function runGlobalExecutionFork(input: GlobalExecutionForkInput) {
           return { ok: false, action: 'create', error: (error as Error).message, retryable: false };
         }
         const cleanLabel = req.name?.replace(/[\u0000-\u001f\u007f]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 80);
-        const herdrLaunch = resolveAgentShellCommand(config, requestedAgent);
-        if (herdrLaunch && herdr.canCreate) {
-          try {
-            const dirName = basename(targetCwd.replace(/[\\/]+$/, ''));
-            const label = cleanLabel || (dirName ? `${herdrLaunch.label} · ${dirName}` : herdrLaunch.label);
-            const created = await herdr.createSession({
-              label,
-              cwd: targetCwd,
-              shellCommand: herdrLaunch.shellCommand,
-              deferLaunch: false,
-            });
+        const hostLaunch = resolveAgentShellCommand(config, requestedAgent);
+        if (hostLaunch && sessionHost.canCreateExternal()) {
+          const dirName = basename(targetCwd.replace(/[\\/]+$/, ''));
+          const label = cleanLabel || (dirName ? `${hostLaunch.label} · ${dirName}` : hostLaunch.label);
+          const created = await sessionHost.createExternalSession({
+            label,
+            cwd: targetCwd,
+            shellCommand: hostLaunch.shellCommand,
+            deferLaunch: false,
+          });
+          if (created) {
             await refreshAgentContexts();
             const finalName = created.name || label;
-            const opened = req.open === true ? sendOpenToOriginClients(created.id, finalName, 'herdr') : false;
+            const opened = req.open === true ? sendOpenToOriginClients(created.id, finalName, created.source) : false;
             return {
               ok: true,
               action: 'create',
@@ -1305,12 +1299,10 @@ async function runGlobalExecutionFork(input: GlobalExecutionForkInput) {
               name: finalName,
               agent: requestedAgent,
               cwd: targetCwd,
-              source: 'herdr',
+              source: created.source,
               opened,
               status: 'created',
             };
-          } catch (error) {
-            if (!(error instanceof HerdrCreateUnavailableError)) throw error;
           }
         }
         const label = cleanLabel || requestedAgent;
@@ -2060,94 +2052,113 @@ async function handleClientControl(clientId: number, msg: ControlMessage): Promi
         label = msg.agent;
         herdrLaunch = resolveAgentShellCommand(config, msg.agent);
       }
-      if (msg.agent && !msg.command && herdrLaunch && herdr.canCreate) {
+      if (msg.agent && !msg.command && herdrLaunch && sessionHost.canCreateExternal()) {
         try {
           const dirName = msg.cwd ? basename(msg.cwd.replace(/[\\/]+$/, '')) : '';
           const paneLabel = dirName ? `${herdrLaunch.label} · ${dirName}` : herdrLaunch.label;
-          const created = await herdr.createSession({
+          const external = await sessionHost.createExternalSession({
             label: paneLabel,
             cwd: msg.cwd || process.env.HOME || process.cwd(),
             shellCommand: herdrLaunch.shellCommand,
             deferLaunch: Boolean(herdrLaunch.shellCommand),
           });
-          if (clients.get(clientId) !== creatingClient) {
-            if (herdrLaunch.shellCommand) herdr.launchSession(created, herdrLaunch.shellCommand);
-            return;
-          }
-          const sid = assignSid(clientId, created.id);
-          if (sid == null) {
-            if (herdrLaunch.shellCommand) herdr.launchSession(created, herdrLaunch.shellCommand);
-            return;
-          }
-          try {
-            const wantNative = Boolean(created.terminalId) && shouldUseNativeHerdrOnCreate(msg.clientPlatform);
-            let initial;
-            if (wantNative) {
-              try {
-                // Attach HerdrTerminal BEFORE launching the agent so the pane PTY is
-                // immediately resized from the desktop Herdr window size to the client's
-                // cols/rows, and subsequent PtyResize events propagate SIGWINCH cleanly.
-                initial = await herdr.addViewer(
-                  created,
-                  clientId,
-                  sid,
-                  'terminal',
-                  false,
-                  { cols: msg.cols, rows: msg.rows },
-                  msg.rows,
-                );
-              } catch (nativeError) {
-                console.warn(
-                  `[host] Herdr native terminal unavailable on session_create for ${created.id} `
-                  + `(${(nativeError as Error).message}); falling back to compatible stream`,
-                );
+          if (external) {
+            const launchDeferred = (): void => {
+              if (herdrLaunch.shellCommand) {
+                sessionHost.launchSession(external.source, external.id, herdrLaunch.shellCommand);
               }
-            }
-            if (!initial) {
-              initial = await herdr.addViewer(
-                created,
-                clientId,
-                sid,
-                'terminal',
-                false,
-                undefined,
-                msg.rows,
-              );
-            }
+            };
             if (clients.get(clientId) !== creatingClient) {
-              herdr.removeViewer(created, clientId, sid);
-              creatingClient.sidToSession.delete(sid);
-              if (herdrLaunch.shellCommand) herdr.launchSession(created, herdrLaunch.shellCommand);
+              launchDeferred();
               return;
             }
-            sendToClient(clientId, encodeControl({ t: 'session_created', sessionId: created.id, sid }));
-            sendToClient(clientId, framePtyOut(sid, initial.screen));
-            initial.activate?.();
-            if (herdrLaunch.shellCommand) herdr.launchSession(created, herdrLaunch.shellCommand);
-            void refreshAgentContexts().catch(() => {});
-            break;
-          } catch (attachError) {
-            if (herdrLaunch.shellCommand) herdr.launchSession(created, herdrLaunch.shellCommand);
-            if (clients.get(clientId) === creatingClient) {
-              creatingClient.sidToSession.delete(sid);
-              sendToClient(clientId, encodeControl({
-                t: 'error',
-                message: `cannot read ${created.id}: ${(attachError as Error).message}`,
-              }));
+            const sid = assignSid(clientId, external.id);
+            if (sid == null) {
+              launchDeferred();
+              return;
             }
-            return;
+            try {
+              let initial;
+              if (external.source === 'herdr') {
+                const created = herdr.sessions.get(external.id);
+                if (!created) throw new Error(`Herdr session ${external.id} disappeared after creation`);
+                const wantNative = Boolean(created.terminalId) && shouldUseNativeHerdrOnCreate(msg.clientPlatform);
+                if (wantNative) {
+                  try {
+                    // Attach HerdrTerminal BEFORE launching the agent so the pane PTY is
+                    // immediately resized from the desktop Herdr window size to the client's
+                    // cols/rows, and subsequent PtyResize events propagate SIGWINCH cleanly.
+                    initial = await herdr.addViewer(
+                      created,
+                      clientId,
+                      sid,
+                      'terminal',
+                      false,
+                      { cols: msg.cols, rows: msg.rows },
+                      msg.rows,
+                    );
+                  } catch (nativeError) {
+                    console.warn(
+                      `[host] Herdr native terminal unavailable on session_create for ${created.id} `
+                      + `(${(nativeError as Error).message}); falling back to compatible stream`,
+                    );
+                  }
+                }
+                if (!initial) {
+                  initial = await herdr.addViewer(
+                    created,
+                    clientId,
+                    sid,
+                    'terminal',
+                    false,
+                    undefined,
+                    msg.rows,
+                  );
+                }
+              } else {
+                const created = rex.sessions.get(external.id);
+                if (!created) throw new Error(`Rex session ${external.id} disappeared after creation`);
+                initial = await rex.addViewer(created, clientId, sid, 'terminal', false, msg.rows);
+              }
+              if (clients.get(clientId) !== creatingClient) {
+                if (external.source === 'herdr') {
+                  const created = herdr.sessions.get(external.id);
+                  if (created) herdr.removeViewer(created, clientId, sid);
+                } else {
+                  const created = rex.sessions.get(external.id);
+                  if (created) rex.removeViewer(created, clientId, sid);
+                }
+                creatingClient.sidToSession.delete(sid);
+                launchDeferred();
+                return;
+              }
+              sendToClient(clientId, encodeControl({ t: 'session_created', sessionId: external.id, sid }));
+              sendToClient(clientId, framePtyOut(sid, initial.screen));
+              initial.activate?.();
+              launchDeferred();
+              void refreshAgentContexts().catch(() => {});
+              break;
+            } catch (attachError) {
+              launchDeferred();
+              if (clients.get(clientId) === creatingClient) {
+                creatingClient.sidToSession.delete(sid);
+                sendToClient(clientId, encodeControl({
+                  t: 'error',
+                  message: `cannot read ${external.id}: ${(attachError as Error).message}`,
+                }));
+              }
+              return;
+            }
           }
         } catch (error) {
-          if (!(error instanceof HerdrCreateUnavailableError)) {
-            console.error(`[host] Herdr session_create failed for ${msg.agent}:`, (error as Error).message);
-            if (clients.get(clientId) === creatingClient) {
-              sendToClient(clientId, encodeControl({
-                t: 'error',
-                message: `Cannot start ${msg.agent} in Herdr. Check the working directory and Host log.`,
-              }));
-            }
-            return;
+          console.error(`[host] External session_create failed for ${msg.agent}:`, (error as Error).message);
+          if (clients.get(clientId) === creatingClient) {
+            sendToClient(clientId, encodeControl({
+              t: 'error',
+              message: `Cannot start ${msg.agent} in the active terminal host. Check the working directory and Host log.`,
+            }));
           }
+          return;
         }
       }
       if (clients.get(clientId) !== creatingClient) return;

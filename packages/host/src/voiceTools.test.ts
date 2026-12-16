@@ -524,3 +524,39 @@ test('shared HA control forwards Host call identity and shows acceptance rather 
     kind: 'receipt', title: 'Home Assistant', items: [{ id: 'light.study', title: '书房灯', subtitle: '指令已接受 · 实物未验收' }],
   });
 });
+
+test('dispatch_agent forwards title and cwd and exposes clickable session receipt', async () => {
+  let seenOptions: { title?: string; cwd?: string } | undefined;
+  const env = environment();
+  env.dispatchAgent = async (_task, agent, callId, options) => {
+    seenOptions = options;
+    return {
+      ok: true,
+      taskId: `task-${callId}`,
+      agent: agent || 'agy',
+      name: options?.title || 'agy',
+      sessionId: 'herdr:w8:p2',
+      source: 'herdr',
+      status: 'dispatched',
+    };
+  };
+  const call = {
+    callId: 'dispatch-herdr',
+    name: 'dispatch_agent',
+    arguments: { task: '重构调度层', agent: 'agy', title: '重构调度层', cwd: '~/code/termbridge-oss' },
+  };
+  const output = await createVoiceToolHandler(env)(call);
+  assert.deepEqual(seenOptions, { title: '重构调度层', cwd: '~/code/termbridge-oss' });
+  assert.deepEqual(createVoiceToolView(call, output), {
+    kind: 'receipt',
+    title: 'Task dispatched',
+    items: [{
+      id: 'task-dispatch-herdr',
+      title: '重构调度层',
+      subtitle: 'agy',
+      status: 'dispatched',
+      sessionId: 'herdr:w8:p2',
+      source: 'herdr',
+    }],
+  });
+});

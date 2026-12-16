@@ -9,6 +9,8 @@ interface TrackedDispatch {
   sessionId: string;
   initialRevision: number;
   sawWorking: boolean;
+  /** Newly created panes boot in shell `idle` before the agent starts; avoid completing on boot echo. */
+  requireWorking: boolean;
 }
 
 export type ExistingAgentDispatchEvent = {
@@ -17,11 +19,17 @@ export type ExistingAgentDispatchEvent = {
   sessionId: string;
 };
 
-/** Correlates durable Brain tasks with externally-owned Herdr pane state. */
+/** Correlates durable Brain tasks with externally-owned Herdr / Rex pane state. */
 export class ExistingAgentDispatchTracker {
   private readonly dispatches = new Map<string, TrackedDispatch>();
 
-  begin(input: { taskId: string; sessionId: string; status: string; revision: number }): void {
+  begin(input: {
+    taskId: string;
+    sessionId: string;
+    status: string;
+    revision: number;
+    requireWorking?: boolean;
+  }): void {
     if ([...this.dispatches.values()].some((dispatch) => dispatch.sessionId === input.sessionId)) {
       throw new Error(`${input.sessionId} already has a Brain task in progress`);
     }
@@ -30,6 +38,7 @@ export class ExistingAgentDispatchTracker {
       sessionId: input.sessionId,
       initialRevision: input.revision,
       sawWorking: input.status === 'working',
+      requireWorking: input.requireWorking === true,
     });
   }
 
@@ -49,7 +58,11 @@ export class ExistingAgentDispatchTracker {
       }
       if (session.status === 'working') dispatch.sawWorking = true;
       const advanced = session.revision > dispatch.initialRevision;
-      if ((dispatch.sawWorking || advanced) && (session.status === 'idle' || session.status === 'done')) {
+      const completedAfterWorking = dispatch.sawWorking && (session.status === 'idle' || session.status === 'done');
+      const completedWithoutWorking = dispatch.requireWorking
+        ? advanced && session.status === 'done'
+        : advanced && (session.status === 'idle' || session.status === 'done');
+      if (completedAfterWorking || completedWithoutWorking) {
         events.push({ type: 'completed', taskId: dispatch.taskId, sessionId: dispatch.sessionId });
         this.dispatches.delete(dispatch.taskId);
       }

@@ -473,6 +473,20 @@ function splitPosixArgs(commandLine: string): string[] {
   return out;
 }
 
+export class RexCreateUnavailableError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'RexCreateUnavailableError';
+  }
+}
+
+export interface CreateRexSessionOptions {
+  label: string;
+  cwd?: string;
+  shellCommand?: string;
+  deferLaunch?: boolean;
+}
+
 export class RexBridge {
   readonly sessions = new Map<string, RexSession>();
   private readonly socketPath: string;
@@ -503,6 +517,24 @@ export class RexBridge {
 
   get available(): boolean {
     return this.enabled && !this.closed && existsSync(this.socketPath);
+  }
+
+  /**
+   * Rex terminal block creation extension point for `SessionHostRouter`.
+   * Flip to `this.available` once Rex's control-socket creation RPC is implemented
+   * in `createSession()`, which automatically unlocks Rex across `session_create`,
+   * `manage_session(action="create")`, and Global `dispatch_agent`.
+   */
+  get canCreate(): boolean {
+    return false;
+  }
+
+  async createSession(_options: CreateRexSessionOptions): Promise<RexSession> {
+    throw new RexCreateUnavailableError('Rex session creation is not yet implemented');
+  }
+
+  launchSession(_session: RexSession, _shellCommand: string): void {
+    // Reserved for deferred launch once Rex session creation is implemented.
   }
 
   async init(): Promise<void> {

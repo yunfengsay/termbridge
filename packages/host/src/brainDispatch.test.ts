@@ -44,3 +44,21 @@ test('existing Agent dispatch rejects concurrent work on one pane and fails when
     { type: 'missing', taskId: 'brain-1', sessionId: 'herdr:wA:p1' },
   ]);
 });
+
+test('newly launched external dispatch waits for working or explicit done instead of completing on shell-boot idle', () => {
+  const tracker = new ExistingAgentDispatchTracker();
+  tracker.begin({ taskId: 'brain-new', sessionId: 'herdr:wB:p1', status: 'idle', revision: 1, requireWorking: true });
+
+  // Shell boot echo bumps revision while still idle -> must NOT mark completed.
+  assert.deepEqual(tracker.evaluate([{ id: 'herdr:wB:p1', status: 'idle', revision: 2 }]), []);
+  assert.deepEqual(tracker.evaluate([{ id: 'herdr:wB:p1', status: 'working', revision: 3 }]), []);
+  assert.deepEqual(tracker.evaluate([{ id: 'herdr:wB:p1', status: 'idle', revision: 4 }]), [
+    { type: 'completed', taskId: 'brain-new', sessionId: 'herdr:wB:p1' },
+  ]);
+
+  // Fast completion that reaches explicit `done` between polls still completes cleanly.
+  tracker.begin({ taskId: 'brain-done', sessionId: 'rex:b1', status: 'idle', revision: 5, requireWorking: true });
+  assert.deepEqual(tracker.evaluate([{ id: 'rex:b1', status: 'done', revision: 6 }]), [
+    { type: 'completed', taskId: 'brain-done', sessionId: 'rex:b1' },
+  ]);
+});
