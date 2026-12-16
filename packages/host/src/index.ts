@@ -817,6 +817,33 @@ const brainRouter = createBrainRouter({
   runGlobalExecutionFork,
 });
 let contextRefreshInFlight: Promise<void> | undefined;
+let lastRexRefreshError: string | undefined;
+let lastUnattachedPtyWarnAt = 0;
+
+function stripAnsiForSearch(raw: string): string {
+  return raw.replace(/\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07]*(?:\x07|\x1b\\))/g, '');
+}
+
+/**
+ * Splits a composer submit (`<text>\r` or `\x1b[200~<text>\x1b[201~\r`) into text +
+ * delayed Enter so TUI input handlers (Claude Code, Codex, Ink) never swallow the
+ * trailing carriage return as part of a paste burst.
+ */
+function writePtySubmitAware(session: Session, data: Buffer): void {
+  if (data.length > 1 && data[data.length - 1] === 0x0d) {
+    const body = data.subarray(0, data.length - 1);
+    const endsWithPasteEnd = body.length >= 6 && body.subarray(body.length - 6).toString('utf8') === '\x1b[201~';
+    const hasInnerLineBreak = !endsWithPasteEnd && (body.includes(0x0d) || body.includes(0x0a));
+    if (endsWithPasteEnd || !hasInnerLineBreak) {
+      mgr.write(session, body);
+      setTimeout(() => {
+        if (mgr.sessions.has(session.id)) mgr.write(session, Buffer.from([0x0d]));
+      }, 45);
+      return;
+    }
+  }
+  mgr.write(session, data);
+}
 
 function refreshAgentContexts(): Promise<void> {
   if (contextRefreshInFlight) return contextRefreshInFlight;
@@ -827,7 +854,13 @@ function refreshAgentContexts(): Promise<void> {
       console.error('[host] Herdr refresh failed:', (herdrRes.reason as Error)?.message ?? String(herdrRes.reason));
     }
     if (rexRes.status === 'rejected') {
-      console.error('[host] Rex refresh failed:', (rexRes.reason as Error)?.message ?? String(rexRes.reason));
+      const msg = (rexRes.reason as Error)?.message ?? String(rexRes.reason);
+      if (msg !== lastRexRefreshError) {
+        lastRexRefreshError = msg;
+        console.error('[host] Rex refresh failed:', msg);
+      }
+    } else {
+      lastRexRefreshError = undefined;
     }
     const herdrSessions = [...herdr.sessions.values()];
     const rexSessions = [...rex.sessions.values()];
@@ -2348,6 +2381,84 @@ async function handleClientControl(clientId: number, msg: ControlMessage): Promi
       sendToClient(clientId, encodeControl({ t: 'session_list_result', sessions }));
       break;
     }
+    case 'session_search_corpus': {
+      const MAX_ENTRIES = 80;
+      const MAX_CHARS_PER_SESSION = 12_000;
+      const MAX_TOTAL_CHARS = 480_000;
+      if (herdr.sessions.size === 0) {
+        await herdr.refresh().catch(() => undefined);
+      }
+      const snapshot = agentContexts.getSnapshot();
+      const indexedByID = new Map(snapshot.records.map((r) => [r.sessionId, r]));
+      const userMsgsBySession = new Map<string, string[]>();
+      for (const item of snapshot.userMessages) {
+        const text = item.text?.trim();
+        if (!text) continue;
+        const arr = userMsgsBySession.get(item.sessionId) ?? [];
+        arr.push(text);
+        userMsgsBySession.set(item.sessionId, arr);
+      }
+
+      const combineIndexed = (sessionId: string, liveText?: string): string => {
+        const rec = indexedByID.get(sessionId);
+        const historyLines = (rec?.history ?? []).slice(-8).map((h) => h.summary?.trim()).filter(Boolean) as string[];
+        const prompts = (userMsgsBySession.get(sessionId) ?? []).slice(-8);
+        const parts = [rec?.lastCompletionSummary?.trim(), rec?.context?.trim(), liveText?.trim(), ...historyLines, ...prompts]
+          .filter((value): value is string => Boolean(value && value.length > 0));
+        if (parts.length === 0) return '';
+        const joined = parts.join('\n');
+        return joined.length <= MAX_CHARS_PER_SESSION
+          ? joined
+          : joined.slice(joined.length - MAX_CHARS_PER_SESSION);
+      };
+
+      const herdrList = [...herdr.sessions.values()].slice(0, MAX_ENTRIES);
+      const liveHerdrTexts = new Map<string, string>();
+      const concurrency = 6;
+      for (let i = 0; i < herdrList.length; i += concurrency) {
+        const batch = herdrList.slice(i, i + concurrency);
+        const results = await Promise.all(batch.map(async (session) => ({
+          id: session.id,
+          text: await herdr.readRecentText(session, 300, MAX_CHARS_PER_SESSION),
+        })));
+        for (const item of results) {
+          if (item.text) liveHerdrTexts.set(item.id, item.text);
+        }
+      }
+
+      const entries: Array<{ sessionId: string; content: string }> = [];
+      let totalChars = 0;
+      const pushEntry = (sessionId: string, content: string) => {
+        if (!content || entries.length >= MAX_ENTRIES || totalChars >= MAX_TOTAL_CHARS) return;
+        const remaining = MAX_TOTAL_CHARS - totalChars;
+        const capped = content.length <= remaining ? content : content.slice(content.length - remaining);
+        if (!capped) return;
+        entries.push({ sessionId, content: capped });
+        totalChars += capped.length;
+      };
+
+      for (const s of herdrList) {
+        pushEntry(s.id, combineIndexed(s.id, liveHerdrTexts.get(s.id)));
+      }
+      for (const s of rex.sessions.values()) {
+        pushEntry(s.id, combineIndexed(s.id, s.context || s.preview));
+      }
+      for (const s of mgr.sessions.values()) {
+        const sb = mgr.getScrollback(s);
+        const raw = sb.length ? stripAnsiForSearch(sb.toString('utf8')) : '';
+        const tail = raw.length <= MAX_CHARS_PER_SESSION ? raw : raw.slice(raw.length - MAX_CHARS_PER_SESSION);
+        pushEntry(s.id, combineIndexed(s.id, tail));
+      }
+
+      if (clients.has(clientId)) {
+        sendToClient(clientId, encodeControl({
+          t: 'session_search_corpus_result',
+          ...(msg.requestId ? { requestId: msg.requestId } : {}),
+          entries,
+        }));
+      }
+      break;
+    }
     case 'session_scroll': {
       const validScroll = ['up', 'down'].includes(msg.direction)
         && Number.isSafeInteger(msg.lines)
@@ -3492,7 +3603,7 @@ function connect(): void {
       });
     } else if (parsed.type === FrameType.PtyIn) {
       const session = ptySessionForSid(clientId, parsed.sid);
-      if (session) mgr.write(session, parsed.data);
+      if (session) writePtySubmitAware(session, parsed.data);
       else {
         const external = herdrSessionForSid(clientId, parsed.sid);
         if (external) {
@@ -3505,6 +3616,16 @@ function connect(): void {
             void rex.writeViewer(externalRex, clientId, parsed.sid, parsed.data).catch((error) =>
               sendToClient(clientId, encodeControl({ t: 'error', message: `Rex input failed: ${(error as Error).message}` })),
             );
+          } else {
+            const now = Date.now();
+            if (now - lastUnattachedPtyWarnAt > 5_000) {
+              lastUnattachedPtyWarnAt = now;
+              console.warn(`[host] dropped PtyIn from client=${clientId} sid=${parsed.sid}: session is not attached`);
+            }
+            sendToClient(clientId, encodeControl({
+              t: 'error',
+              message: `Terminal session sid=${parsed.sid} is not attached`,
+            }));
           }
         }
       }

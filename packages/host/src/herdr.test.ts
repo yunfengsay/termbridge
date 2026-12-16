@@ -387,8 +387,7 @@ describe('HerdrBridge', () => {
       await bridge.getPreview(session);
       assert.equal(effectiveHerdrStatus(session), 'idle');
       paneText = '⣿  Working...\n>\nctx 28.0%\n';
-      bridge.write(session, Buffer.from('test\r'));
-      await new Promise((resolve) => setTimeout(resolve, 40));
+      await bridge.write(session, Buffer.from('test\r'));
       await bridge.getPreview(session);
       assert.equal(session.liveWorking, true);
       assert.equal(effectiveHerdrStatus(session), 'working');
@@ -1550,6 +1549,79 @@ describe('HerdrBridge pane.process_info session identity fallback', () => {
       assert.equal(outputs.some((o) => o.includes('> hello')), true, 'typed text should echo rapidly');
       assert.equal(elapsedMs < 450, true, `expected fast post-input echo (<450ms), got ${elapsedMs}ms`);
       bridge.removeViewer(session, 1, 1);
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('inserts enterSettleDelayMs between pasted text and Enter and rejects unattached writeViewer', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'tb-herdr-settle-'));
+    const socketPath = join(dir, 'herdr.sock');
+    const sendTimestamps: Array<{ params: Record<string, unknown>; at: number }> = [];
+    const server = net.createServer((socket) => {
+      let buf = '';
+      socket.on('data', (chunk) => {
+        buf += chunk.toString('utf8');
+        let idx = buf.indexOf('\n');
+        while (idx !== -1) {
+          const req = JSON.parse(buf.slice(0, idx)) as { id: string; method: string; params: Record<string, unknown> };
+          buf = buf.slice(idx + 1);
+          if (req.method === 'session.snapshot') {
+            socket.write(JSON.stringify({
+              id: req.id,
+              result: {
+                snapshot: {
+                  version: '0.9.3',
+                  protocol: 22,
+                  workspaces: [{ workspace_id: 'w1', label: 'Work' }],
+                  panes: [{ pane_id: 'w1:p1', workspace_id: 'w1', tab_id: 't1', agent: 'codex', agent_status: 'idle', revision: 7 }],
+                  agents: [],
+                  layouts: [],
+                },
+              },
+            }) + '\n');
+          } else if (req.method === 'pane.send_input') {
+            sendTimestamps.push({ params: req.params, at: Date.now() });
+            socket.write(JSON.stringify({ id: req.id, result: { ok: true } }) + '\n');
+          } else if (req.method === 'pane.read') {
+            socket.write(JSON.stringify({
+              id: req.id,
+              result: { read: { text: 'Checked https://x.com/FDoctor00 in scrollback', revision: 7 } },
+            }) + '\n');
+          }
+          idx = buf.indexOf('\n');
+        }
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(socketPath, resolve));
+    try {
+      const bridge = new HerdrBridge({
+        socketPath,
+        enterSettleDelayMs: 50,
+        onOutput: () => {},
+        onExit: () => {},
+      });
+      const sessions = await bridge.refresh();
+      const session = sessions[0]!;
+
+      // Unattached writeViewer must reject instead of silently swallowing bytes.
+      await assert.rejects(
+        () => bridge.writeViewer(session, 99, 1, Buffer.from('hi\r', 'utf8')),
+        /not attached/i,
+      );
+
+      // pasteAndSubmit must wait >= ~40ms between text and Enter.
+      await bridge.write(session, pasteAndSubmit('first prompt'), 'agent-chat');
+      assert.equal(sendTimestamps.length, 2);
+      assert.deepEqual(sendTimestamps[0]!.params, { pane_id: 'w1:p1', text: 'first prompt' });
+      assert.deepEqual(sendTimestamps[1]!.params, { pane_id: 'w1:p1', keys: ['enter'] });
+      const gapMs = sendTimestamps[1]!.at - sendTimestamps[0]!.at;
+      assert.equal(gapMs >= 35, true, `expected >=35ms settle gap between text and enter, got ${gapMs}ms`);
+
+      // readRecentText returns recent scrollback text for Cmd+Shift+P corpus search.
+      const recent = await bridge.readRecentText(session, 300, 12_000);
+      assert.equal(recent?.includes('x.com/FDoctor00'), true);
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));
       rmSync(dir, { recursive: true, force: true });

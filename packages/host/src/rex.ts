@@ -1188,7 +1188,7 @@ export class RexBridge {
 
   writeViewer(session: RexSession, clientId: number, sid: number, data: Buffer): Promise<void> {
     const viewer = session.viewers.find((v) => v.clientId === clientId && v.sid === sid);
-    if (!viewer) return Promise.resolve();
+    if (!viewer) return Promise.reject(new Error('Terminal session is not attached'));
     viewer.history?.resume();
     return this.write(session, data);
   }
@@ -1222,13 +1222,34 @@ export class RexBridge {
       .then(async () => {
         const text = data.toString('utf8');
         if (!text) return;
-        await this.callBlock(
-          session.rexSessionId,
-          session.paneId,
-          'com.superlogical.terminal.write',
-          { data: text },
-          RPC_TIMEOUT_MS,
-        );
+        const body = text.endsWith('\r') && text.length > 1 ? text.slice(0, -1) : undefined;
+        // Split bracketed-paste submits (`\x1b[200~...\x1b[201~\r`) so TUI paste
+        // state machines settle before receiving the trailing Enter keypress.
+        if (body && body.endsWith('\x1b[201~')) {
+          await this.callBlock(
+            session.rexSessionId,
+            session.paneId,
+            'com.superlogical.terminal.write',
+            { data: body },
+            RPC_TIMEOUT_MS,
+          );
+          await new Promise((resolve) => setTimeout(resolve, 45));
+          await this.callBlock(
+            session.rexSessionId,
+            session.paneId,
+            'com.superlogical.terminal.write',
+            { data: '\r' },
+            RPC_TIMEOUT_MS,
+          );
+        } else {
+          await this.callBlock(
+            session.rexSessionId,
+            session.paneId,
+            'com.superlogical.terminal.write',
+            { data: text },
+            RPC_TIMEOUT_MS,
+          );
+        }
         session.lastInputAt = Date.now();
         session.previewFingerprint = undefined;
         session.contextFingerprint = undefined;

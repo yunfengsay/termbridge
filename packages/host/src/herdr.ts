@@ -29,6 +29,8 @@ const SESSION_ID_PATTERN = /^[0-9a-fA-F][0-9a-fA-F-]{19,79}$/;
 const DEFAULT_SHELL_READY_TIMEOUT_MS = 1_500;
 const DEFAULT_SHELL_READY_POLL_MS = 60;
 const DEFAULT_SHELL_READY_SETTLE_MS = 80;
+const DEFAULT_ENTER_SETTLE_DELAY_MS = 45;
+const SEARCH_CORPUS_CACHE_TTL_MS = 5_000;
 const WAIT_TIMEOUT_MS = 1_500;
 const LOCAL_TIMEOUT_GRACE_MS = 5_000;
 const POLL_INTERVAL_MS = 1_000;
@@ -193,6 +195,8 @@ export interface HerdrBridgeOptions {
   shellReadyTimeoutMs?: number;
   shellReadyPollMs?: number;
   shellReadySettleMs?: number;
+  /** Short settle gap between pasted/typed text and a trailing Enter key so TUI input loops never swallow submit. */
+  enterSettleDelayMs?: number;
 }
 
 /**
@@ -772,6 +776,7 @@ export class HerdrBridge {
   private readonly pollWakeups = new Map<string, () => void>();
   private readonly inputEchoTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly processSessionCache = new Map<string, { agent: string; terminalTitle?: string; session?: HerdrAgentSessionInfo; at: number }>();
+  private readonly recentTextCache = new Map<string, { revision: number; text: string; at: number }>();
   private readonly codexIndex: CodexSessionIndex;
   private processInfoSupported = true;
   private createTail: Promise<void> = Promise.resolve();
@@ -779,6 +784,7 @@ export class HerdrBridge {
   private readonly shellReadyTimeoutMs: number;
   private readonly shellReadyPollMs: number;
   private readonly shellReadySettleMs: number;
+  private readonly enterSettleDelayMs: number;
 
   constructor(private readonly opts: HerdrBridgeOptions) {
     this.socketPath = opts.socketPath || defaultSocketPath();
@@ -787,6 +793,7 @@ export class HerdrBridge {
     this.shellReadyTimeoutMs = opts.shellReadyTimeoutMs ?? DEFAULT_SHELL_READY_TIMEOUT_MS;
     this.shellReadyPollMs = opts.shellReadyPollMs ?? DEFAULT_SHELL_READY_POLL_MS;
     this.shellReadySettleMs = opts.shellReadySettleMs ?? DEFAULT_SHELL_READY_SETTLE_MS;
+    this.enterSettleDelayMs = opts.enterSettleDelayMs ?? DEFAULT_ENTER_SETTLE_DELAY_MS;
   }
 
   get enabled(): boolean {
@@ -1322,7 +1329,7 @@ export class HerdrBridge {
 
   writeViewer(session: HerdrSession, clientId: number, sid: number, data: Buffer): Promise<void> {
     const viewer = session.viewers.find((v) => v.clientId === clientId && v.sid === sid);
-    if (!viewer) return Promise.resolve();
+    if (!viewer) return Promise.reject(new Error('Terminal session is not attached'));
     if (viewer.terminal) { viewer.terminal.write(data); return Promise.resolve(); }
     viewer.history?.resume();
     return this.write(session, data, `client:${clientId}:${sid}`);
@@ -1374,6 +1381,7 @@ export class HerdrBridge {
     this.clearSessionWatchTimers(session.id);
     this.inputTails.delete(session.id);
     this.processSessionCache.delete(session.paneId);
+    this.recentTextCache.delete(session.id);
     const prefix = `${session.id}\0`;
     for (const key of this.inputDecoders.keys()) {
       if (key.startsWith(prefix)) this.inputDecoders.delete(key);
@@ -1388,8 +1396,22 @@ export class HerdrBridge {
       decoder = new TerminalInputDecoder();
       this.inputDecoders.set(decoderKey, decoder);
     }
-    for (const part of decoder.decode(data)) {
+    const parts = decoder.decode(data);
+    for (let i = 0; i < parts.length; i += 1) {
+      const part = parts[i]!;
+      const previous = i > 0 ? parts[i - 1] : undefined;
+      if (
+        this.enterSettleDelayMs > 0
+        && previous?.text
+        && part.keys?.length === 1
+        && part.keys[0] === 'enter'
+      ) {
+        await new Promise((resolve) => setTimeout(resolve, this.enterSettleDelayMs));
+      }
       await this.request('pane.send_input', { pane_id: session.paneId, ...part });
+      session.lastInputAt = Date.now();
+      session.previewFingerprint = undefined;
+      session.contextFingerprint = undefined;
     }
     session.lastInputAt = Date.now();
     session.previewFingerprint = undefined;
@@ -1516,6 +1538,33 @@ export class HerdrBridge {
       return session.context;
     } catch {
       return session.context;
+    }
+  }
+
+  /** On-demand bounded recent scrollback read for Cmd+Shift+P quick search (never drives UI). */
+  async readRecentText(session: HerdrSession, lines = 300, maxChars = 12_000): Promise<string | undefined> {
+    const now = Date.now();
+    const cached = this.recentTextCache.get(session.id);
+    if (cached && cached.revision === session.revision && now - cached.at < SEARCH_CORPUS_CACHE_TTL_MS) {
+      return cached.text;
+    }
+    try {
+      const response = await this.request('pane.read', {
+        pane_id: session.paneId,
+        source: 'recent',
+        format: 'text',
+        strip_ansi: true,
+        lines: Math.max(40, Math.min(600, lines)),
+      }, 2_000);
+      const read = response.result?.read as { text?: string; revision?: number } | undefined;
+      const trimmed = (read?.text || '').trim();
+      if (!trimmed) return session.context;
+      const bounded = trimmed.length <= maxChars ? trimmed : trimmed.slice(trimmed.length - maxChars);
+      const rev = typeof read?.revision === 'number' && read.revision > 0 ? read.revision : session.revision;
+      this.recentTextCache.set(session.id, { revision: rev, text: bounded, at: now });
+      return bounded;
+    } catch {
+      return cached?.text ?? session.context;
     }
   }
 

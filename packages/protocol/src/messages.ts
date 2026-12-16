@@ -542,6 +542,17 @@ export const ControlMessageSchema = z.discriminatedUnion('t', [
   z.object({ t: z.literal('session_created'), sessionId: z.string(), sid: z.number() }),
 
   z.object({ t: z.literal('session_list') }),
+  z.object({ t: z.literal('session_search_corpus'), requestId: z.string().min(1).max(128).optional() }),
+  z.object({
+    t: z.literal('session_search_corpus_result'),
+    requestId: z.string().min(1).max(128).optional(),
+    entries: z.array(
+      z.object({
+        sessionId: z.string().min(1).max(256),
+        content: z.string().max(16_000),
+      }),
+    ).max(120),
+  }),
   // Opt-in traffic policy. notifications=true is for the app management connection.
   z.object({ t: z.literal('client_stream_policy'), background: z.boolean(), notifications: z.boolean() }),
   z.object({ t: z.literal('client_stream_policy_result'), background: z.boolean(), notifications: z.boolean() }),

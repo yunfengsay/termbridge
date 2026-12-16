@@ -1112,6 +1112,18 @@ data class ControlMessage(
             .orEmpty()
 
     @Suppress("UNCHECKED_CAST")
+    fun sessionSearchCorpus(): Map<String, String> =
+        (fields["entries"] as? List<*>)
+            ?.mapNotNull { entry ->
+                val map = entry as? Map<String, Any?> ?: return@mapNotNull null
+                val sessionId = (map["sessionId"] as? String)?.takeIf { it.isNotEmpty() } ?: return@mapNotNull null
+                val content = map["content"] as? String ?: return@mapNotNull null
+                sessionId to content
+            }
+            ?.toMap()
+            .orEmpty()
+
+    @Suppress("UNCHECKED_CAST")
     fun hosts(): List<HostInfo> =
         (fields["hosts"] as? List<*>)
             ?.mapNotNull { HostInfo.fromMap(it as? Map<String, Any?> ?: return@mapNotNull null) }
