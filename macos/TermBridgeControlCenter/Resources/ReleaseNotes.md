@@ -1,3 +1,12 @@
+## TermBridge 0.3.71
+
+- **Global 派发任务全面升级为真实交互式 Herdr 会话（并构建面向 Rex.app 的统一宿主路由层）**：
+  - Host 新增 `SessionHostRouter` 与 `InteractiveSessionHostProvider` 抽象（支持 `TB_SESSION_HOST` / `config.sessionHost` 配置 `auto | herdr | rex | pty`），统一收口客户端新建、`manage_session(create)` 与 Global `dispatch_agent`，同时在 `RexBridge` 预留对等建会话扩展点，未来切到 Rex.app 时无需改动上层调度或客户端。
+  - Global 通过 `dispatch_agent` 派发的新任务不再退化为无头 `stream-json` 管道壳，而是直接在 Herdr 中启动完整交互式 `agy` / `codex` / `claude` 会话（支持自动提炼任务标题与指定工作目录 `cwd`，Global 回执卡片支持直接点击跳转），电脑 Herdr 可见、跑完可继续追问、移动端原生享受图形 Agent 对话与工具批量折叠体验。
+  - 同步优化纯 PTY 降级时的 `agy` 流式输出，消除 `模型: agy` 与匿名 `▸ tool...` 刷屏，并为新建外部会话补齐防启动期误判完成的追踪逻辑。
+- **macOS 左侧边栏底栏去线精简**：
+  - 移除侧边栏会话列表与底部 `+ 新建对话` 工具条之间的多余水平分割线，与右侧终端无边框底栏保持完全一致的视觉纯净度。
+
 ## TermBridge 0.3.70
 
 - **精简 macOS 终端底栏视觉噪声与高度**：

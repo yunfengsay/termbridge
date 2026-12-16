@@ -513,7 +513,6 @@ struct SessionNavigatorSidebar: View {
             }
             .listStyle(.sidebar)
             .overlay { listOverlay }
-            Divider()
             HStack(spacing: 10) {
                 Button {
                     state.prepareNewSession()
