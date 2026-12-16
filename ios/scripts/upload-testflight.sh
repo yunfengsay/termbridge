@@ -17,6 +17,7 @@ set -euo pipefail
 #   TEST_NOTES          Optional "What to Test" notes for TestFlight
 #   TEST_LOCALE         Locale for TEST_NOTES (default: zh-Hans)
 #   SKIP_TESTS=1        Skip `swift test` before archiving
+#   EXEMPT_ENCRYPTION=1 Mark uploaded build usesNonExemptEncryption=false for internal TestFlight
 #   DRY_RUN=1           Archive, export, and validate IPA without uploading
 #   KEEP_ARTIFACTS=1    Keep temporary archive/export directory after completion
 
@@ -39,6 +40,7 @@ Options:
   --notes <text>       Optional TestFlight "What to Test" notes
   --locale <code>      Locale for --notes (default: zh-Hans)
   --skip-tests         Skip `swift test` before archiving
+  --exempt-encryption  Set usesNonExemptEncryption=false after upload (internal testing)
   --dry-run            Build, sign, and verify IPA without uploading
   --keep-artifacts     Keep temporary archive/export directory
   -h, --help           Show this help
@@ -52,6 +54,7 @@ while [[ $# -gt 0 ]]; do
     --notes) TEST_NOTES="${2:?missing value for --notes}"; shift 2 ;;
     --locale) TEST_LOCALE="${2:?missing value for --locale}"; shift 2 ;;
     --skip-tests) SKIP_TESTS=1; shift ;;
+    --exempt-encryption) EXEMPT_ENCRYPTION=1; shift ;;
     --dry-run) DRY_RUN=1; shift ;;
     --keep-artifacts) KEEP_ARTIFACTS=1; shift ;;
     -h|--help) usage; exit 0 ;;
@@ -236,5 +239,18 @@ if [[ -n "${TEST_NOTES:-}" ]]; then
 fi
 
 echo "==> Uploading IPA to App Store Connect (TestFlight internal testing only)..."
-"${ASC_BIN}" "${UPLOAD_ARGS[@]}"
+UPLOAD_JSON="$("${ASC_BIN}" "${UPLOAD_ARGS[@]}")"
+echo "${UPLOAD_JSON}"
+if [[ "${EXEMPT_ENCRYPTION:-0}" == "1" ]]; then
+  BUILD_ID="$(
+    printf '%s' "${UPLOAD_JSON}" \
+      | python3 -c 'import sys, json; d = json.load(sys.stdin); print(d.get("buildId") or d.get("id") or d.get("data", {}).get("id") or "")'
+  )"
+  if [[ -n "${BUILD_ID}" ]]; then
+    echo "==> Setting usesNonExemptEncryption=false on build ${BUILD_ID}..."
+    "${ASC_BIN}" builds update --build-id "${BUILD_ID}" --uses-non-exempt-encryption=false --output json >/dev/null
+  else
+    echo "Warning: could not parse buildId from upload output; skipping encryption update." >&2
+  fi
+fi
 echo "==> Upload processed and ready in TestFlight."
