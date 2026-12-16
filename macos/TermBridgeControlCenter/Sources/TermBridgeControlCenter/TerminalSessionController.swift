@@ -47,7 +47,6 @@ final class TerminalSessionController: NSObject, @preconcurrency LocalProcessTer
     private lazy var terminalViewport = TerminalViewportHostView(terminal: terminal)
     private let footerBackdrop = NSVisualEffectView()
     private let footerTintView = NSView()
-    private let footerSeparator = NSView()
     private let attachmentSeparator = NSView()
     private var attachmentBarView: NSView?
     private var themeObserver: NSObjectProtocol?
@@ -142,38 +141,47 @@ final class TerminalSessionController: NSObject, @preconcurrency LocalProcessTer
         let paste = NSButton(title: "粘贴", target: self, action: #selector(pasteInput))
         let attach = NSButton(title: "图片", target: self, action: #selector(addImages))
         let changes = NSButton(title: "改动", target: self, action: #selector(openChanges))
-        themeButton.image = NSImage(systemSymbolName: "paintbrush", accessibilityDescription: "切换终端主题与半透明效果")
-        themeButton.bezelStyle = .rounded
-        themeButton.controlSize = .regular
+        let symbolConfig = NSImage.SymbolConfiguration(pointSize: 12, weight: .regular)
+        themeButton.image = NSImage(systemSymbolName: "paintbrush", accessibilityDescription: "切换终端主题与半透明效果")?
+            .withSymbolConfiguration(symbolConfig)
+        themeButton.isBordered = false
+        themeButton.controlSize = .small
+        themeButton.contentTintColor = .secondaryLabelColor
         themeButton.toolTip = "切换终端主题与液态半透明效果"
         themeButton.setAccessibilityLabel("切换终端主题")
         for (button, symbol, hint) in [(changes, "plusminus.circle", "查看这次对话改动的仓库与文件 · ⇧⌘G"),
                                         (attach, "paperclip", "添加图片"),
                                         (paste, "doc.on.clipboard", "粘贴文字或图片 · ⌘V"),
                                         (reconnect, "arrow.clockwise", "重新连接此终端")] {
-            button.image = NSImage(systemSymbolName: symbol, accessibilityDescription: hint)
-            button.imagePosition = .imageLeading; button.bezelStyle = .rounded
-            button.controlSize = .regular; button.toolTip = hint
+            button.image = NSImage(systemSymbolName: symbol, accessibilityDescription: hint)?
+                .withSymbolConfiguration(symbolConfig)
+            button.imagePosition = .imageLeading
+            button.isBordered = false
+            button.controlSize = .small
+            button.font = .systemFont(ofSize: 11.5, weight: .medium)
+            button.contentTintColor = .secondaryLabelColor
+            button.toolTip = hint
             button.setAccessibilityLabel(hint)
         }
-        status.font = .systemFont(ofSize: 12, weight: .medium)
+        reconnect.isHidden = true
+        status.font = .systemFont(ofSize: 11.5, weight: .medium)
         status.textColor = .secondaryLabelColor
         status.lineBreakMode = .byTruncatingTail
         status.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        status.isHidden = true
         statusDot.wantsLayer = true; statusDot.layer?.cornerRadius = 3
         statusDot.translatesAutoresizingMaskIntoConstraints = false
+        statusDot.isHidden = true
         let spacer = NSView()
         spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
         let footer = NSStackView(views: [statusDot, status, spacer, themeButton, changes, attach, paste, reconnect])
-        footer.spacing = 10
+        footer.spacing = 12
         footer.translatesAutoresizingMaskIntoConstraints = false
         footerBackdrop.blendingMode = .withinWindow
         footerBackdrop.state = .active
         footerBackdrop.translatesAutoresizingMaskIntoConstraints = false
         footerTintView.wantsLayer = true
         footerTintView.translatesAutoresizingMaskIntoConstraints = false
-        footerSeparator.wantsLayer = true
-        footerSeparator.translatesAutoresizingMaskIntoConstraints = false
         attachmentSeparator.wantsLayer = true
         attachmentSeparator.translatesAutoresizingMaskIntoConstraints = false
         let footerBackground = footerBackdrop
@@ -214,7 +222,6 @@ final class TerminalSessionController: NSObject, @preconcurrency LocalProcessTer
         content.addSubview(terminalViewport)
         content.addSubview(footerBackground)
         content.addSubview(footerTintView)
-        content.addSubview(footerSeparator)
         content.addSubview(footer)
         connectionStatus.translatesAutoresizingMaskIntoConstraints = false
         content.addSubview(connectionStatus)
@@ -268,11 +275,11 @@ final class TerminalSessionController: NSObject, @preconcurrency LocalProcessTer
             attachmentArea.trailingAnchor.constraint(equalTo: content.trailingAnchor),
             attachmentArea.bottomAnchor.constraint(equalTo: footerBackground.topAnchor),
             attachmentHeight,
-            footer.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 16),
-            footer.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -16),
+            footer.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 14),
+            footer.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -14),
             footer.centerYAnchor.constraint(equalTo: footerBackground.centerYAnchor),
-            footer.heightAnchor.constraint(equalToConstant: 28),
-            footerBackground.heightAnchor.constraint(equalToConstant: 48),
+            footer.heightAnchor.constraint(equalToConstant: 24),
+            footerBackground.heightAnchor.constraint(equalToConstant: 34),
             footerBackground.bottomAnchor.constraint(equalTo: content.bottomAnchor),
             footerBackground.leadingAnchor.constraint(equalTo: content.leadingAnchor),
             footerBackground.trailingAnchor.constraint(equalTo: content.trailingAnchor),
@@ -280,10 +287,6 @@ final class TerminalSessionController: NSObject, @preconcurrency LocalProcessTer
             footerTintView.leadingAnchor.constraint(equalTo: footerBackground.leadingAnchor),
             footerTintView.trailingAnchor.constraint(equalTo: footerBackground.trailingAnchor),
             footerTintView.bottomAnchor.constraint(equalTo: footerBackground.bottomAnchor),
-            footerSeparator.topAnchor.constraint(equalTo: footerBackground.topAnchor),
-            footerSeparator.leadingAnchor.constraint(equalTo: footerBackground.leadingAnchor),
-            footerSeparator.trailingAnchor.constraint(equalTo: footerBackground.trailingAnchor),
-            footerSeparator.heightAnchor.constraint(equalToConstant: 1),
             statusDot.widthAnchor.constraint(equalToConstant: 6), statusDot.heightAnchor.constraint(equalToConstant: 6),
             connectionStatus.topAnchor.constraint(equalTo: terminalViewport.topAnchor),
             connectionStatus.bottomAnchor.constraint(equalTo: terminalViewport.bottomAnchor),
@@ -371,7 +374,6 @@ final class TerminalSessionController: NSObject, @preconcurrency LocalProcessTer
         footerBackdrop.appearance = theme.surfaceAppearance
         footerBackdrop.material = theme.isDark ? .hudWindow : .underWindowBackground
         footerTintView.layer?.backgroundColor = theme.footerTint.cgColor
-        footerSeparator.layer?.backgroundColor = theme.dividerColor.cgColor
         attachmentSeparator.layer?.backgroundColor = theme.dividerColor.cgColor
         onSurfaceChange?()
     }
@@ -540,6 +542,7 @@ final class TerminalSessionController: NSObject, @preconcurrency LocalProcessTer
         disconnect()
         setStatus("会话已失效", color: .systemOrange)
         reconnect.isEnabled = false
+        reconnect.isHidden = true
         connectionStatus.show(title: "会话已失效", detail: reason, waiting: false)
     }
 
@@ -555,7 +558,7 @@ final class TerminalSessionController: NSObject, @preconcurrency LocalProcessTer
         showWaiting("正在连接终端", detail: connection?.displayName ?? "正在启动本机终端连接")
         if let connection {
             guard client == nil else { return }
-            connecting = true; reconnect.isEnabled = false; setStatus("正在连接 · \(connection.displayName)", color: .systemOrange)
+            connecting = true; reconnect.isEnabled = false; reconnect.isHidden = true; setStatus("正在连接 · \(connection.displayName)", color: .systemOrange)
             let client = TermbridgeClient(settings: connection, listener: self)
             self.client = client; client.connect()
             return
@@ -563,6 +566,7 @@ final class TerminalSessionController: NSObject, @preconcurrency LocalProcessTer
         guard let launch else { return }
         setStatus("正在启动终端", color: .systemOrange)
         reconnect.isEnabled = false
+        reconnect.isHidden = true
         terminal.startProcess(executable: launch.executable, args: launch.arguments,
                               environment: TerminalLaunch.environment(searchPath: launch.searchPath),
                               currentDirectory: FileManager.default.homeDirectoryForCurrentUser.path)
@@ -764,6 +768,7 @@ final class TerminalSessionController: NSObject, @preconcurrency LocalProcessTer
             let code = message.int("exitCode").map { "（退出码 \($0)）" } ?? ""
             setStatus("远端程序已结束" + code, color: .systemOrange)
             reconnect.isEnabled = false
+            reconnect.isHidden = true
             // Keep the real startup error visible instead of covering it with
             // a generic reconnect button for an ID that no longer exists.
             if receivedRemoteOutput { connectionStatus.isHidden = true }
@@ -791,9 +796,13 @@ final class TerminalSessionController: NSObject, @preconcurrency LocalProcessTer
         terminal.feed(byteArray: Array(data)[...])
         if !data.isEmpty { didReceiveScreen() }
     }
-    private func setStatus(_ message: String, color: NSColor) {
-        status.stringValue = message
-        statusDot.layer?.backgroundColor = color.cgColor
+    private func setStatus(_ message: String?, color: NSColor) {
+        let trimmed = message?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let hidden = trimmed.isEmpty
+        status.stringValue = trimmed
+        status.isHidden = hidden
+        statusDot.isHidden = hidden
+        statusDot.layer?.backgroundColor = hidden ? nil : color.cgColor
     }
     private func showWaiting(_ title: String, detail: String) {
         connectionStatus.show(title: title, detail: detail, waiting: true)
@@ -807,21 +816,24 @@ final class TerminalSessionController: NSObject, @preconcurrency LocalProcessTer
     private func didReceiveScreen() {
         connectionTimeout?.cancel(); connectionTimeout = nil
         connectionStatus.isHidden = true
+        reconnect.isEnabled = false
+        reconnect.isHidden = true
         forwardNativeCommandIfReady()
         if usingCompatibleTerminal && !supportsHistoryScroll {
-            setStatus("已连接 · 更新 Host 后可滚动历史", color: .systemOrange)
+            setStatus("更新 Host 后可滚动历史", color: .systemOrange)
             status.toolTip = "当前 Host 需要更新才能滚动历史 · Ctrl+C 中断当前程序 · ⌘C 复制 · ⌘V 粘贴"
         } else if usingCompatibleTerminal {
-            setStatus("已连接 · 兼容模式", color: .systemGreen)
+            setStatus("兼容模式", color: .secondaryLabelColor)
             status.toolTip = "此窗格的原生终端控制权正被本机 Herdr 占用，当前以兼容快照模式收发输入；光标位置以实际窗格为准"
         } else {
-            setStatus("已连接", color: .systemGreen)
-            status.toolTip = "Ctrl+C 中断当前程序 · ⌘C 复制 · ⌘V 粘贴 · 关闭窗口只断开连接"
+            // Healthy connected state is the baseline — avoid noisy steady-state "已连接" chrome.
+            setStatus(nil, color: .clear)
+            status.toolTip = nil
         }
     }
     private func remoteDisconnected(_ message: String, title: String = "终端连接中断") {
         pendingNativeCommand = nil
-        disconnect(); setStatus(title, color: .systemOrange); reconnect.isEnabled = true
+        disconnect(); setStatus(title, color: .systemOrange); reconnect.isEnabled = true; reconnect.isHidden = false
         connectionStatus.show(title: title, detail: message, waiting: false)
     }
     func requestOpenLink(source: TerminalView, link: String, params: [String: String]) {
