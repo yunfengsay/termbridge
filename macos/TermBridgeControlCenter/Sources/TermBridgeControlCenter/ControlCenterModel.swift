@@ -102,6 +102,10 @@ final class ControlCenterModel: ObservableObject, @preconcurrency TermbridgeClie
     private var localRefresh: Task<Void, Never>?
     private var liveLocalAgents: [AgentRecord] = []
     private var localSearchContents: [String: String] = [:]
+    private var localHerdrSearchContents: [String: String] = [:]
+    private var remoteSearchContents: [UUID: [String: String]] = [:]
+    private var quickSearchCorpusTask: Task<Void, Never>?
+    private var pendingQuickSearchCorpusRequestID: String?
     private var terminals: [String: TerminalWindowController] = [:]
     /// The single window of the navigator mode, created on first use.
     private var navigator: SessionNavigatorController?
@@ -227,7 +231,19 @@ final class ControlCenterModel: ObservableObject, @preconcurrency TermbridgeClie
     }
 
     func quickSearchCorpus() -> (agents: [AgentRecord], herdrContents: [String: String], hostTitle: String) {
-        var contents: [String: String] = activeProfileID == nil ? localSearchContents : [:]
+        var contents: [String: String]
+        if let activeProfileID {
+            contents = remoteSearchContents[activeProfileID] ?? [:]
+        } else {
+            contents = localSearchContents
+            for (sessionId, text) in localHerdrSearchContents where !text.isEmpty {
+                if let existing = contents[sessionId], !existing.isEmpty {
+                    contents[sessionId] = existing + "\n" + text
+                } else {
+                    contents[sessionId] = text
+                }
+            }
+        }
         // Supplement with live terminal buffer text from currently connected sessions
         // (covers both local sessions and remote Host sessions already open in this app).
         let openSessions: [TerminalSessionController] = (navigator?.liveSessions ?? []) + terminals.values.map(\.session)
@@ -243,6 +259,79 @@ final class ControlCenterModel: ObservableObject, @preconcurrency TermbridgeClie
             }
         }
         return (agents: agents, herdrContents: contents, hostTitle: sourceName)
+    }
+
+    /// Asynchronously fetches full recent Herdr/PTY scrollback for Cmd+Shift+P so both
+    /// local panes and remote Host sessions search deep terminal output beyond the 1-line preview.
+    func refreshQuickSearchCorpusAsync() {
+        quickSearchCorpusTask?.cancel()
+        quickSearchCorpusTask = nil
+        pendingQuickSearchCorpusRequestID = nil
+
+        if let profileID = activeProfileID {
+            guard let remote, remoteReady else {
+                quickSearchPanel?.setCorpusSyncing(false)
+                return
+            }
+            let requestID = UUID().uuidString.lowercased()
+            pendingQuickSearchCorpusRequestID = requestID
+            quickSearchPanel?.setCorpusSyncing(true)
+            let sent = remote.sendControl([
+                "t": .string("session_search_corpus"),
+                "requestId": .string(requestID),
+            ])
+            if !sent {
+                pendingQuickSearchCorpusRequestID = nil
+                quickSearchPanel?.setCorpusSyncing(false)
+                return
+            }
+            quickSearchCorpusTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: 4_000_000_000)
+                guard let self, !Task.isCancelled,
+                      self.pendingQuickSearchCorpusRequestID == requestID,
+                      self.activeProfileID == profileID else { return }
+                self.pendingQuickSearchCorpusRequestID = nil
+                self.quickSearchPanel?.setCorpusSyncing(false)
+            }
+            return
+        }
+
+        let paneIds = agents.compactMap { agent -> String? in
+            guard agent.source == "herdr" else { return nil }
+            if let paneId = agent.paneId, !paneId.isEmpty { return paneId }
+            if agent.sessionId.hasPrefix("herdr:") {
+                return String(agent.sessionId.dropFirst("herdr:".count))
+            }
+            return nil
+        }
+        guard !paneIds.isEmpty else {
+            quickSearchPanel?.setCorpusSyncing(false)
+            return
+        }
+        quickSearchPanel?.setCorpusSyncing(true)
+        quickSearchCorpusTask = Task { [weak self] in
+            let fetched = await Task.detached(priority: .userInitiated) {
+                HerdrTerminalIdentity.recentPaneContents(paneIds: paneIds, lines: 300, maxChars: 12_000)
+            }.value
+            await MainActor.run {
+                guard let self, !Task.isCancelled else { return }
+                self.quickSearchCorpusTask = nil
+                guard self.activeProfileID == nil else {
+                    self.quickSearchPanel?.setCorpusSyncing(false)
+                    return
+                }
+                if !fetched.isEmpty {
+                    self.localHerdrSearchContents = fetched
+                }
+                self.quickSearchPanel?.setCorpusSyncing(false)
+                let updated = self.quickSearchCorpus()
+                self.quickSearchPanel?.applyUpdatedCorpus(
+                    agents: updated.agents,
+                    herdrContents: updated.herdrContents,
+                    hostTitle: updated.hostTitle
+                )
+            }
+        }
     }
 
     func openFromQuickSearch(_ agent: AgentRecord) {
@@ -994,6 +1083,24 @@ final class ControlCenterModel: ObservableObject, @preconcurrency TermbridgeClie
             } else {
                 phoneHubStatus = "已连接 · \(sourceName)"
             }
+        case "session_search_corpus_result":
+            guard let profileID = activeProfileID else { return }
+            if let reqID = message.string("requestId"),
+               let expected = pendingQuickSearchCorpusRequestID,
+               reqID != expected {
+                return
+            }
+            pendingQuickSearchCorpusRequestID = nil
+            quickSearchCorpusTask?.cancel()
+            quickSearchCorpusTask = nil
+            remoteSearchContents[profileID] = message.sessionSearchCorpus()
+            quickSearchPanel?.setCorpusSyncing(false)
+            let updated = quickSearchCorpus()
+            quickSearchPanel?.applyUpdatedCorpus(
+                agents: updated.agents,
+                herdrContents: updated.herdrContents,
+                hostTitle: updated.hostTitle
+            )
         case "error":
             topology = nil
             if let id = activeProfileID { reachableProfileIDs.remove(id) }
@@ -1192,12 +1299,21 @@ private final class ContextSnapshotCache: @unchecked Sendable {
     }
 
     private struct RawSearchEnvelope: Decodable {
+        struct HistoryEntry: Decodable {
+            let summary: String?
+        }
         struct Entry: Decodable {
             let sessionId: String
             let context: String?
             let lastCompletionSummary: String?
+            let history: [HistoryEntry]?
+        }
+        struct UserMessage: Decodable {
+            let sessionId: String?
+            let text: String?
         }
         let records: [Entry]
+        let userMessages: [UserMessage]?
     }
 
     private let lock = NSLock()
@@ -1230,12 +1346,28 @@ private final class ContextSnapshotCache: @unchecked Sendable {
         var searchContents: [String: String] = [:]
         if let envelope = try? decoder.decode(RawSearchEnvelope.self, from: data) {
             searchContents.reserveCapacity(envelope.records.count)
+            var userMessagesBySession: [String: [String]] = [:]
+            for msg in envelope.userMessages ?? [] {
+                guard let sid = msg.sessionId, !sid.isEmpty,
+                      let text = msg.text?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty else {
+                    continue
+                }
+                userMessagesBySession[sid, default: []].append(text)
+            }
             for entry in envelope.records {
-                let parts = [entry.lastCompletionSummary, entry.context]
-                    .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+                let historySummaries = (entry.history ?? [])
+                    .suffix(8)
+                    .compactMap { $0.summary?.trimmingCharacters(in: .whitespacesAndNewlines) }
                     .filter { !$0.isEmpty }
+                let promptLines = (userMessagesBySession[entry.sessionId] ?? []).suffix(8)
+                let parts = ([entry.lastCompletionSummary, entry.context]
+                    .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+                    .filter { !$0.isEmpty }) + historySummaries + promptLines
                 if !parts.isEmpty {
-                    searchContents[entry.sessionId] = parts.joined(separator: "\n")
+                    let combined = parts.joined(separator: "\n")
+                    searchContents[entry.sessionId] = combined.count > 16_000
+                        ? String(combined.suffix(16_000))
+                        : combined
                 }
             }
         }

@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 /// Resolve only the requested pane in the selected Herdr server. The server owns its lifecycle.
@@ -13,6 +14,126 @@ enum HerdrTerminalIdentity {
 
     static func rawSnapshotData() throws -> Data {
         try snapshot().0
+    }
+
+    /// Reads bounded recent scrollback text directly over Herdr's Unix socket so
+    /// Cmd+Shift+P can search beyond the current 40-line visible viewport in ~10ms.
+    static func recentPaneContents(
+        paneIds: [String],
+        lines: Int = 300,
+        maxChars: Int = 12_000
+    ) -> [String: String] {
+        guard !paneIds.isEmpty else { return [:] }
+        let env = TerminalLaunch.herdrEnvironment()
+        let explicitSocket = env["HERDR_SOCKET_PATH"]?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        let socketPath: String
+        if let explicitSocket, !explicitSocket.isEmpty {
+            socketPath = explicitSocket
+        } else if let session = env["HERDR_SESSION"]?.trimmingCharacters(in: .whitespacesAndNewlines), !session.isEmpty {
+            return [:]
+        } else {
+            socketPath = "\(home)/.config/herdr/herdr.sock"
+        }
+        guard FileManager.default.fileExists(atPath: socketPath) else { return [:] }
+
+        var results: [String: String] = [:]
+        results.reserveCapacity(paneIds.count)
+        let boundedLines = max(40, min(600, lines))
+        let boundedChars = max(1_000, min(32_000, maxChars))
+
+        for (index, paneId) in paneIds.prefix(64).enumerated() where !paneId.isEmpty {
+            guard let text = readPaneTextViaSocket(
+                socketPath: socketPath,
+                requestID: "tb-qs-\(index)",
+                paneId: paneId,
+                lines: boundedLines
+            ) else { continue }
+            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+            let bounded = trimmed.count > boundedChars ? String(trimmed.suffix(boundedChars)) : trimmed
+            results["herdr:" + paneId] = bounded
+        }
+        return results
+    }
+
+    private static func readPaneTextViaSocket(
+        socketPath: String,
+        requestID: String,
+        paneId: String,
+        lines: Int
+    ) -> String? {
+        let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
+        guard fd >= 0 else { return nil }
+        defer { Darwin.close(fd) }
+
+        var tv = timeval(tv_sec: 1, tv_usec: 200_000)
+        _ = withUnsafePointer(to: &tv) { ptr in
+            Darwin.setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, ptr, socklen_t(MemoryLayout<timeval>.size))
+            Darwin.setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, ptr, socklen_t(MemoryLayout<timeval>.size))
+        }
+
+        var addr = sockaddr_un()
+        addr.sun_family = sa_family_t(AF_UNIX)
+        let maxPathLen = MemoryLayout.size(ofValue: addr.sun_path)
+        let utf8 = Array(socketPath.utf8)
+        guard utf8.count < maxPathLen else { return nil }
+        withUnsafeMutableBytes(of: &addr.sun_path) { raw in
+            raw.initializeMemory(as: UInt8.self, repeating: 0)
+            for (i, byte) in utf8.enumerated() { raw[i] = byte }
+        }
+        let addrLen = socklen_t(MemoryLayout.size(ofValue: addr))
+        let connected = withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                Darwin.connect(fd, sa, addrLen)
+            }
+        }
+        guard connected == 0 else { return nil }
+
+        let payload: [String: Any] = [
+            "id": requestID,
+            "method": "pane.read",
+            "params": [
+                "pane_id": paneId,
+                "source": "recent",
+                "format": "text",
+                "strip_ansi": true,
+                "lines": lines,
+            ],
+        ]
+        guard var encoded = try? JSONSerialization.data(withJSONObject: payload) else { return nil }
+        encoded.append(0x0A)
+
+        let written = encoded.withUnsafeBytes { raw -> Bool in
+            guard let base = raw.baseAddress else { return false }
+            var sent = 0
+            while sent < raw.count {
+                let n = Darwin.write(fd, base.advanced(by: sent), raw.count - sent)
+                if n <= 0 { return false }
+                sent += n
+            }
+            return true
+        }
+        guard written else { return nil }
+
+        var responseData = Data()
+        var chunk = [UInt8](repeating: 0, count: 16_384)
+        let maxResponseBytes = 512 * 1024
+        while responseData.count < maxResponseBytes {
+            let n = Darwin.read(fd, &chunk, chunk.count)
+            if n <= 0 { break }
+            responseData.append(chunk, count: n)
+            if chunk[0..<n].contains(0x0A) { break }
+        }
+        guard let newline = responseData.firstIndex(of: 0x0A) else { return nil }
+        let lineData = responseData.prefix(upTo: newline)
+        guard let root = try? JSONSerialization.jsonObject(with: lineData) as? [String: Any],
+              let result = root["result"] as? [String: Any],
+              let read = result["read"] as? [String: Any],
+              let text = read["text"] as? String else {
+            return nil
+        }
+        return text
     }
 
     /// Listing and attaching resolve the same executable and explicit server

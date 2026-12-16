@@ -144,6 +144,75 @@ final class SessionQuickSearchTests: XCTestCase {
     }
 
     @MainActor
+    func testHoverGuardAndHoverSelectionNeverTriggerAutoScrollAndCorpusUpdatePreservesQuery() {
+        let agents = [
+            makeAgent(id: "herdr:w1:p1", name: "TermBridge 开源与多端发版", workspace: "TermBridge", paneId: "w1:p1"),
+            makeAgent(id: "herdr:w1:p2", name: "X 账号运营与长文", workspace: "X 运营与长文", paneId: "w1:p2"),
+            makeAgent(id: "herdr:w1:p3", name: "CineForge 相机 App", workspace: "TermBridge", paneId: "w1:p3"),
+        ]
+        let state = SessionQuickSearchState()
+        state.armHoverGuard(mouseLocation: NSPoint(x: 500, y: 400))
+        state.reload(agents: agents, herdrContents: [:], hostTitle: "yunfeng 的 Mac mini", resetQuery: true)
+
+        let topAfterOpen = state.scrollToTopToken
+        let selTokenAfterOpen = state.scrollToSelectionToken
+        XCTAssertEqual(state.selectedID, "herdr:w1:p1")
+
+        // Stationary pointer directly under the newly opened panel must NOT hijack selection.
+        XCTAssertFalse(state.shouldAcceptHover(currentMouseLocation: NSPoint(x: 500, y: 400)))
+        XCTAssertFalse(state.shouldAcceptHover(currentMouseLocation: NSPoint(x: 502, y: 401)))
+
+        // Moving pointer unlocks hover, and hover selection must NEVER increment scrollToSelectionToken.
+        XCTAssertTrue(state.shouldAcceptHover(currentMouseLocation: NSPoint(x: 506, y: 400)))
+        state.selectByHover("herdr:w1:p3")
+        XCTAssertEqual(state.selectedID, "herdr:w1:p3")
+        XCTAssertEqual(state.scrollToSelectionToken, selTokenAfterOpen, "Hover must never scroll the list")
+        XCTAssertEqual(state.scrollToTopToken, topAfterOpen)
+
+        // Keyboard navigation DOES bump scrollToSelectionToken.
+        state.moveSelection(by: -1)
+        XCTAssertEqual(state.selectedID, "herdr:w1:p2")
+        XCTAssertEqual(state.scrollToSelectionToken, selTokenAfterOpen + 1)
+
+        // Typing "x.com" before remote corpus arrives starts empty, then live updateCorpus populates matches without wiping query.
+        state.query = "x.com"
+        XCTAssertTrue(state.results.isEmpty)
+        let topBeforeCorpus = state.scrollToTopToken
+
+        state.updateCorpus(
+            agents: agents,
+            herdrContents: [
+                "herdr:w1:p2": "Published thread draft to https://x.com/FDoctor00/status/1234567890",
+                "herdr:w1:p1": "Checked x.com growth ops guide",
+            ],
+            hostTitle: "yunfeng 的 Mac mini"
+        )
+        XCTAssertEqual(state.query, "x.com", "Async corpus update must preserve user query")
+        XCTAssertEqual(state.scrollToTopToken, topBeforeCorpus)
+        XCTAssertEqual(state.results.count, 2)
+        XCTAssertEqual(state.results.first?.primaryField, .herdrContent)
+        XCTAssertTrue(state.results.first?.snippet?.lowercased().contains("x.com") == true)
+    }
+
+    func testDottedDomainAndIPQueriesRankExactMatchesInHerdrContent() {
+        let domainHit = makeAgent(id: "herdr:w2T:p2", name: "X 账号运营与长文", workspace: "X 运营与长文", paneId: "w2T:p2")
+        let unrelated = makeAgent(id: "herdr:w36:p1", name: "常规构建", workspace: "Dev", paneId: "w36:p1")
+        let index = SessionQuickSearchIndex(
+            agents: [unrelated, domainHit],
+            herdrContents: [
+                domainHit.sessionId: "已核对 https://x.com/FDoctor00 推文数据与 192.168.0.144 代理节点",
+                unrelated.sessionId: "Run xcodebuild commit x component complete",
+            ]
+        )
+        let xHits = index.search("x.com")
+        XCTAssertEqual(xHits.first?.id, domainHit.sessionId)
+        XCTAssertTrue(xHits.first?.snippet?.contains("x.com") == true)
+
+        let ipHits = index.search("192.168.0.144")
+        XCTAssertEqual(ipHits.first?.id, domainHit.sessionId)
+    }
+
+    @MainActor
     func testRenderQuickSearchPaletteSnapshots() throws {
         guard let outputDir = ProcessInfo.processInfo.environment["TB_QUICK_SEARCH_RENDER_DIR"],
               !outputDir.isEmpty else {

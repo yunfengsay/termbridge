@@ -81,6 +81,9 @@ enum SessionSearchTokenizer {
                 }
             }
         }
+        for compound in extractDottedCompounds(in: text) {
+            tokens.append(compound)
+        }
         return tokens
     }
 
@@ -123,9 +126,54 @@ enum SessionSearchTokenizer {
                 }
             }
         }
+        for compound in extractDottedCompounds(in: query) {
+            add(compound, weight: 1.55)
+        }
         return orderedTerms.compactMap { term in
             weightsByTerm[term].map { WeightedToken(term: term, weight: $0) }
         }
+    }
+
+    /// Preserves domain names, filenames, and dotted IP/version identifiers (`x.com`,
+    /// `github.com`, `192.168.0.144`, `app.swift`) as high-IDF compound tokens in addition
+    /// to their individual alphanumeric parts.
+    private static func extractDottedCompounds(in text: String) -> [String] {
+        guard text.contains(".") else { return [] }
+        var compounds: [String] = []
+        var buffer = ""
+        var dotCount = 0
+        var prevWasDot = false
+
+        func flush() {
+            defer {
+                buffer.removeAll(keepingCapacity: true)
+                dotCount = 0
+                prevWasDot = false
+            }
+            guard dotCount > 0 else { return }
+            let trimmed = buffer.trimmingCharacters(in: CharacterSet(charactersIn: "."))
+            guard trimmed.contains("."), trimmed.count >= 3, trimmed.count <= 96 else { return }
+            compounds.append(trimmed.lowercased())
+        }
+
+        for scalar in text.unicodeScalars {
+            if scalar == "." {
+                if !buffer.isEmpty && !prevWasDot {
+                    buffer.unicodeScalars.append(scalar)
+                    dotCount += 1
+                    prevWasDot = true
+                } else {
+                    flush()
+                }
+            } else if !isCJKScalar(scalar) && CharacterSet.alphanumerics.contains(scalar) {
+                buffer.unicodeScalars.append(scalar)
+                prevWasDot = false
+            } else {
+                flush()
+            }
+        }
+        flush()
+        return compounds
     }
 
     private static func forEachRun(in text: String, body: (String, Bool) -> Void) {
@@ -485,8 +533,16 @@ final class SessionQuickSearchIndex: @unchecked Sendable {
             let totalScore = bm25Score + bonus + statusTieBreaker(entry.document.agent)
             guard totalScore > 0.01 else { continue }
 
+            let titleContainsAllClauses = clauses.allSatisfy {
+                entry.titleLower.contains($0) || (!entry.rawNameLower.isEmpty && entry.rawNameLower.contains($0))
+            }
+            let herdrContainsAllClauses = !entry.herdrLower.isEmpty && clauses.allSatisfy {
+                entry.herdrLower.contains($0)
+            }
             let primaryField: SessionSearchMatchField
-            if titleSignal > 0 && titleSignal >= max(metaSignal, previewSignal, herdrSignal) * 0.45 {
+            if herdrContainsAllClauses && !titleContainsAllClauses && herdrSignal > 0 {
+                primaryField = .herdrContent
+            } else if titleSignal > 0 && titleSignal >= max(metaSignal, previewSignal, herdrSignal) * 0.45 {
                 primaryField = .title
             } else if metaSignal > 0 && metaSignal >= max(previewSignal, herdrSignal) {
                 primaryField = .workspace
@@ -512,7 +568,13 @@ final class SessionQuickSearchIndex: @unchecked Sendable {
                         return Self.extractSnippet(from: entry.document.herdrContent, clauses: clauses, queryTokens: queryTokens)
                     }
                     return nil
-                case .title, .none:
+                case .title:
+                    if !titleContainsAllClauses, !entry.document.herdrContent.isEmpty,
+                       clauses.contains(where: { entry.herdrLower.contains($0) }) {
+                        return Self.extractSnippet(from: entry.document.herdrContent, clauses: clauses, queryTokens: queryTokens)
+                    }
+                    return nil
+                case .none:
                     return nil
                 }
             }()

@@ -7,14 +7,24 @@ import SwiftUI
 final class SessionQuickSearchState: ObservableObject {
     @Published var query = "" {
         didSet {
-            if query != oldValue { recomputeResults(resetSelection: true) }
+            if query != oldValue {
+                recomputeResults(resetSelection: true)
+                scrollToTopToken &+= 1
+            }
         }
     }
     @Published private(set) var results: [SessionSearchMatch] = []
     @Published var selectedID: String?
     @Published var hostTitle = "本机"
     @Published var focusNonce: Int = 0
+    @Published var isSyncingCorpus = false
+    /// Incremented ONLY when opening the panel or resetting/editing the query so the list snaps cleanly to top.
+    @Published private(set) var scrollToTopToken: Int = 0
+    /// Incremented ONLY on keyboard Up/Down navigation; hover selection must NEVER auto-scroll the list.
+    @Published private(set) var scrollToSelectionToken: Int = 0
     private var index = SessionQuickSearchIndex(agents: [])
+    private var hoverGuardOrigin: NSPoint?
+    private var hoverUnlocked = true
 
     var selectedMatch: SessionSearchMatch? {
         if let selectedID, let hit = results.first(where: { $0.id == selectedID }) {
@@ -23,13 +33,48 @@ final class SessionQuickSearchState: ObservableObject {
         return results.first
     }
 
+    /// Suppresses initial `.onHover` firing when the panel opens directly underneath
+    /// a stationary cursor until the pointer actually moves.
+    func armHoverGuard(mouseLocation: NSPoint) {
+        hoverGuardOrigin = mouseLocation
+        hoverUnlocked = false
+    }
+
+    func shouldAcceptHover(currentMouseLocation: NSPoint) -> Bool {
+        if hoverUnlocked { return true }
+        guard let origin = hoverGuardOrigin else {
+            hoverUnlocked = true
+            return true
+        }
+        let distance = hypot(currentMouseLocation.x - origin.x, currentMouseLocation.y - origin.y)
+        if distance >= 4.0 {
+            hoverUnlocked = true
+            return true
+        }
+        return false
+    }
+
+    func selectByHover(_ id: String) {
+        guard selectedID != id else { return }
+        selectedID = id
+    }
+
     func reload(agents: [AgentRecord], herdrContents: [String: String], hostTitle: String, resetQuery: Bool = false) {
         self.hostTitle = hostTitle
         self.index = SessionQuickSearchIndex(agents: agents, herdrContents: herdrContents)
         if resetQuery {
             query = ""
+            recomputeResults(resetSelection: true)
+            scrollToTopToken &+= 1
+        } else {
+            recomputeResults(resetSelection: false)
         }
-        recomputeResults(resetSelection: resetQuery)
+    }
+
+    func updateCorpus(agents: [AgentRecord], herdrContents: [String: String], hostTitle: String) {
+        self.hostTitle = hostTitle
+        self.index = SessionQuickSearchIndex(agents: agents, herdrContents: herdrContents)
+        recomputeResults(resetSelection: false)
     }
 
     func moveSelection(by delta: Int) {
@@ -38,6 +83,7 @@ final class SessionQuickSearchState: ObservableObject {
         let count = results.count
         let nextIdx = ((currentIdx + delta) % count + count) % count
         selectedID = results[nextIdx].id
+        scrollToSelectionToken &+= 1
     }
 
     private func recomputeResults(resetSelection: Bool) {
@@ -115,12 +161,14 @@ final class SessionQuickSearchPanelController: NSObject, NSWindowDelegate {
         previousKeyWindow = anchorWindow
 
         let snapshot = model.quickSearchCorpus()
+        state.armHoverGuard(mouseLocation: NSEvent.mouseLocation)
         state.reload(
             agents: snapshot.agents,
             herdrContents: snapshot.herdrContents,
             hostTitle: snapshot.hostTitle,
             resetQuery: true
         )
+        model.refreshQuickSearchCorpusAsync()
 
         let panel = ensurePanel()
         let settings = MacTerminalAppearanceSettings.load()
@@ -187,6 +235,14 @@ final class SessionQuickSearchPanelController: NSObject, NSWindowDelegate {
         if isVisible {
             dismiss(restorePreviousWindow: false)
         }
+    }
+
+    func applyUpdatedCorpus(agents: [AgentRecord], herdrContents: [String: String], hostTitle: String) {
+        state.updateCorpus(agents: agents, herdrContents: herdrContents, hostTitle: hostTitle)
+    }
+
+    func setCorpusSyncing(_ syncing: Bool) {
+        state.isSyncingCorpus = syncing
     }
 
     private func confirmSelection(_ match: SessionSearchMatch? = nil) {
@@ -382,9 +438,19 @@ struct SessionQuickSearchPaletteView: View {
         Group {
             if state.results.isEmpty {
                 VStack(spacing: 6) {
-                    Text(state.query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "当前没有活跃会话" : "未找到匹配的对话")
-                        .font(.system(size: 13, weight: .medium))
-                        .foregroundStyle(.secondary)
+                    if state.isSyncingCorpus && !state.query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        HStack(spacing: 8) {
+                            ProgressView()
+                                .controlSize(.small)
+                            Text("正在索引终端内容…")
+                                .font(.system(size: 13, weight: .medium))
+                                .foregroundStyle(.secondary)
+                        }
+                    } else {
+                        Text(state.query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "当前没有活跃会话" : "未找到匹配的对话")
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundStyle(.secondary)
+                    }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
@@ -401,20 +467,28 @@ struct SessionQuickSearchPaletteView: View {
                                 .contentShape(Rectangle())
                                 .onTapGesture { onSelect(match) }
                                 .onHover { hovering in
-                                    if hovering, lastHoverID != match.id {
-                                        lastHoverID = match.id
-                                        state.selectedID = match.id
-                                    }
+                                    guard hovering,
+                                          lastHoverID != match.id,
+                                          state.shouldAcceptHover(currentMouseLocation: NSEvent.mouseLocation)
+                                    else { return }
+                                    lastHoverID = match.id
+                                    state.selectByHover(match.id)
                                 }
                             }
                         }
                         .padding(.horizontal, 8)
                         .padding(.vertical, 6)
                     }
-                    .onChange(of: state.selectedID) { next in
-                        guard let next else { return }
-                        withAnimation(.easeOut(duration: 0.10)) {
-                            proxy.scrollTo(next, anchor: .center)
+                    .onChange(of: state.scrollToTopToken) { _ in
+                        lastHoverID = nil
+                        if let firstID = state.results.first?.id {
+                            proxy.scrollTo(firstID, anchor: .top)
+                        }
+                    }
+                    .onChange(of: state.scrollToSelectionToken) { _ in
+                        guard let next = state.selectedID else { return }
+                        withAnimation(.easeOut(duration: 0.08)) {
+                            proxy.scrollTo(next, anchor: nil)
                         }
                     }
                 }
@@ -444,9 +518,9 @@ struct SessionQuickSearchPaletteView: View {
         let count = state.results.count
         let trimmed = state.query.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.isEmpty {
-            return "\(state.hostTitle) · \(count) 个对话"
+            return state.isSyncingCorpus ? "\(state.hostTitle) · \(count) 个对话 · 索引中…" : "\(state.hostTitle) · \(count) 个对话"
         }
-        return "\(count) 个匹配"
+        return state.isSyncingCorpus ? "\(count) 个匹配 · 索引中…" : "\(count) 个匹配"
     }
 
     private func keyHint(_ key: String, _ label: String) -> some View {
