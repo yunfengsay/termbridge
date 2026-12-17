@@ -1042,7 +1042,7 @@ private struct GlobalAgentHUDTheme {
     }
 
     var skyButtonIdleFill: Color {
-        isDark ? Color(red: 0.21, green: 0.25, blue: 0.32) : Color(red: 0.82, green: 0.90, blue: 0.99)
+        isDark ? Color.white.opacity(0.14) : Color(red: 0.82, green: 0.90, blue: 0.99)
     }
 
     var skyButtonActiveInk: Color {
@@ -1050,7 +1050,7 @@ private struct GlobalAgentHUDTheme {
     }
 
     var skyButtonIdleInk: Color {
-        isDark ? Color(red: 0.68, green: 0.75, blue: 0.86) : Color(red: 0.17, green: 0.31, blue: 0.52)
+        isDark ? Color.white.opacity(0.72) : Color(red: 0.17, green: 0.31, blue: 0.52)
     }
 
     var stopButtonFill: Color {
@@ -2938,13 +2938,18 @@ private struct HUDModelPickerButton: View {
                 return menu
             },
             label: {
-                Text(modelState.selectedOption.shortLabel)
-                    .font(.system(size: metrics.toolbarFontSize, weight: .medium))
-                    .foregroundStyle(theme.primaryInk.opacity(0.86))
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-                    .padding(.horizontal, max(3, round(5 * metrics.scale)))
-                    .padding(.vertical, 3)
+                HStack(spacing: 3) {
+                    Text(modelState.selectedOption.shortLabel)
+                        .font(.system(size: metrics.toolbarFontSize, weight: .medium))
+                        .foregroundStyle(theme.primaryInk.opacity(0.84))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                    Image(systemName: "chevron.up.chevron.down")
+                        .font(.system(size: max(8, round(8.5 * metrics.scale)), weight: .semibold))
+                        .foregroundStyle(theme.primaryInk.opacity(0.45))
+                }
+                .padding(.horizontal, max(4, round(6 * metrics.scale)))
+                .padding(.vertical, 3)
             }
         )
     }
@@ -3018,6 +3023,7 @@ private struct HUDSendStopButton: View {
 
             if !streaming || canSend {
                 Button {
+                    guard canSend else { return }
                     onSend()
                 } label: {
                     ZStack {
@@ -3030,7 +3036,7 @@ private struct HUDSendStopButton: View {
                     }
                 }
                 .buttonStyle(.plain)
-                .disabled(!canSend)
+                .allowsHitTesting(canSend)
                 .help(streaming ? "加入排队（Enter 排队 · ⌘Enter 立即插队）" : "发送（Return）")
             }
         }
@@ -4532,6 +4538,7 @@ struct GlobalAgentHeaderToggleButton: View {
     let action: () -> Void
 
     @Environment(\.colorScheme) private var colorScheme
+    @State private var isHovered = false
 
     private var isActive: Bool {
         modeState.mode == .globalChat
@@ -4551,22 +4558,28 @@ struct GlobalAgentHeaderToggleButton: View {
         Button(action: action) {
             ZStack(alignment: .topTrailing) {
                 Image(systemName: "sparkles")
-                    .font(.system(size: 13.5))
-                    .foregroundStyle(isActive ? accent : Color.primary)
-                    .frame(width: 22, height: 22)
+                    .font(.system(size: 13, weight: .regular))
+                    .foregroundStyle(isActive ? accent : (isHovered ? Color.primary : Color.primary.opacity(0.76)))
+                    .frame(width: 26, height: 26)
                     .background(
-                        RoundedRectangle(cornerRadius: 5, style: .continuous)
-                            .fill(isActive ? accent.opacity(0.16) : Color.clear)
+                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                            .fill(
+                                isActive
+                                    ? accent.opacity(0.16)
+                                    : Color.primary.opacity(isHovered ? (colorScheme == .dark ? 0.12 : 0.07) : 0)
+                            )
                     )
+                    .contentShape(Rectangle())
                 if showDot {
                     Circle()
                         .fill(drawerSignal.hasUnreadReply ? accent : Color.green)
                         .frame(width: 5, height: 5)
-                        .offset(x: -2, y: 2)
+                        .offset(x: -4, y: 5)
                 }
             }
         }
-        .buttonStyle(.borderless)
+        .buttonStyle(.plain)
+        .onHover { isHovered = $0 }
         .help(tooltip)
         .accessibilityLabel("全局 Agent 对话")
     }
@@ -4909,7 +4922,7 @@ struct GlobalAgentPopoverComposerBar: View {
         let newlineCount = draftState.text.filter { $0 == "\n" }.count
         let approxWrapped = max(1, Int(ceil(Double(max(1, draftState.text.count)) / 27.0)))
         let lines = min(5, max(1, max(newlineCount + 1, approxWrapped)))
-        return max(34, CGFloat(lines) * lineHeight + 10)
+        return max(24, CGFloat(lines) * lineHeight + 5)
     }
 
     private var placeholderText: String {
@@ -4923,13 +4936,21 @@ struct GlobalAgentPopoverComposerBar: View {
     }
 
     var body: some View {
-        let shape = RoundedRectangle(cornerRadius: 11, style: .continuous)
+        let shape = RoundedRectangle(cornerRadius: 14, style: .continuous)
+        let isDark = colorScheme == .dark
+        let rimGradient = LinearGradient(
+            colors: isDark
+                ? [Color.white.opacity(0.28), Color.white.opacity(0.10)]
+                : [Color.white.opacity(0.92), Color.black.opacity(0.08)],
+            startPoint: .top,
+            endPoint: .bottom
+        )
         VStack(alignment: .leading, spacing: 0) {
             HUDQueueStrip(
                 queueState: runtime.queueState,
                 theme: theme,
                 metrics: compactMetrics,
-                topCornerRadius: 11,
+                topCornerRadius: 14,
                 onSteerItem: onSteerQueuedItem,
                 onEditItem: onEditQueuedItem,
                 onRemoveItem: { _ = runtime.removeQueuedItem(id: $0) },
@@ -4950,9 +4971,9 @@ struct GlobalAgentPopoverComposerBar: View {
                 focusNonce: draftState.focusNonce,
                 fontSize: 13,
                 placeholder: placeholderText,
-                placeholderColor: colorScheme == .dark ? .secondaryLabelColor : theme.placeholderNSColor,
+                placeholderColor: isDark ? .secondaryLabelColor : theme.placeholderNSColor,
                 activateAppOnInteraction: true,
-                textContainerTopInset: 3,
+                textContainerTopInset: 2,
                 lineFragmentPadding: 2,
                 onSend: onSend,
                 onSteerSend: onSteerSend,
@@ -4967,7 +4988,7 @@ struct GlobalAgentPopoverComposerBar: View {
                 }
             )
             .frame(height: composerHeight)
-            .padding(.horizontal, 10)
+            .padding(.horizontal, 11)
             .padding(.top, draftState.attachments.isEmpty ? 7 : 3)
 
             HStack(alignment: .center, spacing: 6) {
@@ -4990,17 +5011,33 @@ struct GlobalAgentPopoverComposerBar: View {
                     onSend: onSend
                 )
             }
-            .padding(.horizontal, 8)
+            .padding(.horizontal, 9)
             .padding(.top, 2)
             .padding(.bottom, 7)
         }
-        .background(
-            shape.fill(Color.primary.opacity(colorScheme == .dark ? 0.065 : 0.045))
-        )
+        .background {
+            if isDark {
+                shape
+                    .fill(Color(red: 0.16, green: 0.175, blue: 0.21).opacity(0.68))
+            } else if #available(macOS 26.0, *) {
+                shape
+                    .fill(Color.white.opacity(0.76))
+                    .glassEffect(.regular, in: shape)
+            } else {
+                shape.fill(Color.white.opacity(0.78))
+            }
+        }
         .overlay(
-            shape.strokeBorder(Color.primary.opacity(colorScheme == .dark ? 0.11 : 0.085), lineWidth: 0.75)
+            shape.strokeBorder(rimGradient, lineWidth: isDark ? 0.75 : 0.5)
+        )
+        .shadow(
+            color: Color.black.opacity(isDark ? 0.18 : 0.06),
+            radius: isDark ? 6 : 6,
+            x: 0,
+            y: 2
         )
         .padding(.horizontal, 10)
-        .padding(.vertical, 8)
+        .padding(.top, 2)
+        .padding(.bottom, 10)
     }
 }

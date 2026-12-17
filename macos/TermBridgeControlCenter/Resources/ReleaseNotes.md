@@ -1,3 +1,16 @@
+## TermBridge 0.3.72
+
+- **macOS 首次打开独立窗口全面升级 Liquid Glass 液态玻璃材质**：
+  - 独立窗口启用透明隐藏标题栏（`.hiddenTitleBar` + `.fullSizeContentView`），单行顶栏与交通灯严格水平中轴对齐，去除平灰标题栏与重复 `"TermBridge"` 标题，全高铺满并与菜单栏面板保持一致的悬浮输入栏圆角嵌套。
+  - Host 切换胶囊支持 macOS 26 `.glassEffect` 与右侧平滑渐隐，列表行悬停复制按钮合入右侧状态槽（消除右侧留白），暗色模式优化 `工作中`/`待确认` 语义亮度、悬浮输入栏高光描边与发送按钮对比度。
+- **百炼实时语音支持 `qwen3.8-omni-flash-realtime` 业务空间低价端点**：
+  - 支持配置 `TB_VOICE_OMNI_WORKSPACE_ID` / `DASHSCOPE_WORKSPACE_ID` 自动接入绑定空间的 `qwen3.8-omni-flash-realtime`（北京单价较 3.5 Flash 降低 2.2x～8.9x），本地账本计费估算同步更新。
+- **Global 全局对话新增可选「本机 Agy（本地 Agent）」引擎**：
+  - Host 新增 `localAgyRunner`，支持客户端显式选择 `backend=local_agy`（及可选 `localModel`）直接调用本机 `agy` CLI 流式回复与多轮会话续接；默认仍保持云端 Brain，绝不静默回退，本机 Agy 断开或不可用时直接显式报错。
+- **iOS Global 语音通话界面重构 & 远程桌面点击/横屏修复**：
+  - 语音通话页移除 `"准备就绪"`、顶部标题与按钮胶囊/圆框，模型切换迁入设置，改为 ChatGPT 风格底部单行无边框圆形切换按钮，升级字幕排版与柔滑上下渐隐，并重写 Metal 光球 Shader 彻底去除外围两圈硬边框。
+  - 修复 iOS `WKWebView` 中 `pointerdown` 先于 `touchstart` 触发导致远程桌面吞掉所有单指点击/拖动的根因，并新增一键横屏/竖屏切换（支持在系统竖屏锁定时强制横屏）与全屏可折叠浮动工具栏。
+
 ## TermBridge 0.3.71
 
 - **Global 派发任务全面升级为真实交互式 Herdr 会话（并构建面向 Rex.app 的统一宿主路由层）**：

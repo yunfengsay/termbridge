@@ -18,9 +18,15 @@ struct TermBridgeControlCenterApp: App {
 
     var body: some Scene {
         WindowGroup("TermBridge", id: "sessions") {
-            ControlCenterView(model: model)
-                .background(WindowOpenerBridge(model: model))
+            ControlCenterView(
+                model: model,
+                usesTranslucentBackdrop: true,
+                isStandaloneWindow: true
+            )
+            .background(WindowOpenerBridge(model: model))
+            .background(MacGlassWindowConfigurator())
         }
+        .windowStyle(.hiddenTitleBar)
         .windowResizability(.contentSize)
         .commands {
             NewSessionCommands(model: model)
@@ -107,5 +113,39 @@ private struct WindowOpenerBridge: View {
             .onAppear {
                 model.openSwiftUIWindow = { id in openWindow(id: id) }
             }
+    }
+}
+
+/// Configures the standalone Control Center window as a true transparent-titlebar
+/// Liquid Glass macOS surface (no opaque titlebar, no duplicate chrome, draggable background).
+struct MacGlassWindowConfigurator: NSViewRepresentable {
+    func makeNSView(context: Context) -> NSView {
+        let view = NSView()
+        DispatchQueue.main.async { [weak view] in
+            if let window = view?.window {
+                Self.configure(window)
+            }
+        }
+        return view
+    }
+
+    func updateNSView(_ nsView: NSView, context: Context) {
+        if let window = nsView.window {
+            Self.configure(window)
+        }
+    }
+
+    @MainActor
+    static func configure(_ window: NSWindow) {
+        if !window.styleMask.contains(.fullSizeContentView) {
+            window.styleMask.insert(.fullSizeContentView)
+        }
+        window.titleVisibility = .hidden
+        window.titlebarAppearsTransparent = true
+        window.titlebarSeparatorStyle = .none
+        window.isOpaque = false
+        window.backgroundColor = .clear
+        window.isMovableByWindowBackground = true
+        window.standardWindowButton(.zoomButton)?.isEnabled = false
     }
 }

@@ -237,6 +237,42 @@ final class ViewLayoutTests: XCTestCase {
         try captureRealMenuBarPanel(appearance: .aqua, to: directory.appendingPathComponent("live-real-menubar-panel-light.png"))
         try captureRealMenuBarPanel(appearance: .darkAqua, to: directory.appendingPathComponent("live-real-menubar-panel-dark.png"))
 
+        func captureRealStandaloneWindow(appearance: NSAppearance.Name, to url: URL) throws {
+            let window = NSWindow(
+                contentRect: NSRect(x: 195, y: 180, width: popoverSize.width, height: popoverSize.height),
+                styleMask: [.titled, .closable, .miniaturizable, .fullSizeContentView],
+                backing: .buffered,
+                defer: false
+            )
+            MacGlassWindowConfigurator.configure(window)
+            window.appearance = NSAppearance(named: appearance)
+            let hosting = NSHostingView(
+                rootView: ControlCenterView(
+                    model: model,
+                    initialMode: .sessions,
+                    usesTranslucentBackdrop: true,
+                    isStandaloneWindow: true
+                )
+            )
+            hosting.frame = NSRect(origin: .zero, size: popoverSize)
+            hosting.appearance = window.appearance
+            window.contentView = hosting
+            window.orderFrontRegardless()
+            hosting.layoutSubtreeIfNeeded()
+            RunLoop.current.run(until: Date().addingTimeInterval(0.45))
+
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
+            proc.arguments = ["-x", "-o", "-l", "\(window.windowNumber)", url.path]
+            try proc.run()
+            proc.waitUntilExit()
+            window.orderOut(nil)
+            XCTAssertEqual(proc.terminationStatus, 0, "screencapture failed for \(url.lastPathComponent)")
+        }
+
+        try captureRealStandaloneWindow(appearance: .aqua, to: directory.appendingPathComponent("live-standalone-window-light.png"))
+        try captureRealStandaloneWindow(appearance: .darkAqua, to: directory.appendingPathComponent("live-standalone-window-dark.png"))
+
         _ = model.submitGlobalAgentPrompt("帮我看下主程里几个 Agent 现在分别在干嘛？")
         model.globalAgent.debugCompleteActiveTurn(replyText: "当前 **主程** 工作区有 2 个核心会话：\n- `w2N:p1`（架构师，运行中）：正在完善快捷键新建标签逻辑\n- `w2N:p2`（codex 性能，运行中）：Metal 帧率剖析\n\n另外 `termbridge` (`w2N:p5`) 正在收敛菜单栏底部状态栏。")
         try captureOnScreen(ControlCenterView(model: model, initialMode: .globalChat, usesTranslucentBackdrop: true), size: popoverSize, appearance: .aqua, to: directory.appendingPathComponent("live-popover-chat-light.png"))

@@ -23,18 +23,21 @@ struct ControlCenterView: View {
     @StateObject private var previewModeState: ControlCenterModeState
     private let usesPreviewModeState: Bool
     let usesTranslucentBackdrop: Bool
+    let isStandaloneWindow: Bool
     let onClosePopover: (() -> Void)?
 
     init(
         model: ControlCenterModel,
         initialMode: ControlCenterMode? = nil,
-        usesTranslucentBackdrop: Bool = false,
+        usesTranslucentBackdrop: Bool = true,
+        isStandaloneWindow: Bool = false,
         onClosePopover: (() -> Void)? = nil
     ) {
         self.model = model
         self.usesPreviewModeState = (initialMode != nil)
         _previewModeState = StateObject(wrappedValue: ControlCenterModeState(initialMode: initialMode ?? .sessions))
         self.usesTranslucentBackdrop = usesTranslucentBackdrop
+        self.isStandaloneWindow = isStandaloneWindow
         self.onClosePopover = onClosePopover
     }
 
@@ -53,6 +56,7 @@ struct ControlCenterView: View {
             ControlCenterHeaderView(
                 model: model,
                 modeState: activeModeState,
+                isStandaloneWindow: isStandaloneWindow,
                 onSetMode: setMode,
                 onClosePopover: onClosePopover
             )
@@ -81,8 +85,6 @@ struct ControlCenterView: View {
                 }
             )
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-
-            Divider().opacity(0.6)
 
             GlobalAgentPopoverComposerBar(
                 model: model,
@@ -123,32 +125,64 @@ struct ControlCenterView: View {
                 }
             )
         }
-        .frame(width: 410, height: 560)
+        .frame(width: 410)
+        .frame(minHeight: 560, idealHeight: 560, maxHeight: .infinity)
+        .ignoresSafeArea(.container, edges: isStandaloneWindow ? .top : [])
         .background {
             if usesTranslucentBackdrop {
-                // Keep state = .active vibrancy plus a luminous frosted veil so Light Mode never
-                // turns murky gray over dark terminals/IDEs or when the panel is unfocused.
-                ZStack {
-                    MacVibrancyBackdrop(material: .popover, blendingMode: .behindWindow)
-                    if colorScheme == .dark {
-                        Color(red: 0.11, green: 0.12, blue: 0.14).opacity(0.42)
-                    } else {
-                        Color(red: 0.97, green: 0.98, blue: 0.995).opacity(0.78)
-                    }
-                }
-                .ignoresSafeArea()
+                ControlCenterGlassBackdrop(isDark: colorScheme == .dark)
+                    .ignoresSafeArea()
             } else {
                 Color(nsColor: .windowBackgroundColor)
             }
         }
         .overlay {
-            if usesTranslucentBackdrop {
+            if usesTranslucentBackdrop && !isStandaloneWindow {
                 RoundedRectangle(cornerRadius: MacMenuBarController.panelCornerRadius, style: .continuous)
                     .strokeBorder(
-                        colorScheme == .dark ? Color.white.opacity(0.14) : Color.black.opacity(0.11),
+                        LinearGradient(
+                            colors: colorScheme == .dark
+                                ? [Color.white.opacity(0.20), Color.white.opacity(0.06)]
+                                : [Color.white.opacity(0.92), Color.black.opacity(0.10)],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        ),
                         lineWidth: 0.5
                     )
                     .allowsHitTesting(false)
+            }
+        }
+    }
+}
+
+/// Luminous Liquid Glass backdrop shared by the standalone Control Center window and menu bar popover.
+private struct ControlCenterGlassBackdrop: View {
+    let isDark: Bool
+
+    var body: some View {
+        ZStack {
+            MacVibrancyBackdrop(
+                material: isDark ? .hudWindow : .popover,
+                blendingMode: .behindWindow
+            )
+            if isDark {
+                LinearGradient(
+                    colors: [
+                        Color(red: 0.08, green: 0.09, blue: 0.115).opacity(0.52),
+                        Color(red: 0.05, green: 0.06, blue: 0.085).opacity(0.62),
+                    ],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+            } else {
+                LinearGradient(
+                    colors: [
+                        Color.white.opacity(0.64),
+                        Color(red: 0.96, green: 0.975, blue: 0.995).opacity(0.54),
+                    ],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
             }
         }
     }
@@ -232,10 +266,12 @@ private final class ControlCenterModePageContainer: NSView {
 private struct ControlCenterHeaderView: View {
     let model: ControlCenterModel
     let modeState: ControlCenterModeState
+    let isStandaloneWindow: Bool
     let onSetMode: (ControlCenterMode) -> Void
     let onClosePopover: (() -> Void)?
 
     @State private var showTopology = false
+    @State private var showMoreMenu = false
     @AppStorage(SessionWindowMode.defaultsKey) private var windowMode = SessionWindowMode.standalone.rawValue
     @AppStorage(GlobalAgentLaunchMode.defaultsKey) private var globalLaunchModeRaw = GlobalAgentLaunchMode.floating.rawValue
 
@@ -246,78 +282,102 @@ private struct ControlCenterHeaderView: View {
     var body: some View {
         HStack(alignment: .center, spacing: 6) {
             Text("TermBridge")
-                .font(.system(size: 17, weight: .semibold))
+                .font(.system(size: isStandaloneWindow ? 14.5 : 16, weight: .semibold))
+                .foregroundStyle(.primary.opacity(0.92))
                 .lineLimit(1)
                 .fixedSize()
             Spacer(minLength: 4)
-            HStack(spacing: 4) {
+            HStack(spacing: 2) {
                 GlobalAgentHeaderToggleButton(
                     drawerSignal: model.globalAgent.drawerSignal,
                     modeState: modeState,
                     launchMode: globalLaunchMode,
                     action: handleGlobalAgentToolbarTap
                 )
-                Button { showTopology.toggle() } label: {
-                    Image(systemName: "point.3.connected.trianglepath.dotted")
-                        .font(.system(size: 13.5))
-                        .frame(width: 22, height: 22)
-                }
-                .buttonStyle(.borderless).help("连接拓扑").accessibilityLabel("连接拓扑")
-                .popover(isPresented: $showTopology) { ConnectionTopologyView(model: model).padding(20).frame(width: 600) }
-                Button(action: model.openDesktop) {
-                    Image(systemName: "desktopcomputer")
-                        .font(.system(size: 13.5))
-                        .frame(width: 22, height: 22)
-                }.buttonStyle(.borderless).help("打开当前 Host 的远程桌面")
-                    .accessibilityLabel("远程桌面")
-                Button(action: model.openProxyBrowser) {
-                    Image(systemName: "safari")
-                        .font(.system(size: 13.5))
-                        .frame(width: 22, height: 22)
-                }.buttonStyle(.borderless).help("打开当前 Host 的代理浏览器（⌘⇧B）")
-                    .accessibilityLabel("代理浏览器")
-                Button(action: newSession) {
-                    Image(systemName: "plus.bubble")
-                        .font(.system(size: 13.5))
-                        .frame(width: 22, height: 22)
-                }
-                .buttonStyle(.borderless)
-                .help("在当前 Host 新建 Agent 会话（⌘N）")
-                .accessibilityLabel("新建对话")
+                HeaderGlassIconButton(
+                    systemName: "display",
+                    help: "打开当前 Host 的远程桌面",
+                    accessibilityLabel: "远程桌面",
+                    action: model.openDesktop
+                )
+                HeaderGlassIconButton(
+                    systemName: "safari",
+                    help: "打开当前 Host 的代理浏览器（⌘⇧B）",
+                    accessibilityLabel: "代理浏览器",
+                    action: model.openProxyBrowser
+                )
+                HeaderGlassIconButton(
+                    systemName: "plus.bubble",
+                    help: "在当前 Host 新建 Agent 会话（⌘N）",
+                    accessibilityLabel: "新建对话",
+                    action: newSession
+                )
                 Rectangle()
-                    .fill(Color.primary.opacity(0.14))
-                    .frame(width: 1, height: 13)
-                    .padding(.horizontal, 2)
-                Button {
+                    .fill(Color.primary.opacity(0.12))
+                    .frame(width: 1, height: 12)
+                    .padding(.horizontal, 3)
+                HeaderGlassIconButton(
+                    systemName: windowMode == SessionWindowMode.navigator.rawValue ? "sidebar.left" : "macwindow",
+                    help: windowMode == SessionWindowMode.navigator.rawValue ? "打开会话导航窗口" : "打开独立会话窗口",
+                    accessibilityLabel: "会话窗口"
+                ) {
                     if windowMode == SessionWindowMode.navigator.rawValue { model.showSessionNavigator() }
                     else { model.openAppWindow("sessions") }
                     onClosePopover?()
-                } label: {
-                    Image(systemName: windowMode == SessionWindowMode.navigator.rawValue ? "sidebar.left" : "macwindow")
-                        .font(.system(size: 13.5))
-                        .frame(width: 22, height: 22)
                 }
-                .buttonStyle(.borderless)
-                .help(windowMode == SessionWindowMode.navigator.rawValue ? "打开会话导航窗口" : "Open Sessions window")
-                Button {
+                HeaderGlassIconButton(
+                    systemName: "gearshape",
+                    help: "连接设置",
+                    accessibilityLabel: "连接设置"
+                ) {
                     model.openAppWindow("connection-settings")
                     onClosePopover?()
-                } label: {
-                    Image(systemName: "gearshape")
-                        .font(.system(size: 13.5))
-                        .frame(width: 22, height: 22)
-                }.buttonStyle(.borderless).help("连接设置")
-                Button(action: model.refresh) {
-                    Image(systemName: "arrow.clockwise")
-                        .font(.system(size: 13.5))
-                        .frame(width: 22, height: 22)
                 }
-                .buttonStyle(.borderless)
-                .help("Refresh")
+                HeaderGlassIconButton(
+                    systemName: "ellipsis",
+                    help: "更多操作（连接拓扑 / 刷新）",
+                    accessibilityLabel: "更多操作"
+                ) {
+                    showMoreMenu.toggle()
+                }
+                .popover(isPresented: $showMoreMenu, arrowEdge: .bottom) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Button {
+                            showMoreMenu = false
+                            DispatchQueue.main.async { showTopology = true }
+                        } label: {
+                            Label("连接拓扑", systemImage: "point.3.connected.trianglepath.dotted")
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 6)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        Button {
+                            showMoreMenu = false
+                            model.refresh()
+                        } label: {
+                            Label("刷新会话列表", systemImage: "arrow.clockwise")
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 6)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    .font(.system(size: 12.5))
+                    .padding(6)
+                    .frame(width: 156)
+                }
+                .popover(isPresented: $showTopology, arrowEdge: .bottom) {
+                    ConnectionTopologyView(model: model).padding(20).frame(width: 600)
+                }
             }
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 12)
+        .padding(.leading, isStandaloneWindow ? 76 : 14)
+        .padding(.trailing, 12)
+        .padding(.top, isStandaloneWindow ? 4 : 12)
+        .padding(.bottom, isStandaloneWindow ? 6 : 8)
     }
 
     private func handleGlobalAgentToolbarTap() {
@@ -338,6 +398,33 @@ private struct ControlCenterHeaderView: View {
         model.prepareNewSession()
         model.openAppWindow("new-session")
         onClosePopover?()
+    }
+}
+
+private struct HeaderGlassIconButton: View {
+    let systemName: String
+    let help: String
+    let accessibilityLabel: String
+    let action: () -> Void
+    @State private var isHovered = false
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: systemName)
+                .font(.system(size: 13, weight: .regular))
+                .foregroundStyle(isHovered ? Color.primary : Color.primary.opacity(0.76))
+                .frame(width: 26, height: 26)
+                .background(
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .fill(Color.primary.opacity(isHovered ? (colorScheme == .dark ? 0.12 : 0.07) : 0))
+                )
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { isHovered = $0 }
+        .help(help)
+        .accessibilityLabel(accessibilityLabel)
     }
 }
 
@@ -438,10 +525,15 @@ private struct ControlCenterSessionsPage: View {
         model.agents.filter(\.needsAttention).count
     }
 
+    @Environment(\.colorScheme) private var colorScheme
+
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             hostTabs
-            Divider()
+            Rectangle()
+                .fill(Color.primary.opacity(colorScheme == .dark ? 0.08 : 0.06))
+                .frame(height: 0.5)
+                .padding(.horizontal, 14)
             content
         }
     }
@@ -449,21 +541,36 @@ private struct ControlCenterSessionsPage: View {
     private var hostTabs: some View {
         HStack(spacing: 4) {
             ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 6) {
-                    hostTab("本机", id: nil, detail: "这台 Mac 的会话")
+                HStack(spacing: 4) {
+                    HostTabCapsule(
+                        name: "本机",
+                        selected: model.activeProfileID == nil,
+                        detail: "这台 Mac 的会话"
+                    ) { model.selectProfile(nil) }
                     ForEach(model.profiles) { profile in
                         let idPart = profile.hostID.isEmpty ? "自动发现" : profile.hostID
-                        hostTab(
-                            MacConnectionCatalog.tabTitle(profile, in: model.profiles),
-                            id: profile.id,
+                        HostTabCapsule(
+                            name: MacConnectionCatalog.tabTitle(profile, in: model.profiles),
+                            selected: model.activeProfileID == profile.id,
                             detail: "\(profile.originLabel) · \(profile.routeSummary) · \(idPart)"
-                        )
+                        ) { model.selectProfile(profile.id) }
                     }
                 }
                 .padding(.leading, 14)
-                .padding(.trailing, 4)
-                .padding(.vertical, 9)
+                .padding(.trailing, 28)
+                .padding(.vertical, 7)
             }
+            .mask(
+                HStack(spacing: 0) {
+                    Color.black
+                    LinearGradient(
+                        colors: [.black, .clear],
+                        startPoint: .leading,
+                        endPoint: .trailing
+                    )
+                    .frame(width: 28)
+                }
+            )
             Button {
                 activeOnly.toggle()
             } label: {
@@ -472,6 +579,10 @@ private struct ControlCenterSessionsPage: View {
                         .font(.system(size: 12, weight: .medium))
                         .foregroundStyle(activeOnly ? Color.accentColor : Color.primary.opacity(0.68))
                         .frame(width: 26, height: 26)
+                        .background(
+                            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                .fill(activeOnly ? Color.accentColor.opacity(colorScheme == .dark ? 0.20 : 0.12) : Color.clear)
+                        )
                         .contentShape(Rectangle())
                     if !activeOnly && activeCount > 0 {
                         Circle()
@@ -484,29 +595,16 @@ private struct ControlCenterSessionsPage: View {
             .buttonStyle(.plain)
             .help(activeOnly ? "显示全部会话" : "仅看工作中或待处理会话")
             .accessibilityLabel(activeOnly ? "显示全部会话" : "仅看活跃会话")
-            Button {
+            HeaderGlassIconButton(
+                systemName: "plus",
+                help: "添加连接源",
+                accessibilityLabel: "添加连接源"
+            ) {
                 model.openAppWindow("connection-settings")
                 onClosePopover?()
-            } label: {
-                Image(systemName: "plus")
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(Color.primary.opacity(0.72))
-                    .frame(width: 26, height: 26)
-                    .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
-            .help("添加连接源")
             .padding(.trailing, 10)
         }
-    }
-
-    private func hostTab(_ name: String, id: UUID?, detail: String) -> some View {
-        Button { model.selectProfile(id) } label: {
-            Text(name).font(.system(size: 12, weight: model.activeProfileID == id ? .semibold : .regular))
-                .lineLimit(1).padding(.horizontal, 12).padding(.vertical, 7)
-                .background(model.activeProfileID == id ? Color.accentColor.opacity(0.15) : Color.secondary.opacity(0.07))
-                .clipShape(Capsule())
-        }.buttonStyle(.plain).help(detail).accessibilityAddTraits(model.activeProfileID == id ? .isSelected : [])
     }
 
     @ViewBuilder
@@ -538,13 +636,32 @@ private struct ControlCenterSessionsPage: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         case .ready:
             ScrollView {
-                LazyVStack(spacing: 0) {
-                    ForEach(visibleAgents) { agent in
+                LazyVStack(spacing: 1) {
+                    ForEach(Array(visibleAgents.enumerated()), id: \.element.id) { index, agent in
                         AgentRow(agent: agent, open: { model.open(agent) }, copy: { model.copySessionId(agent) })
-                        Divider().padding(.leading, 44)
+                        if index + 1 < visibleAgents.count {
+                            Rectangle()
+                                .fill(Color.primary.opacity(colorScheme == .dark ? 0.06 : 0.045))
+                                .frame(height: 0.5)
+                                .padding(.leading, 34)
+                                .padding(.trailing, 16)
+                        }
                     }
                 }
+                .padding(.top, 4)
+                .padding(.bottom, 16)
             }
+            .mask(
+                VStack(spacing: 0) {
+                    Color.black
+                    LinearGradient(
+                        colors: [.black, .clear],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                    .frame(height: 20)
+                }
+            )
         }
     }
 
@@ -613,31 +730,118 @@ private struct ControlCenterSessionsPage: View {
     }
 }
 
+private struct HostTabCapsule: View {
+    let name: String
+    let selected: Bool
+    let detail: String
+    let action: () -> Void
+    @State private var isHovered = false
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        Button(action: action) {
+            Text(name)
+                .font(.system(size: 12, weight: selected ? .semibold : .medium))
+                .foregroundStyle(
+                    selected
+                        ? Color.primary
+                        : Color.primary.opacity(isHovered ? 0.85 : 0.62)
+                )
+                .lineLimit(1)
+                .padding(.horizontal, 11)
+                .padding(.vertical, 5.5)
+                .background { pillBackground }
+                .clipShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .onHover { isHovered = $0 }
+        .help(detail)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+
+    @ViewBuilder
+    private var pillBackground: some View {
+        let isDark = colorScheme == .dark
+        if selected {
+            if #available(macOS 26.0, *) {
+                Capsule()
+                    .fill(isDark ? Color.white.opacity(0.14) : Color.white.opacity(0.84))
+                    .glassEffect(.regular.interactive(), in: Capsule())
+                    .overlay(
+                        Capsule().strokeBorder(
+                            isDark ? Color.white.opacity(0.18) : Color.black.opacity(0.07),
+                            lineWidth: 0.5
+                        )
+                    )
+                    .shadow(color: Color.black.opacity(isDark ? 0.22 : 0.06), radius: 3, x: 0, y: 1)
+            } else {
+                Capsule()
+                    .fill(isDark ? Color.white.opacity(0.16) : Color.white.opacity(0.88))
+                    .overlay(
+                        Capsule().strokeBorder(
+                            isDark ? Color.white.opacity(0.16) : Color.black.opacity(0.08),
+                            lineWidth: 0.5
+                        )
+                    )
+                    .shadow(color: Color.black.opacity(isDark ? 0.20 : 0.06), radius: 3, x: 0, y: 1)
+            }
+        } else if isHovered {
+            Capsule().fill(Color.primary.opacity(isDark ? 0.09 : 0.055))
+        } else {
+            Color.clear
+        }
+    }
+}
+
 private struct AgentRow: View {
     let agent: AgentRecord
     let open: () -> Void
     let copy: () -> Void
+    @State private var isHovered = false
+    @Environment(\.colorScheme) private var colorScheme
 
     private var primaryTitle: String {
         agent.blockedActionTitle ?? agent.displayName
     }
 
-    private var statusTagText: String {
-        agent.blockedKindLabel ?? agent.status.uppercased()
+    private var activeStatusLabel: String? {
+        if let blocked = agent.blockedKindLabel, !blocked.isEmpty {
+            return blocked
+        }
+        if agent.needsAttention {
+            return "待确认"
+        }
+        if agent.isWorking {
+            return "工作中"
+        }
+        return nil
     }
 
     private var secondarySummary: String {
+        let raw: String
         if agent.blockedActionTitle != nil {
             let liveContext = agent.preview?.trimmingCharacters(in: .whitespacesAndNewlines)
             if let liveContext, !liveContext.isEmpty, liveContext != agent.blockedActionTitle {
-                return "\(agent.displayName) · \(liveContext)"
+                raw = "\(agent.displayName) · \(liveContext)"
+            } else if let path = agent.compactPath {
+                raw = "\(agent.displayName) · \(path)"
+            } else {
+                raw = agent.displayName
             }
-            if let path = agent.compactPath {
-                return "\(agent.displayName) · \(path)"
-            }
-            return agent.displayName
+        } else {
+            raw = agent.summary
         }
-        return agent.summary
+        return Self.cleanPreview(raw)
+    }
+
+    private static func cleanPreview(_ text: String) -> String {
+        var result = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        for prefix in ["▸ ", "↳ ", "• ", "● "] {
+            if result.hasPrefix(prefix) {
+                result = String(result.dropFirst(prefix.count)).trimmingCharacters(in: .whitespaces)
+            }
+        }
+        return result
     }
 
     private var agentRuntimeTag: String? {
@@ -649,84 +853,113 @@ private struct AgentRow: View {
     }
 
     var body: some View {
-        HStack(alignment: .top, spacing: 11) {
-            Button(action: open) {
-                HStack(alignment: .top, spacing: 11) {
-                    Circle()
-                        .fill(statusDotColor)
-                        .frame(width: 8, height: 8)
-                        .padding(.top, 7)
-                    VStack(alignment: .leading, spacing: 4) {
-                        HStack(spacing: 6) {
-                            Text(primaryTitle)
-                                .font(.system(size: 13, weight: .semibold))
-                                .lineLimit(1)
-                            if let runtime = agentRuntimeTag {
-                                Text(runtime)
-                                    .font(.system(size: 10, weight: .medium, design: .monospaced))
-                                    .foregroundStyle(.secondary)
-                                    .fixedSize()
-                            }
-                            Text(statusTagText)
-                                .font(.system(size: 9, weight: .bold, design: .monospaced))
-                                .foregroundStyle(statusTextColor)
+        Button(action: open) {
+            HStack(alignment: .top, spacing: 10) {
+                Circle()
+                    .fill(statusDotColor)
+                    .frame(width: 7, height: 7)
+                    .padding(.top, 5.5)
+                VStack(alignment: .leading, spacing: 3.5) {
+                    HStack(alignment: .firstTextBaseline, spacing: 6) {
+                        Text(primaryTitle)
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(.primary.opacity(0.94))
+                            .lineLimit(1)
+                        if let runtime = agentRuntimeTag {
+                            Text(runtime)
+                                .font(.system(size: 10.5, weight: .regular, design: .monospaced))
+                                .foregroundStyle(.secondary.opacity(0.68))
                                 .fixedSize()
-                            Spacer(minLength: 4)
-                            if let pct = agent.clampedProgress {
-                                Text("\(pct)%")
-                                    .font(.system(size: 10, weight: .medium, design: .monospaced))
-                                    .monospacedDigit()
-                                    .foregroundStyle(.secondary)
-                                    .fixedSize()
-                            }
                         }
-                        if let pct = agent.clampedProgress {
-                            GeometryReader { proxy in
-                                ZStack(alignment: .leading) {
-                                    Capsule().fill(Color.primary.opacity(0.08))
-                                    Capsule()
-                                        .fill(agent.needsAttention ? Color.red : Color.blue)
-                                        .frame(width: max(2, proxy.size.width * CGFloat(pct) / 100.0))
+                        Spacer(minLength: 4)
+                        ZStack(alignment: .trailing) {
+                            Group {
+                                if let pct = agent.clampedProgress {
+                                    Text("\(pct)%")
+                                        .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                                        .monospacedDigit()
+                                        .foregroundStyle(statusTextColor)
+                                        .fixedSize()
+                                } else if let statusLabel = activeStatusLabel {
+                                    Text(statusLabel)
+                                        .font(.system(size: 10.5, weight: .medium))
+                                        .foregroundStyle(statusTextColor)
+                                        .fixedSize()
                                 }
                             }
-                            .frame(height: 2)
+                            .opacity(isHovered ? 0 : 1)
+
+                            // Hover-only copy trigger placed in the trailing status slot so resting
+                            // status labels align flush with the right edge with zero dead gutter.
+                            Button(action: copy) {
+                                Image(systemName: "doc.on.doc")
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(.secondary)
+                                    .frame(width: 22, height: 18, alignment: .trailing)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .opacity(isHovered ? 0.85 : 0)
+                            .allowsHitTesting(isHovered)
+                            .help("复制会话 ID")
+                            .accessibilityLabel("复制会话 ID")
                         }
-                        Text(secondarySummary)
-                            .font(.system(size: 11))
-                            .foregroundStyle(.secondary)
-                            .lineLimit(2)
                     }
-                    Spacer(minLength: 4)
+                    if let pct = agent.clampedProgress {
+                        GeometryReader { proxy in
+                            ZStack(alignment: .leading) {
+                                Capsule().fill(Color.primary.opacity(0.08))
+                                Capsule()
+                                    .fill(statusDotColor)
+                                    .frame(width: max(2, proxy.size.width * CGFloat(pct) / 100.0))
+                            }
+                        }
+                        .frame(height: 2)
+                    }
+                    if !secondarySummary.isEmpty {
+                        Text(secondarySummary)
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(.secondary.opacity(0.86))
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                    }
                 }
-                .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
-            .help("Open Terminal")
-            // A persistent Menu installs an NSPopUpButton whose item updates
-            // can invalidate lazy row layout again on macOS 26. Keep both
-            // actions as independent buttons, with no popup adaptor in the list.
-            Button(action: copy) {
-                Image(systemName: "doc.on.doc")
-                    .frame(width: 28, height: 24)
-            }
-            .buttonStyle(.plain)
-            .help("Copy session ID")
-            .accessibilityLabel("Copy session ID")
+            .contentShape(Rectangle())
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 10)
+        .buttonStyle(.plain)
+        .help("打开会话")
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8.5)
+        .background(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .fill(Color.primary.opacity(isHovered ? (colorScheme == .dark ? 0.08 : 0.045) : 0))
+        )
+        .padding(.horizontal, 6)
+        .onHover { hovering in
+            withAnimation(.easeOut(duration: 0.12)) {
+                isHovered = hovering
+            }
+        }
     }
 
     private var statusDotColor: Color {
-        if agent.needsAttention { return .red }
-        if agent.isWorking { return .blue }
-        if agent.status.lowercased() == "done" { return .secondary.opacity(0.45) }
-        return .secondary.opacity(0.35)
+        if agent.needsAttention {
+            return colorScheme == .dark ? Color(red: 1.0, green: 0.45, blue: 0.42) : .red
+        }
+        if agent.isWorking {
+            return colorScheme == .dark ? Color(red: 0.42, green: 0.74, blue: 1.0) : .blue
+        }
+        return Color.primary.opacity(colorScheme == .dark ? 0.26 : 0.18)
     }
 
     private var statusTextColor: Color {
-        if agent.needsAttention { return .red }
-        if agent.isWorking { return .blue }
+        if agent.needsAttention {
+            return colorScheme == .dark ? Color(red: 1.0, green: 0.50, blue: 0.46) : .red
+        }
+        if agent.isWorking {
+            return colorScheme == .dark ? Color(red: 0.48, green: 0.78, blue: 1.0) : Color.accentColor
+        }
         return .secondary
     }
 }
