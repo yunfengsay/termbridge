@@ -7,6 +7,9 @@ struct ConnectionSettingsView: View {
   @AppStorage(SessionUIPreference.defaultsKey) private var sessionUI = SessionUIPreference.auto.rawValue
   @AppStorage(ThemePreference.defaultsKey) private var themePreference = ThemePreference.system.rawValue
   @AppStorage(TerminalThemePreset.defaultsKey) private var terminalTheme = TerminalThemePreset.auto.rawValue
+  @AppStorage(GlobalBrainBackend.defaultsKey) private var globalBackend = GlobalBrainBackend.cloud.rawValue
+  @AppStorage(GlobalBrainBackend.localModelDefaultsKey) private var globalLocalModel = LocalBrainModelOption.autoFollowMac.id
+  @AppStorage("voice.provider") private var voiceProvider = "auto"
   @State private var profileID: UUID
   @State private var relayURL: String
   @State private var hostID: String
@@ -101,6 +104,32 @@ struct ConnectionSettingsView: View {
         }
         .listRowBackground(theme.appSurface)
         .onAppear { liveActivity.refreshAuthorizationStatus() }
+
+        Section {
+          Picker("对话引擎", selection: $globalBackend) {
+            ForEach(GlobalBrainBackend.allCases) { backend in
+              Text(backend.title).tag(backend.rawValue)
+            }
+          }
+          .accessibilityIdentifier("global-brain-backend")
+          if globalBackend == GlobalBrainBackend.localAgy.rawValue {
+            Picker("本机 Agy 模型", selection: $globalLocalModel) {
+              ForEach(LocalBrainModelOption.curatedDefaults) { option in
+                Text(option.label).tag(option.id)
+              }
+            }
+            .accessibilityIdentifier("global-local-agy-model")
+          }
+          Picker("语音通话模型", selection: $voiceProvider) {
+            Text("自动").tag("auto")
+            Text("Qwen Omni").tag("bailian")
+            Text("豆包").tag("volcengine")
+          }
+          .accessibilityIdentifier("voice-provider-preference")
+        } header: { Text("Global 助手") } footer: {
+          Text("切换为「本机 Agy」后，Global 对话直接由 Mac 本机 agy 执行；若本机 Agy 断开或不可用会直接报错，不会静默回退云端。")
+        }
+        .listRowBackground(theme.appSurface)
 
         if !profiles.isEmpty {
           Section("Mac profiles") {

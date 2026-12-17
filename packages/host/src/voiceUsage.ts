@@ -104,6 +104,15 @@ export function estimateVoiceCostCny(usage: RealtimeUsage): number {
   // its public overview does not expose a stable list-price rate. Preserve the
   // usage record without showing a fabricated local cost estimate.
   if (usage.provider === 'volcengine') return 0;
+  if (usage.model?.startsWith('qwen3.8-omni-flash-realtime')) {
+    // Beijing list price (CNY / 1M tokens): text in 1.5, audio in 6, text out 4.5, audio out 12.
+    // Unlike Qwen3.5-Omni-Realtime, Qwen3.8 bills output audio and its paired text separately.
+    const inputText = usage.inputTextTokens * 1.5;
+    const inputAudio = usage.inputAudioTokens * 6;
+    const outputText = usage.outputTextTokens * 4.5;
+    const outputAudio = usage.outputAudioTokens * 12;
+    return Number(((inputText + inputAudio + outputText + outputAudio) / 1_000_000).toFixed(8));
+  }
   const inputText = usage.inputTextTokens * 3.3;
   const inputAudio = usage.inputAudioTokens * 27;
   const outputAudio = usage.outputAudioTokens * 107;

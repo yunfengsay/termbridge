@@ -73,6 +73,34 @@ enum class BrainModelTier(val wireValue: String) {
         fun from(value: String?) = entries.firstOrNull { it.wireValue == value } ?: ADVANCED
     }
 }
+enum class GlobalBrainBackend(val wireValue: String) {
+    CLOUD("cloud"), LOCAL_AGY("local_agy");
+    companion object {
+        fun from(value: String?) = entries.firstOrNull { it.wireValue == value } ?: CLOUD
+    }
+}
+object LocalBrainProtocol {
+    const val BACKEND = "backend"
+    const val LOCAL_MODEL = "localModel"
+    const val LOCAL_BRAIN_CAPABILITY = "localBrain"
+}
+data class LocalBrainCapabilityInfo(
+    val available: Boolean,
+    val engine: String,
+    val defaultModel: String?,
+) {
+    companion object {
+        fun fromMap(map: Map<String, Any?>): LocalBrainCapabilityInfo? {
+            val engine = map.boundedString("engine", 32) ?: return null
+            val available = map["available"] as? Boolean ?: false
+            return LocalBrainCapabilityInfo(
+                available = available,
+                engine = engine,
+                defaultModel = map.boundedString("defaultModel", 80),
+            )
+        }
+    }
+}
 object DictationProtocol {
     // brain_voice_start: same visible call with a text-only advanced execution lane.
     const val SILENT_CALL_CAPABILITY = "silentCall"
@@ -1210,6 +1238,11 @@ data class ControlMessage(
     @Suppress("UNCHECKED_CAST")
     fun voiceUsage(): VoiceUsageInfo? =
         (fields["voiceUsage"] as? Map<String, Any?>)?.let(VoiceUsageInfo::fromMap)
+
+    @Suppress("UNCHECKED_CAST")
+    fun localBrain(): LocalBrainCapabilityInfo? =
+        (fields[LocalBrainProtocol.LOCAL_BRAIN_CAPABILITY] as? Map<String, Any?>)
+            ?.let(LocalBrainCapabilityInfo::fromMap)
 
     @Suppress("UNCHECKED_CAST")
     fun voiceToolView(): VoiceToolViewInfo? =

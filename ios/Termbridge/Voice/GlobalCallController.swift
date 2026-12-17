@@ -38,10 +38,10 @@ final class GlobalCallController: ObservableObject {
   var status: String {
     if isInterrupted { return "通话已暂时中断" }
     switch state.phase {
-    case .idle: return "准备就绪"
+    case .idle: return ""
     case .permission: return "请求麦克风权限…"
     case .connecting: return "正在接通…"
-    case .listening: return muted ? "已静音" : (activeWorkflow == .silent ? "静默聆听中" : "正在聆听")
+    case .listening: return muted ? "已静音" : (activeWorkflow == .silent ? "仅文字聆听" : "正在聆听")
     case .responding: return textOnly ? "正在文字回复" : "正在回复"
     case .tool: return activeToolSummary ?? "正在调用工具…"
     case .stopping: return "正在挂断…"
@@ -107,7 +107,9 @@ final class GlobalCallController: ObservableObject {
       }
       guard self.state.permissionGranted(for: id) else { return }
 
-      let selectedProvider = ["auto", "bailian", "volcengine"].contains(self.provider) ? self.provider : "auto"
+      let storedProvider = UserDefaults.standard.string(forKey: "voice.provider") ?? self.provider
+      let selectedProvider = ["auto", "bailian", "volcengine"].contains(storedProvider) ? storedProvider : "auto"
+      self.provider = selectedProvider
       UserDefaults.standard.set(selectedProvider, forKey: "voice.provider")
       self.recordDiagnostic("remote_start_requested", requestID: id, fields: [
         "preference": selectedProvider,
@@ -126,6 +128,17 @@ final class GlobalCallController: ObservableObject {
         "outputMode": .string(self.textOnly ? "text" : "voice"),
         "provider": .string(selectedProvider),
       ]
+      let backend = GlobalBrainBackend.from(
+        rawValue: UserDefaults.standard.string(forKey: GlobalBrainBackend.defaultsKey)
+      )
+      if backend == .localAgy {
+        fields["backend"] = .string(backend.rawValue)
+        let model = (UserDefaults.standard.string(forKey: GlobalBrainBackend.localModelDefaultsKey) ?? "")
+          .trimmingCharacters(in: .whitespacesAndNewlines)
+        if !model.isEmpty && model != LocalBrainModelOption.autoFollowMac.id {
+          fields["localModel"] = .string(model)
+        }
+      }
       if workflow == .silent {
         fields["outputMode"] = .string("text")
       }

@@ -118,6 +118,11 @@ import {
 } from './mobileTranscript.js';
 import { ChunkedUploadAssembler, saveSessionUpload } from './uploads.js';
 import { createAgentChatRouter } from './agentChat/routes.js';
+import {
+  buildLocalAgyPrompt,
+  getLocalAgyCapability,
+  runLocalAgyTurn,
+} from './brain/localAgyRunner.js';
 import { AgentContextIndex } from './contextIndex.js';
 import { IntentHints, createJevEvaluator, intentHintMode, type IntentContext } from './intentHints.js';
 import { ToolScripts } from './toolScripts.js';
@@ -360,10 +365,12 @@ const pendingPhoneActions = new Map<string, PendingPhoneActionOrigin>();
 const processedPhoneActionEvents = new Set<string>();
 const processingPhoneActionEvents = new Set<string>();
 let brainConversationScopeId = `brain-conversation-${randomUUID()}`;
+let localAgyConversationId: string | undefined;
 
 function rotateBrainConversationScope(): void {
   intentHints.clearAll();
   forkToolSummaries.clear();
+  localAgyConversationId = undefined;
   brainConversationScopeId = `brain-conversation-${randomUUID()}`;
 }
 
@@ -521,6 +528,7 @@ function sendBrainSnapshot(clientId: number): void {
     silentCall: Boolean(silentConversations && voiceServices?.select('bailian')),
     history: brain.getHistory(),
     voiceUsage: voiceUsageSummary,
+    localBrain: getLocalAgyCapability(),
   }));
 }
 
@@ -1018,6 +1026,8 @@ function recordAnswerRouteDecision(requestId: string): void {
 interface GlobalExecutionForkInput {
   workflow?: 'standard' | 'silent';
   modelTier?: SilentModelTier;
+  backend?: 'cloud' | 'local_agy';
+  localModel?: string;
   signal?: AbortSignal;
   requestId: string;
   text: string;
@@ -1032,8 +1042,126 @@ interface GlobalExecutionForkInput {
   onTextDelta?: (delta: string, fullText: string) => void;
 }
 
+async function runLocalAgyGlobalFork(input: GlobalExecutionForkInput) {
+  input.signal?.throwIfAborted();
+  const forkId = `fork-${input.requestId}`.slice(0, 128);
+  const scopeAtStart = brainConversationScopeId;
+  try {
+    await refreshAgentContexts();
+  } catch (error) {
+    console.error('[host] Local Agy fork is using the last Agent context snapshot:', (error as Error).message);
+  }
+  const snapshot = brain.getSnapshot();
+  const runtimeContext = `${agentContexts.buildPromptContext({
+    currentRequest: input.text,
+    clientPlatform: input.clientPlatform,
+    messages: [],
+    tasks: snapshot.tasks,
+    includeExecutionExcerpts: false,
+  })}\n${agentRegistry.promptContext()}`;
+
+  const staged = input.imageAttachment
+    ? await stageAttachedImagesForSession({
+        sessionId: `brain-local-agy-${input.requestId}`,
+        attachment: input.imageAttachment,
+        isCurrent: () => scopeAtStart === brainConversationScopeId,
+        readAsset: args => bridge.call('app', 'phone.asset.read', args, 10_000),
+        signal: input.signal,
+      })
+    : undefined;
+
+  const isFirstTurn = !localAgyConversationId;
+  const prompt = buildLocalAgyPrompt({
+    text: input.text,
+    runtimeContext,
+    memoryPath: join(os.homedir(), '.termbridge', 'memory.md'),
+    isFirstTurn,
+    stagedImagePaths: staged?.staged.map((item) => item.path),
+    priorUserSpeech: input.priorUserSpeech,
+  });
+
+  publishExecutionEvent({
+    eventId: `${forkId}:local-agy:started`.slice(0, 160),
+    forkId,
+    requestId: input.requestId,
+    phase: 'fork_started',
+    createdAt: Date.now(),
+    model: input.localModel || 'local_agy',
+    summary: '正在调用本机 Agy…',
+    ...(input.workflow ? { workflow: input.workflow } : {}),
+  });
+
+  try {
+    const result = await runLocalAgyTurn({
+      prompt,
+      localModel: input.localModel,
+      conversationId: localAgyConversationId,
+      signal: input.signal,
+      onTextDelta: input.onTextDelta,
+      onToolStep: (step) => {
+        const done = step.state.toUpperCase() === 'DONE';
+        publishExecutionEvent({
+          eventId: `${forkId}:agy:${step.stepIndex}:${done ? 'done' : 'start'}`.slice(0, 160),
+          forkId,
+          requestId: input.requestId,
+          phase: done ? 'tool_completed' : 'tool_started',
+          createdAt: Date.now(),
+          callId: `agy-step-${step.stepIndex}`,
+          toolName: step.stepType.slice(0, 128),
+          summary: step.summary.slice(0, 512),
+          ...(input.workflow ? { workflow: input.workflow } : {}),
+        });
+      },
+    });
+    input.signal?.throwIfAborted();
+    if (scopeAtStart === brainConversationScopeId && result.conversationId) {
+      localAgyConversationId = result.conversationId;
+    }
+    recordAnswerRouteDecision(input.requestId);
+    if (!input.voiceKey || input.workflow === 'silent') {
+      brain.appendConversationMessage({
+        id: `${input.requestId}-brain`,
+        role: 'brain',
+        text: result.text,
+      });
+    }
+    publishExecutionEvent({
+      eventId: `${forkId}:local-agy:completed`.slice(0, 160),
+      forkId,
+      requestId: input.requestId,
+      phase: 'fork_completed',
+      createdAt: Date.now(),
+      model: result.model || input.localModel || 'local_agy',
+      summary: '本机 Agy 已回复',
+      ...(input.workflow ? { workflow: input.workflow } : {}),
+    });
+    broadcastBrainSnapshot();
+    return {
+      text: result.text,
+      provider: 'local_agy',
+      model: result.model || input.localModel || 'agy',
+      toolCalls: [],
+    };
+  } catch (error) {
+    const cancelled = Boolean(input.signal?.aborted || (error as Error)?.name === 'AbortError');
+    publishExecutionEvent({
+      eventId: `${forkId}:local-agy:${cancelled ? 'cancelled' : 'failed'}`.slice(0, 160),
+      forkId,
+      requestId: input.requestId,
+      phase: cancelled ? 'fork_cancelled' : 'fork_failed',
+      createdAt: Date.now(),
+      summary: ((error as Error).message || '本机 Agy 已断开').slice(0, 512),
+      ...(input.workflow ? { workflow: input.workflow } : {}),
+    });
+    throw error;
+  }
+}
+
 /** One deep execution path shared by text and realtime speech frontends. */
 async function runGlobalExecutionFork(input: GlobalExecutionForkInput) {
+  if (input.backend === 'local_agy') {
+    return await runLocalAgyGlobalFork(input);
+  }
   const conversation = selectExecutionConversation(input, {
     voice: voiceExecutionConversations, text: brainConversation, silent: silentConversations,
   });
@@ -2988,6 +3116,8 @@ async function handleClientControl(clientId: number, msg: ControlMessage): Promi
             voiceActionOutcomes.begin(turnRequestId, key);
             try {
               const result = await runGlobalExecutionFork({
+                backend: msg.backend,
+                localModel: msg.localModel,
                 requestId: turnRequestId,
                 text: requestedText,
                 clientPlatform: 'android-voice',
@@ -3075,7 +3205,8 @@ async function handleClientControl(clientId: number, msg: ControlMessage): Promi
             const cancellation = silentExecutions.start(turnRequestId);
             try {
               const result = await runGlobalExecutionFork({
-                workflow: 'silent', modelTier: msg.modelTier, signal: AbortSignal.any([signal, cancellation]),
+                workflow: 'silent', modelTier: msg.modelTier, backend: msg.backend, localModel: msg.localModel,
+                signal: AbortSignal.any([signal, cancellation]),
                 requestId: turnRequestId, text, clientPlatform: 'android-silent-call',
                 requestedAgent: msg.agent, voiceKey: key, voiceClientId: clientId,
                 imageAttachment: realtimeVoiceImageAttachments.get(key),

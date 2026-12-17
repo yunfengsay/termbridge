@@ -73,132 +73,46 @@ struct RemoteDesktopScreen: View {
   @State private var username = ""
   @State private var password = ""
   @State private var rememberPassword = true
+  @State private var forceLandscape = false
+  @State private var showLandscapeHUD = true
   @FocusState private var typing: Bool
   @Environment(\.scenePhase) private var scenePhase
   @Environment(\.dismiss) private var dismiss
 
   var body: some View {
-    ZStack {
-      RemoteDesktopWebView(settings: settings, active: scenePhase == .active, controls: controls)
-        .background(Color(uiColor: .systemBackground))
+    GeometryReader { proxy in
+      let isLandscape = proxy.size.width > proxy.size.height
+      ZStack {
+        RemoteDesktopWebView(settings: settings, active: scenePhase == .active, controls: controls)
+          .background(Color(uiColor: .systemBackground))
+          .ignoresSafeArea(edges: isLandscape ? .all : [])
 
-      if !controls.connected && (controls.retry || controls.autoReconnecting) {
-        reconnectOverlay
+        if !controls.connected && (controls.retry || controls.autoReconnecting) {
+          reconnectOverlay
+        }
+
+        if isLandscape {
+          landscapeOverlay
+        }
       }
-    }
-    .safeAreaInset(edge: .top, spacing: 0) {
-      HStack(spacing: 20) {
-        Menu {
-          Picker("显示器", selection: Binding(get: { controls.displayID }, set: { controls.send?("display", $0) })) {
-            ForEach(controls.displays) { display in Text(display.name).tag(display.id) }
-          }
-        } label: {
-          Label(controls.displays.first { $0.id == controls.displayID }?.name ?? "显示器", systemImage: "display")
-            .lineLimit(1)
+      .safeAreaInset(edge: .top, spacing: 0) {
+        if !isLandscape {
+          topSpaceBar
         }
-        .disabled(!controls.connected || controls.displays.isEmpty)
-        Spacer(minLength: 8)
-        Button("上一个桌面", systemImage: "chevron.left") { controls.send?("previous", nil) }.labelStyle(.iconOnly)
-        Button("所有桌面", systemImage: "rectangle.3.group") { controls.send?("overview", nil) }.labelStyle(.iconOnly)
-        Button("下一个桌面", systemImage: "chevron.right") { controls.send?("next", nil) }.labelStyle(.iconOnly)
       }
-      .disabled(!controls.connected)
-      .padding(.horizontal, 20).frame(minHeight: 48).background(.bar)
-    }
-    .safeAreaInset(edge: .bottom, spacing: 0) {
-      VStack(spacing: 10) {
-        if showKeyboard {
-          HStack {
-            TextField("输入文字，支持中文", text: $text).textFieldStyle(.roundedBorder)
-              .focused($typing).submitLabel(.send).onSubmit(submit)
-            Button("发送", systemImage: "arrow.up.circle.fill", action: submit).labelStyle(.iconOnly)
-              .disabled(text.isEmpty || !controls.connected)
-          }
+      .safeAreaInset(edge: .bottom, spacing: 0) {
+        if !isLandscape {
+          portraitBottomBar
         }
-        HStack(spacing: 14) {
-          Button { controls.send?("drag", nil) } label: {
-            Label("拖动", systemImage: controls.drag ? "hand.draw.fill" : "hand.draw")
-          }.disabled(!controls.connected).accessibilityValue(controls.drag ? "开启" : "关闭")
-          Button("\(controls.zoom)%") { controls.send?("fit", nil) }.disabled(!controls.connected)
-            .accessibilityLabel("适合屏幕，当前 \(controls.zoom)%")
-          Menu {
-            Picker(
-              "画质与流量模式",
-              selection: Binding(
-                get: { controls.qualityPreset },
-                set: { controls.send?("quality", $0.rawValue) }
-              )
-            ) {
-              ForEach(RemoteDesktopQualityPreset.allCases) { preset in
-                Text(preset.menuTitle).tag(preset)
-              }
-            }
-          } label: {
-            HStack(spacing: 4) {
-              Image(systemName: "speedometer")
-              Text(controls.qualityPreset.shortLabel)
-                .font(.caption.monospacedDigit().weight(.medium))
-            }
-          }
-          .disabled(!controls.connected)
-          .accessibilityLabel("切换画质与流量模式")
-          Spacer(minLength: 0)
-          Button("重新连接", systemImage: "arrow.clockwise") {
-            controls.send?("reconnect", nil)
-          }
-          .labelStyle(.iconOnly)
-          .accessibilityLabel("重新连接桌面")
-          Button("键盘", systemImage: showKeyboard ? "keyboard.chevron.compact.down" : "keyboard") {
-            showKeyboard.toggle(); typing = showKeyboard
-          }.labelStyle(.iconOnly).disabled(!controls.connected)
-          Menu {
-            Picker("画质与流量模式", selection: Binding(get: { controls.qualityPreset }, set: { controls.send?("quality", $0.rawValue) })) {
-              ForEach(RemoteDesktopQualityPreset.allCases) { preset in
-                Text(preset.menuTitle).tag(preset)
-              }
-            }
-            if controls.video {
-              Divider()
-              Picker("硬件解码编码器", selection: Binding(
-                get: { (controls.codec ?? "hevc").lowercased() == "h264" ? "h264" : "hevc" },
-                set: { controls.send?("codec", $0) }
-              )) {
-                Text("HEVC 硬件解码（更省流更清晰）").tag("hevc")
-                Text("H.264 硬件解码（低延迟兼容）").tag("h264")
-              }
-              Button("刷新清晰画面（强制关键帧）", systemImage: "sparkles") {
-                controls.send?("keyframe", nil)
-              }
-            }
-            Divider()
-            Picker("连接方式", selection: Binding(get: { controls.backend }, set: { controls.send?("backend", $0) })) {
-              Text("自动连接").tag("auto")
-              Text("直接桌面 · 区域高亮").tag("native")
-              Text("系统共享 · 锁屏控制").tag("system")
-            }
-            Button("重新连接", systemImage: "arrow.clockwise") { controls.send?("reconnect", nil) }
-            Button("忘记桌面密码", systemImage: "key.slash") { controls.send?("forgetCredentials", nil) }
-            Divider()
-            Toggle("双指滚动", isOn: Binding(get: { controls.scroll }, set: { _ in controls.send?("scrollMode", nil) }))
-            Divider()
-            Button("Esc") { controls.send?("key", 53) }
-            Button("Tab") { controls.send?("key", 48) }
-            Button("删除") { controls.send?("key", 51) }
-            Button("Enter") { controls.send?("key", 36) }
-          } label: { Label("更多操作", systemImage: "ellipsis") }.labelStyle(.iconOnly)
-        }.frame(minHeight: 32)
-        if controls.connected {
-          HStack(spacing: 8) {
-            Circle().fill(Color.blue).frame(width: 6, height: 6)
-            Text(controls.telemetry.compactReadout)
-              .font(.caption.monospacedDigit())
-              .foregroundStyle(.secondary)
-              .lineLimit(1)
-              .truncationMode(.tail)
-            Spacer(minLength: 0)
-          }
+      }
+      .toolbar(isLandscape ? .hidden : .visible, for: .navigationBar)
+      .statusBarHidden(isLandscape)
+      .onChange(of: isLandscape) { _, nowLandscape in
+        if nowLandscape { showLandscapeHUD = true }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) {
+          controls.send?("fit", nil)
         }
-      }.padding(.horizontal, 20).padding(.vertical, 10).background(.bar)
+      }
     }
     .sheet(isPresented: $controls.needsLogin) {
       NavigationStack {
@@ -226,13 +140,27 @@ struct RemoteDesktopScreen: View {
     .alert("桌面密码", isPresented: Binding(get: { controls.loginNotice != nil }, set: { if !$0 { controls.loginNotice = nil } })) {
       Button("好") { controls.loginNotice = nil }
     } message: { Text(controls.loginNotice ?? "") }
-    .onDisappear { password = ""; username = "" }
+    .onDisappear {
+      password = ""; username = ""
+      if forceLandscape {
+        forceLandscape = false
+        AppOrientationController.requestPortraitAndUnlock()
+      } else {
+        AppOrientationController.unlockAll()
+      }
+    }
     .onChange(of: scenePhase) { _, phase in if phase != .active { controls.needsLogin = false; password = ""; username = "" } }
     .navigationTitle("查看桌面")
     .navigationBarTitleDisplayMode(.inline)
     .toolbar {
       ToolbarItem(placement: .topBarLeading) { Button("完成") { dismiss() } }
-      ToolbarItem(placement: .topBarTrailing) {
+      ToolbarItemGroup(placement: .topBarTrailing) {
+        Button {
+          toggleLandscape(currentlyLandscape: false)
+        } label: {
+          Image(systemName: "rectangle.landscape.rotate")
+        }
+        .accessibilityLabel("横屏查看")
         Button {
           controls.send?("reconnect", nil)
         } label: {
@@ -243,6 +171,231 @@ struct RemoteDesktopScreen: View {
     }
     .onChange(of: controls.connected) { _, connected in if !connected { showKeyboard = false; typing = false; text = ""; password = ""; username = "" } }
     .tint(Color(uiColor: .systemBlue))
+  }
+
+  private func toggleLandscape(currentlyLandscape: Bool) {
+    if currentlyLandscape || forceLandscape {
+      forceLandscape = false
+      AppOrientationController.requestPortraitAndUnlock()
+    } else {
+      forceLandscape = true
+      AppOrientationController.requestLandscape()
+    }
+  }
+
+  private var topSpaceBar: some View {
+    HStack(spacing: 20) {
+      Menu {
+        Picker("显示器", selection: Binding(get: { controls.displayID }, set: { controls.send?("display", $0) })) {
+          ForEach(controls.displays) { display in Text(display.name).tag(display.id) }
+        }
+      } label: {
+        Label(controls.displays.first { $0.id == controls.displayID }?.name ?? "显示器", systemImage: "display")
+          .lineLimit(1)
+      }
+      .disabled(!controls.connected || controls.displays.isEmpty)
+      Spacer(minLength: 8)
+      Button("上一个桌面", systemImage: "chevron.left") { controls.send?("previous", nil) }.labelStyle(.iconOnly)
+      Button("所有桌面", systemImage: "rectangle.3.group") { controls.send?("overview", nil) }.labelStyle(.iconOnly)
+      Button("下一个桌面", systemImage: "chevron.right") { controls.send?("next", nil) }.labelStyle(.iconOnly)
+    }
+    .disabled(!controls.connected)
+    .padding(.horizontal, 20).frame(minHeight: 48).background(.bar)
+  }
+
+  private var portraitBottomBar: some View {
+    VStack(spacing: 10) {
+      if showKeyboard {
+        keyboardInputRow
+      }
+      HStack(spacing: 14) {
+        Button { controls.send?("drag", nil) } label: {
+          Label("拖动", systemImage: controls.drag ? "hand.draw.fill" : "hand.draw")
+        }.disabled(!controls.connected).accessibilityValue(controls.drag ? "开启" : "关闭")
+        Button("\(controls.zoom)%") { controls.send?("fit", nil) }.disabled(!controls.connected)
+          .accessibilityLabel("适合屏幕，当前 \(controls.zoom)%")
+        Menu {
+          Picker(
+            "画质与流量模式",
+            selection: Binding(
+              get: { controls.qualityPreset },
+              set: { controls.send?("quality", $0.rawValue) }
+            )
+          ) {
+            ForEach(RemoteDesktopQualityPreset.allCases) { preset in
+              Text(preset.menuTitle).tag(preset)
+            }
+          }
+        } label: {
+          HStack(spacing: 4) {
+            Image(systemName: "speedometer")
+            Text(controls.qualityPreset.shortLabel)
+              .font(.caption.monospacedDigit().weight(.medium))
+          }
+        }
+        .disabled(!controls.connected)
+        .accessibilityLabel("切换画质与流量模式")
+        Spacer(minLength: 0)
+        Button("横屏", systemImage: "rectangle.landscape.rotate") {
+          toggleLandscape(currentlyLandscape: false)
+        }
+        .labelStyle(.iconOnly)
+        .accessibilityLabel("横屏查看")
+        Button("键盘", systemImage: showKeyboard ? "keyboard.chevron.compact.down" : "keyboard") {
+          showKeyboard.toggle(); typing = showKeyboard
+        }.labelStyle(.iconOnly).disabled(!controls.connected)
+        moreActionsMenu
+      }.frame(minHeight: 32)
+      if controls.connected {
+        HStack(spacing: 8) {
+          Circle().fill(Color.blue).frame(width: 6, height: 6)
+          Text(controls.telemetry.compactReadout)
+            .font(.caption.monospacedDigit())
+            .foregroundStyle(.secondary)
+            .lineLimit(1)
+            .truncationMode(.tail)
+          Spacer(minLength: 0)
+        }
+      }
+    }.padding(.horizontal, 20).padding(.vertical, 10).background(.bar)
+  }
+
+  private var landscapeOverlay: some View {
+    VStack {
+      HStack {
+        Spacer()
+        if showLandscapeHUD {
+          HStack(spacing: 14) {
+            Button { dismiss() } label: {
+              Image(systemName: "xmark")
+                .font(.system(size: 14, weight: .semibold))
+            }
+            .accessibilityLabel("退出桌面")
+
+            Button { toggleLandscape(currentlyLandscape: true) } label: {
+              Image(systemName: "rectangle.portrait.rotate")
+                .font(.system(size: 14, weight: .medium))
+            }
+            .accessibilityLabel("切回竖屏")
+
+            Divider().frame(height: 16)
+
+            Button { controls.send?("drag", nil) } label: {
+              Image(systemName: controls.drag ? "hand.draw.fill" : "hand.draw")
+                .font(.system(size: 14, weight: .medium))
+                .foregroundStyle(controls.drag ? Color.accentColor : .primary)
+            }
+            .disabled(!controls.connected)
+            .accessibilityLabel("拖动模式")
+
+            Button("\(controls.zoom)%") { controls.send?("fit", nil) }
+              .font(.caption.monospacedDigit().weight(.medium))
+              .disabled(!controls.connected)
+
+            Button {
+              showKeyboard.toggle(); typing = showKeyboard
+            } label: {
+              Image(systemName: showKeyboard ? "keyboard.chevron.compact.down" : "keyboard")
+                .font(.system(size: 14, weight: .medium))
+            }
+            .disabled(!controls.connected)
+            .accessibilityLabel("键盘")
+
+            moreActionsMenu
+
+            Button {
+              withAnimation(.easeOut(duration: 0.18)) { showLandscapeHUD = false }
+            } label: {
+              Image(systemName: "chevron.right")
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(.secondary)
+            }
+            .accessibilityLabel("收起工具栏")
+          }
+          .padding(.horizontal, 14)
+          .padding(.vertical, 8)
+          .background(.ultraThinMaterial, in: Capsule())
+          .overlay(Capsule().strokeBorder(.white.opacity(0.16), lineWidth: 0.5))
+          .shadow(color: .black.opacity(0.24), radius: 10, y: 3)
+        } else {
+          Button {
+            withAnimation(.easeOut(duration: 0.18)) { showLandscapeHUD = true }
+          } label: {
+            Image(systemName: "slider.horizontal.3")
+              .font(.system(size: 14, weight: .semibold))
+              .frame(width: 34, height: 34)
+              .background(.ultraThinMaterial, in: Circle())
+              .overlay(Circle().strokeBorder(.white.opacity(0.16), lineWidth: 0.5))
+          }
+          .accessibilityLabel("展开工具栏")
+        }
+      }
+      .padding(.top, 10)
+      .padding(.trailing, 14)
+
+      Spacer()
+
+      if showKeyboard {
+        keyboardInputRow
+          .padding(.horizontal, 16)
+          .padding(.vertical, 8)
+          .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+          .padding(.horizontal, 24)
+          .padding(.bottom, 10)
+      }
+    }
+  }
+
+  private var keyboardInputRow: some View {
+    HStack {
+      TextField("输入文字，支持中文", text: $text).textFieldStyle(.roundedBorder)
+        .focused($typing).submitLabel(.send).onSubmit(submit)
+      Button("发送", systemImage: "arrow.up.circle.fill", action: submit).labelStyle(.iconOnly)
+        .disabled(text.isEmpty || !controls.connected)
+    }
+  }
+
+  private var moreActionsMenu: some View {
+    Menu {
+      Picker("画质与流量模式", selection: Binding(get: { controls.qualityPreset }, set: { controls.send?("quality", $0.rawValue) })) {
+        ForEach(RemoteDesktopQualityPreset.allCases) { preset in
+          Text(preset.menuTitle).tag(preset)
+        }
+      }
+      if !controls.displays.isEmpty {
+        Picker("显示器", selection: Binding(get: { controls.displayID }, set: { controls.send?("display", $0) })) {
+          ForEach(controls.displays) { display in Text(display.name).tag(display.id) }
+        }
+      }
+      if controls.video {
+        Divider()
+        Picker("硬件解码编码器", selection: Binding(
+          get: { (controls.codec ?? "hevc").lowercased() == "h264" ? "h264" : "hevc" },
+          set: { controls.send?("codec", $0) }
+        )) {
+          Text("HEVC 硬件解码（更省流更清晰）").tag("hevc")
+          Text("H.264 硬件解码（低延迟兼容）").tag("h264")
+        }
+        Button("刷新清晰画面（强制关键帧）", systemImage: "sparkles") {
+          controls.send?("keyframe", nil)
+        }
+      }
+      Divider()
+      Picker("连接方式", selection: Binding(get: { controls.backend }, set: { controls.send?("backend", $0) })) {
+        Text("自动连接").tag("auto")
+        Text("直接桌面 · 区域高亮").tag("native")
+        Text("系统共享 · 锁屏控制").tag("system")
+      }
+      Button("重新连接", systemImage: "arrow.clockwise") { controls.send?("reconnect", nil) }
+      Button("忘记桌面密码", systemImage: "key.slash") { controls.send?("forgetCredentials", nil) }
+      Divider()
+      Toggle("双指滚动", isOn: Binding(get: { controls.scroll }, set: { _ in controls.send?("scrollMode", nil) }))
+      Divider()
+      Button("Esc") { controls.send?("key", 53) }
+      Button("Tab") { controls.send?("key", 48) }
+      Button("删除") { controls.send?("key", 51) }
+      Button("Enter") { controls.send?("key", 36) }
+    } label: { Label("更多操作", systemImage: "ellipsis") }.labelStyle(.iconOnly)
   }
 
   private var reconnectOverlay: some View {

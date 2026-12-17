@@ -417,6 +417,22 @@ const AgentChatMessageSchema = z.object({
  * Discriminated on `t`. PTY data does NOT go here — it uses dedicated binary
  * frames (see frame.ts) so the hot path never pays JSON/msgpack overhead.
  */
+export const GlobalBrainBackendSchema = z.enum(['cloud', 'local_agy']);
+export type GlobalBrainBackend = z.infer<typeof GlobalBrainBackendSchema>;
+
+export const LocalBrainModelOptionSchema = z.object({
+  id: z.string().min(1).max(80),
+  label: z.string().min(1).max(120),
+});
+
+export const LocalBrainCapabilitySchema = z.object({
+  available: z.boolean(),
+  engine: z.literal('agy'),
+  defaultModel: z.string().min(1).max(80).optional(),
+  models: z.array(LocalBrainModelOptionSchema).max(32).optional(),
+});
+export type LocalBrainCapability = z.infer<typeof LocalBrainCapabilitySchema>;
+
 export const ControlMessageSchema = z.discriminatedUnion('t', [
   AutomationSchema,
   ProxyTunnelSchema,
@@ -874,6 +890,7 @@ export const ControlMessageSchema = z.discriminatedUnion('t', [
     executionEvents: z.array(ExecutionForkEventSchema).max(300).optional(),
     history: z.array(BrainConversationSummarySchema).max(30).optional(),
     voiceUsage: VoiceUsageSummarySchema.optional(),
+    localBrain: LocalBrainCapabilitySchema.optional(),
   }),
   z.object({ t: z.literal('brain_new') }),
   z.object({ t: z.literal('brain_clear') }),
@@ -893,6 +910,8 @@ export const ControlMessageSchema = z.discriminatedUnion('t', [
     t: z.literal('brain_send'),
     workflow: z.enum(['standard', 'silent']).optional(),
     modelTier: z.enum(['advanced', 'deep']).optional(),
+    backend: GlobalBrainBackendSchema.optional(),
+    localModel: z.string().min(1).max(80).optional(),
     requestId: z.string().min(1).max(128),
     text: z.string().min(1).max(16_000),
     agent: z.string().min(1).max(128).optional(),
@@ -927,6 +946,8 @@ export const ControlMessageSchema = z.discriminatedUnion('t', [
     modelTier: z.enum(['advanced', 'deep']).optional(),
     outputMode: z.enum(['voice', 'text']).optional(),
     provider: z.enum(['auto', 'bailian', 'volcengine']).optional(),
+    backend: GlobalBrainBackendSchema.optional(),
+    localModel: z.string().min(1).max(80).optional(),
     agent: z.string().min(1).max(128).optional(),
     technicalTerms: z.array(z.string().trim().min(1).max(40)).max(10).optional(),
     imageAttachment: BrainImageAttachmentSchema.optional(),

@@ -97,6 +97,63 @@ struct BrainCompletionResult: Decodable {
 // Optional brain_send fields. Omitted workflow preserves the legacy text route.
 enum BrainWorkflow: String, Codable { case standard, silent }
 enum BrainModelTier: String, Codable { case advanced, deep }
+enum GlobalBrainBackend: String, CaseIterable, Identifiable, Codable {
+  case cloud = "cloud"
+  case localAgy = "local_agy"
+
+  static let defaultsKey = "brain.backend"
+  static let localModelDefaultsKey = "brain.localModel"
+
+  var id: String { rawValue }
+  var title: String {
+    switch self {
+    case .cloud: return "云端 Brain（默认）"
+    case .localAgy: return "本机 Agy（本地 Agent）"
+    }
+  }
+
+  static func from(rawValue: String?) -> GlobalBrainBackend {
+    guard let rawValue, let value = GlobalBrainBackend(rawValue: rawValue) else { return .cloud }
+    return value
+  }
+}
+
+struct LocalBrainModelOption: Identifiable, Hashable, Sendable {
+  let id: String
+  let label: String
+
+  static let autoFollowMac = LocalBrainModelOption(id: "auto", label: "跟随 Mac 当前模型")
+  static let curatedDefaults: [LocalBrainModelOption] = [
+    .autoFollowMac,
+    LocalBrainModelOption(id: "gemini-4-neon-high", label: "Gemini 4 Neon (High)"),
+    LocalBrainModelOption(id: "gemini-4-neon-xhigh", label: "Gemini 4 Neon (XHigh)"),
+    LocalBrainModelOption(id: "claude-sonnet-5-5-medium", label: "Claude Sonnet 5.5 (Med)"),
+    LocalBrainModelOption(id: "claude-opus-5-5-high", label: "Claude Opus 5.5 (High)"),
+    LocalBrainModelOption(id: "gemini-4-hydrogen-high", label: "Gemini 4 Hydrogen (High)"),
+  ]
+}
+
+struct LocalBrainCapabilityInfo: Equatable, Sendable {
+  let available: Bool
+  let engine: String
+  let defaultModel: String?
+  let models: [LocalBrainModelOption]
+
+  init?(map: [String: MessagePackValue]) {
+    guard let engine = map["engine"]?.stringValue?.trimmedNonEmpty else { return nil }
+    self.available = map["available"]?.boolValue == true
+    self.engine = engine
+    self.defaultModel = map["defaultModel"]?.stringValue?.trimmedNonEmpty
+    let parsed: [LocalBrainModelOption] = (map["models"]?.arrayValue ?? []).compactMap { entry in
+      guard let item = entry.mapValue,
+        let id = item["id"]?.stringValue?.trimmedNonEmpty,
+        let label = item["label"]?.stringValue?.trimmedNonEmpty
+      else { return nil }
+      return LocalBrainModelOption(id: id, label: label)
+    }
+    self.models = parsed
+  }
+}
 enum DictationProtocol {
   static let silentCallCapability = "silentCall"
   static let callWorkflow = "workflow"
@@ -1471,6 +1528,9 @@ struct ControlMessage {
   var supportsSilentWorkflow: Bool { strings("workflows").contains(BrainWorkflow.silent.rawValue) }
   var supportsDictation: Bool { bool("dictation") == true }
   var supportsSilentCall: Bool { bool(DictationProtocol.silentCallCapability) == true }
+  func localBrainCapability() -> LocalBrainCapabilityInfo? {
+    fields["localBrain"]?.mapValue.flatMap(LocalBrainCapabilityInfo.init(map:))
+  }
   func agentRegistry() -> [AgentDescriptorInfo] {
     mappedArray("agentRegistry", AgentDescriptorInfo.init(map:))
   }

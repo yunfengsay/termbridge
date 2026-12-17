@@ -328,6 +328,46 @@ test('voice service set exposes both providers for per-call A/B selection', () =
   assert.equal(services.select('bailian')?.realtimeModelId, 'qwen3.5-omni-flash-realtime');
 });
 
+test('Bailian workspace configuration upgrades realtime Omni to qwen3.8-omni-flash-realtime on workspace endpoint', () => {
+  let realtimeUrl = '';
+  const service = new BailianVoiceService({
+    apiKey: 'bailian-key',
+    omniWorkspaceId: 'llm-demo-workspace',
+    realtimeSocketFactory: (url) => {
+      realtimeUrl = url;
+      return new FakeRealtimeSocket();
+    },
+  });
+  assert.equal(service.realtimeModelId, 'qwen3.8-omni-flash-realtime');
+  const conv = service.startRealtimeConversation({
+    instructions: 'hi',
+    sendKeyword: '发送',
+    outputAudioEnabled: true,
+  }, {
+    onReady: () => {},
+    onTranscript: () => {},
+    onTurnSubmitted: () => {},
+    onText: () => {},
+    onAudio: () => {},
+    onResponseStarted: () => {},
+    onResponseFinished: () => {},
+    onToolCall: async () => '{}',
+    onError: () => {},
+    onFinished: () => {},
+  });
+  assert.equal(
+    realtimeUrl,
+    'wss://llm-demo-workspace.cn-beijing.maas.aliyuncs.com/api-ws/v1/realtime?model=qwen3.8-omni-flash-realtime',
+  );
+  conv.close();
+
+  const services = createVoiceServices({
+    DASHSCOPE_API_KEY: 'bailian-key',
+    TB_VOICE_OMNI_WORKSPACE_ID: 'llm-demo-workspace',
+  });
+  assert.equal(services.select('bailian')?.realtimeModelId, 'qwen3.8-omni-flash-realtime');
+});
+
 test('voice service factory prefers Volcengine Realtime Voice 3.0 API keys', () => {
   const services = createVoiceServices({
     TB_VOICE_PROVIDER: 'bailian',

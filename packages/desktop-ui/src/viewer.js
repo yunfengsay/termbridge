@@ -562,6 +562,7 @@ $('switch-system').onclick = () => {
   native({ t: 'desktop_reconnect' });
 };
 window.addEventListener('resize', layout);
+window.addEventListener('orientationchange', () => setTimeout(layout, 80));
 window.addEventListener('blur', release);
 function handleHardwareKey(e, down) {
   if (!connected || !active?.videoMode) return;
@@ -601,9 +602,18 @@ for (const ev of ['gesturestart', 'gesturechange', 'gestureend']) {
   touch.addEventListener?.(ev, e => e.preventDefault(), { passive: false });
 }
 touch.addEventListener?.('touchstart', e => {
-  if (e.touches && e.touches.length <= 1 && fingers.size > 0) {
-    // OS reports a fresh single touch while stale pointers lingered from an interrupted pinch.
-    clearTimeout(hold); fingers.clear(); gesture = undefined;
+  // On iOS WKWebView / W3C Pointer Events, `pointerdown` fires BEFORE `touchstart`.
+  // Only purge genuinely stale leaked pointers when `fingers` holds more entries than
+  // the OS reports active touches, and never wipe a fresh pointer that just arrived.
+  if (e.touches && fingers.size > e.touches.length) {
+    const now = Date.now();
+    for (const [id, info] of fingers) {
+      if (now - info.at > 250) fingers.delete(id);
+    }
+    if (fingers.size === 0) {
+      clearTimeout(hold);
+      gesture = undefined;
+    }
   }
   e.preventDefault();
 }, { passive: false });
@@ -611,14 +621,22 @@ touch.addEventListener?.('touchmove', e => e.preventDefault(), { passive: false 
 for (const ev of ['touchend', 'touchcancel']) {
   touch.addEventListener?.(ev, e => {
     if (e.touches && e.touches.length === 0) {
-      queueMicrotask(() => {
-        if (fingers.size > 0) {
+      setTimeout(() => {
+        if (fingers.size === 0) return;
+        const now = Date.now();
+        let removedAny = false;
+        for (const [id, info] of fingers) {
+          if (now - info.at >= 100) {
+            fingers.delete(id);
+            removedAny = true;
+          }
+        }
+        if (removedAny && fingers.size === 0) {
           clearTimeout(hold);
           if (mouseMask) { mouseMask = 0; rawPointer(lastPoint, 0); }
-          fingers.clear();
           gesture = undefined;
         }
-      });
+      }, 120);
     }
   }, { passive: true });
 }

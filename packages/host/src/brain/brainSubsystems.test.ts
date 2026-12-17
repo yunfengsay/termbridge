@@ -238,6 +238,54 @@ test('brainRouter streams brain_text_delta and persists standard-mode failure on
   assert.match(brain.findConversationMessage('req-fail-brain')?.text ?? '', /执行失败：provider 502/);
 });
 
+test('brainRouter allows explicit local_agy backend without cloud brainConversation and fails loud on disconnect', async () => {
+  const brain = new BrainCoordinator(new MemoryBrainStore());
+  const errors: string[] = [];
+  const receivedBackends: Array<{ backend?: string; localModel?: string }> = [];
+  const router = createBrainRouter({
+    brain,
+    brainConversation: undefined,
+    completionSupervisor: undefined,
+    silentExecutions: { start: () => new AbortController().signal, cancel: () => false, finish: () => {} } as never,
+    inFlightBrainRequests: new Set(),
+    brainRequestWaiters: new Map(),
+    maxConcurrentBrainRequests: 2,
+    maxBrainTextChars: 16_000,
+    hasActiveRealtimeConversations: () => false,
+    consumeBrainQuota: () => true,
+    closeRealtimeVoiceForClient: () => {},
+    rotateBrainConversationScope: () => {},
+    sendBrainSnapshot: () => {},
+    broadcastBrainSnapshot: () => {},
+    sendBrainAccepted: () => {},
+    addBrainWaiter: () => {},
+    sendBackgroundReply: () => {},
+    sendBrainError: (_req, msg) => errors.push(msg),
+    broadcastTextDelta: () => {},
+    listPeerAndWaiterClientIds: () => [],
+    sendToClient: (_clientId, frame) => { errors.push(`control:${frame.byteLength}`); },
+    runGlobalExecutionFork: async (input) => {
+      receivedBackends.push({ backend: input.backend, localModel: input.localModel });
+      throw new Error('本机 Agy 已断开');
+    },
+  });
+
+  // Cloud default still fails without DASHSCOPE_API_KEY (no silent fallback)
+  await router.handle(1, { t: 'brain_send', requestId: 'req-cloud', text: 'hi' });
+  assert.equal(receivedBackends.length, 0);
+
+  // Explicit opt-in local_agy routes through execution fork and fails loud when disconnected
+  await router.handle(1, {
+    t: 'brain_send',
+    requestId: 'req-local',
+    text: '检查本机',
+    backend: 'local_agy',
+    localModel: 'gemini-4-neon-high',
+  });
+  assert.deepEqual(receivedBackends, [{ backend: 'local_agy', localModel: 'gemini-4-neon-high' }]);
+  assert.match(brain.findConversationMessage('req-local-brain')?.text ?? '', /执行失败：本机 Agy 已断开/);
+});
+
 test('readStructuredAgentTranscript returns clean recent turns for a verified Claude transcript', async () => {
   const home = mkdtempSync(join(tmpdir(), 'tb-transcript-'));
   try {

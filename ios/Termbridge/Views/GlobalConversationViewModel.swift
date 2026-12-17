@@ -47,6 +47,7 @@ final class GlobalConversationViewModel: ObservableObject {
   @Published private(set) var supportsSilentWorkflow = false
   @Published private(set) var supportsDictation = false
   @Published private(set) var supportsSilentCall = false
+  @Published private(set) var localBrainCapability: LocalBrainCapabilityInfo?
   @Published private(set) var isCancelling = false
   @Published private(set) var pendingImages: [GlobalPendingImage] = []
   @Published private(set) var sharedLinks: [SharedLinkCard] = []
@@ -531,6 +532,17 @@ final class GlobalConversationViewModel: ObservableObject {
       fields["workflow"] = .string(workflow.rawValue)
       fields["modelTier"] = .string(modelTier.rawValue)
     }
+    let backend = GlobalBrainBackend.from(
+      rawValue: UserDefaults.standard.string(forKey: GlobalBrainBackend.defaultsKey)
+    )
+    if backend == .localAgy {
+      fields["backend"] = .string(backend.rawValue)
+      let model = (UserDefaults.standard.string(forKey: GlobalBrainBackend.localModelDefaultsKey) ?? "")
+        .trimmingCharacters(in: .whitespacesAndNewlines)
+      if !model.isEmpty && model != LocalBrainModelOption.autoFollowMac.id {
+        fields["localModel"] = .string(model)
+      }
+    }
     if let attachment {
       fields["imageAttachment"] = attachment.messagePackValue
     }
@@ -618,6 +630,7 @@ extension GlobalConversationViewModel: TermbridgeClientListener {
         supportsSilentWorkflow = message.supportsSilentWorkflow
         supportsDictation = message.supportsDictation
         supportsSilentCall = message.supportsSilentCall
+        localBrainCapability = message.localBrainCapability()
         toolCatalog = message.brainToolCatalog()
         timeline.applySnapshot(
           messages: message.brainMessages(),

@@ -75,10 +75,10 @@ private struct MetalVoiceAuraRepresentable: UIViewRepresentable {
     view.enableSetNeedsDisplay = false
     view.isPaused = false
     view.isOpaque = !compact
-    view.backgroundColor = compact ? .clear : UIColor(red: 0.012, green: 0.020, blue: 0.039, alpha: 1)
+    view.backgroundColor = compact ? .clear : UIColor(red: 0.016, green: 0.018, blue: 0.026, alpha: 1)
     view.clearColor = compact
       ? MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)
-      : MTLClearColor(red: 0.004, green: 0.007, blue: 0.013, alpha: 1)
+      : MTLClearColor(red: 0.016, green: 0.018, blue: 0.026, alpha: 1)
     view.layer.isOpaque = !compact
     context.coordinator.configure(view: view)
     view.delegate = context.coordinator
@@ -159,8 +159,8 @@ private struct MetalVoiceAuraRepresentable: UIViewRepresentable {
       let shortSide = min(width, height)
       let centerY = compact ? height * 0.5 : height * Float(centerYFraction)
       let baseRadius = compact
-        ? shortSide * 0.36
-        : min(width * 0.255, height * 0.145)
+        ? shortSide * 0.40
+        : min(width * 0.27, height * 0.155)
 
       let snapshot = frameState.step(
         timestamp: ProcessInfo.processInfo.systemUptime,
@@ -188,7 +188,9 @@ private struct MetalVoiceAuraRepresentable: UIViewRepresentable {
       commandBuffer.commit()
     }
 
-    /// Volumetric 7-lobe Siri-style GPU fragment shader ported from Android `VoiceAuraRenderer`.
+    /// Borderless atmospheric volumetric fluid-cloud GPU fragment shader.
+    /// Zero hard circle borders or stroked rings — only a softly feathered organic edge
+    /// that breathes and ripples smoothly with voice energy.
     private static let mslSource = """
       #include <metal_stdlib>
       using namespace metal;
@@ -238,44 +240,12 @@ private struct MetalVoiceAuraRepresentable: UIViewRepresentable {
       }
 
       inline float cloudNoise(float2 point) {
-        float value = hashNoise(point) * 0.64;
-        point = rotatePoint(point * 2.03, 0.47) + 11.7;
-        value += hashNoise(point) * 0.25;
-        point = rotatePoint(point * 2.07, -0.31) + 7.3;
-        return value + hashNoise(point) * 0.11;
-      }
-
-      inline float2 layerSpace(float2 point, float rotation, float squash, float shear) {
-        float2 local = rotatePoint(point, -rotation);
-        local.x += local.y * shear;
-        local.y /= max(squash, 0.28);
-        return local;
-      }
-
-      inline float auraLobe(
-          float2 point,
-          float2 center,
-          float2 scale,
-          float cut,
-          float curve,
-          float feather
-      ) {
-        float2 local = (point - center) / scale;
-        float outer = 1.0 - smoothstep(1.0 - feather, 1.0 + feather, length(local));
-        float boundary = local.x + curve * local.y * local.y - cut;
-        float clipped = smoothstep(-feather * 1.8, feather * 1.8, boundary);
-        return outer * clipped;
-      }
-
-      inline float auraCapsule(float2 point, float halfLength, float radius, float feather) {
-        float2 nearest = float2(clamp(point.x, -halfLength, halfLength), 0.0);
-        float dist = length(point - nearest) - radius;
-        return 1.0 - smoothstep(-feather, feather, dist);
-      }
-
-      inline float3 screenLayer(float3 base, float3 tint, float amount) {
-        float3 layer = clamp(tint * amount, 0.0, 1.0);
-        return 1.0 - (1.0 - base) * (1.0 - layer);
+        float value = hashNoise(point) * 0.56;
+        point = rotatePoint(point * 1.98, 0.52) + float2(11.3, 4.7);
+        value += hashNoise(point) * 0.28;
+        point = rotatePoint(point * 2.04, -0.37) + float2(7.1, 13.9);
+        value += hashNoise(point) * 0.16;
+        return value;
       }
 
       fragment half4 voiceAuraFragment(
@@ -285,235 +255,117 @@ private struct MetalVoiceAuraRepresentable: UIViewRepresentable {
         float2 pixel = in.position.xy;
         float2 safeRes = max(u.resolution, float2(1.0, 1.0));
         float shortSide = min(safeRes.x, safeRes.y);
-        float2 uv = pixel / safeRes;
-        float aspect = safeRes.x / safeRes.y;
-        float2 screenPoint = (uv - float2(0.5, 0.48)) * float2(aspect, 1.0);
-
-        float3 background = float3(0.0);
-        if (u.compact < 0.5) {
-          float cloudTime = u.seconds * 0.055;
-          float2 cloudPoint = (uv - 0.5) * float2(aspect, 1.0) * 1.08;
-          float cloudWarp = cloudNoise(
-              cloudPoint * 1.02 + float2(cloudTime * 0.31, -cloudTime * 0.19)
-          );
-          float cloudA = cloudNoise(
-              cloudPoint * 1.26 + float2(cloudWarp * 0.68, -cloudWarp * 0.41) +
-                  float2(-cloudTime * 0.17, cloudTime * 0.23)
-          );
-          float cloudB = cloudNoise(
-              rotatePoint(cloudPoint * 1.10, 1.03) +
-                  float2(cloudTime * 0.19, cloudTime * 0.14)
-          );
-          cloudA = smoothstep(0.24, 0.88, cloudA + cloudWarp * 0.21);
-          cloudB = smoothstep(0.27, 0.86, cloudB);
-          float vignette = 1.0 - smoothstep(0.26, 0.94, length(screenPoint));
-          background = float3(0.004, 0.007, 0.013);
-          background += float3(0.009, 0.040, 0.070) * cloudA;
-          background += float3(0.064, 0.012, 0.036) * cloudB;
-          background += float3(0.024, 0.008, 0.030) * cloudA * cloudB;
-          background *= 0.66 + 0.34 * vignette;
-        }
-
         float2 center = float2(safeRes.x * 0.5, u.centerY);
         float2 point = (pixel - center) / shortSide;
         float safeBaseRadius = max(u.baseRadius, 0.05);
         float2 bodyPoint = point / safeBaseRadius;
-        float t = u.phase;
 
-        float voiceDrive = smoothstep(0.04, 0.66, u.energy);
-        float activity = clamp(voiceDrive * 0.88 + u.rhythm * 0.64, 0.0, 1.0);
+        float t = u.phase * 0.65;
+        float slowT = u.seconds * 0.24;
 
-        float voiceScale = 1.0 + activity * 0.125 + u.rhythm * 0.034;
-        bodyPoint /= voiceScale;
-        float stretch = 1.0 + 0.018 * sin(t * 0.42) + activity * 0.036;
-        bodyPoint /= float2(stretch, 2.0 - stretch);
-        float angle = atan2(bodyPoint.y, bodyPoint.x);
-        float boundary = 1.0 +
-            sin(angle * 3.0 + t * 0.31) * (0.007 + activity * 0.032) +
-            sin(angle * 5.0 - t * 0.22 + 1.4) * (0.005 + activity * 0.021) +
-            sin(angle * 8.0 + t * 0.47 - 0.8) * activity * u.rhythm * 0.014;
-        float radius = length(bodyPoint) / boundary;
-        float inside = 1.0 - smoothstep(0.985, 1.014, radius);
-        float depth = sqrt(max(0.0, 1.0 - min(radius * radius, 1.0)));
+        float voiceDrive = smoothstep(0.03, 0.68, u.energy);
+        float activity = clamp(voiceDrive * 0.85 + u.rhythm * 0.55, 0.0, 1.0);
 
-        float lens = 1.0 - 0.105 * max(1.0 - radius * radius, 0.0);
-        float2 fieldPoint = bodyPoint * lens;
-        float voiceWarp = activity * (0.016 + u.rhythm * 0.026);
-        fieldPoint += float2(
-            sin(fieldPoint.y * 4.7 + t * 0.83),
-            sin(fieldPoint.x * 4.1 - t * 0.71 + 1.2)
-        ) * voiceWarp;
-        float spread = 1.0 + activity * 0.16;
-        fieldPoint /= spread;
+        // Gentle organic breathing & voice expansion
+        float breathe = 1.0 + 0.028 * sin(slowT * 1.45) + activity * 0.13 + u.rhythm * 0.032;
+        bodyPoint /= breathe;
 
-        float2 blueRightPoint = layerSpace(
-            fieldPoint,
-            0.46 + t * 0.29,
-            0.70 + 0.08 * sin(t * 0.21),
-            -0.17 + 0.08 * sin(t * 0.17)
+        // Subtle organic squash/drift so the silhouette stays fluid rather than rigid
+        float stretch = 1.0 + 0.024 * sin(t * 0.52) + activity * 0.038;
+        float2 p = rotatePoint(bodyPoint, slowT * 0.14) / float2(stretch, 2.0 - stretch);
+        float angle = atan2(p.y, p.x);
+
+        // Soft organic edge perturbation — undulating cloud boundary, zero rigid circle
+        float edgeNoiseA = cloudNoise(p * 1.35 + float2(slowT * 0.42, -slowT * 0.31));
+        float edgeNoiseB = cloudNoise(rotatePoint(p * 2.05, 0.9) + float2(-slowT * 0.28, slowT * 0.36));
+        float waveWarp =
+            sin(angle * 2.0 + t * 0.55) * (0.035 + activity * 0.045) +
+            sin(angle * 3.0 - t * 0.41 + 1.2) * (0.024 + activity * 0.038);
+        float organicEdge = (edgeNoiseA - 0.5) * (0.20 + activity * 0.14)
+                          + (edgeNoiseB - 0.5) * (0.11 + activity * 0.09)
+                          + waveWarp;
+
+        float rawR = length(p);
+        float softR = rawR + organicEdge;
+
+        // Three concentric soft-feathered masks — ZERO hard border cutoff anywhere
+        float coreBody = 1.0 - smoothstep(0.32, 1.06, softR);
+        float edgeMist = 1.0 - smoothstep(0.55, 1.42, rawR + organicEdge * 1.45);
+        float outerVeil = exp(-rawR * rawR * (0.72 - activity * 0.16));
+
+        // Domain-warped interior liquid silk flow
+        float2 warpA = float2(
+            cloudNoise(p * 1.55 + float2(slowT * 0.35, -slowT * 0.24)),
+            cloudNoise(p * 1.55 + float2(-slowT * 0.27, slowT * 0.33) + 5.2)
         );
-        float blueRight = auraLobe(
-            blueRightPoint, float2(-0.10, 0.00), float2(1.04, 1.00), -0.03, 0.12, 0.050
-        ) * inside;
+        float2 flowed = p * 1.18 + (warpA - 0.5) * (0.88 + activity * 0.48);
+        float silkA = cloudNoise(flowed * 1.45 + float2(t * 0.28, -t * 0.22));
+        float silkB = cloudNoise(rotatePoint(flowed * 1.95, 1.15) + float2(-t * 0.24, t * 0.31));
+        float silkRibbon = smoothstep(0.26, 0.84, silkA * 0.62 + silkB * 0.52);
+        float pearlHighlight = smoothstep(0.46, 0.92, silkB) * (1.0 - smoothstep(0.0, 0.92, rawR));
 
-        float2 blueMiddlePoint = layerSpace(
-            fieldPoint,
-            -0.98 - t * 0.23,
-            0.47 + 0.08 * cos(t * 0.18),
-            0.24
+        // Mode-adaptive restrained palette (Apple / ChatGPT atmospheric cerulean-indigo-pearl)
+        float speakingMix = 1.0 - smoothstep(0.0, 0.65, abs(u.modeTint - 1.0));
+        float toolMix = 1.0 - smoothstep(0.0, 0.65, abs(u.modeTint - 2.0));
+        float mutedMix = 1.0 - smoothstep(0.0, 0.65, abs(u.modeTint - 3.0));
+
+        float3 deepBase = float3(0.09, 0.24, 0.64);
+        deepBase = mix(deepBase, float3(0.18, 0.26, 0.78), speakingMix);
+        deepBase = mix(deepBase, float3(0.07, 0.36, 0.56), toolMix);
+
+        float3 midSilk = float3(0.24, 0.62, 0.98);
+        midSilk = mix(midSilk, float3(0.44, 0.64, 1.00), speakingMix);
+        midSilk = mix(midSilk, float3(0.20, 0.78, 0.84), toolMix);
+
+        float3 brightHeart = float3(0.86, 0.95, 1.00);
+        brightHeart = mix(brightHeart, float3(0.95, 0.93, 1.00), speakingMix);
+        brightHeart = mix(brightHeart, float3(0.84, 0.99, 0.96), toolMix);
+
+        float3 edgeTint = mix(
+            float3(0.14, 0.38, 0.86),
+            float3(0.32, 0.28, 0.78),
+            0.5 + 0.5 * sin(angle * 1.5 + slowT * 0.9)
         );
-        float blueMiddle = auraLobe(
-            blueMiddlePoint, float2(-0.22, 0.02), float2(0.98, 0.82), 0.05, -0.20, 0.052
-        ) * inside;
+        edgeTint = mix(edgeTint, float3(0.12, 0.58, 0.68), toolMix);
 
-        float2 pinkTopPoint = layerSpace(
-            fieldPoint,
-            1.56 + t * 0.20,
-            0.58 + 0.07 * sin(t * 0.25 + 1.2),
-            -0.12
-        );
-        float pinkTop = auraLobe(
-            pinkTopPoint, float2(-0.27, -0.03), float2(0.91, 0.78), 0.31, 0.23, 0.054
-        ) * inside;
+        // Compose soft volumetric orb without any stroked edge or rim
+        float3 orbColor = mix(deepBase, midSilk, silkRibbon);
+        orbColor = mix(orbColor, brightHeart, pearlHighlight * (0.58 + activity * 0.26));
 
-        float2 pinkLeftPoint = layerSpace(
-            fieldPoint,
-            -0.42 + t * 0.17,
-            0.78 + 0.06 * cos(t * 0.16),
-            0.20
-        );
-        float pinkLeft = auraLobe(
-            pinkLeftPoint, float2(-0.08, 0.02), float2(1.05, 0.90), -0.14, 0.34, 0.050
-        ) * inside;
+        // Subtle directional soft depth inside the cloud
+        float topLift = clamp(0.55 - p.y * 0.35, 0.25, 1.0);
+        orbColor *= (0.76 + 0.34 * topLift) * (0.92 + activity * 0.24);
 
-        float2 greenLeftPoint = layerSpace(
-            fieldPoint,
-            0.92 - t * 0.19,
-            0.67 + 0.09 * sin(t * 0.14 + 2.1),
-            -0.26
-        );
-        float greenLeft = auraLobe(
-            greenLeftPoint, float2(-0.10, -0.02), float2(1.03, 0.86), -0.08, -0.31, 0.055
-        ) * inside;
-
-        float2 greenRightPoint = layerSpace(
-            fieldPoint,
-            -0.10 + t * 0.13 + u.seconds * 0.17,
-            0.58 + 0.08 * sin(t * 0.20),
-            0.15
-        );
-        float greenRight = auraCapsule(
-            greenRightPoint - float2(0.05 + 0.07 * sin(u.seconds * 0.23), 0.05 * cos(u.seconds * 0.19)),
-            0.52,
-            0.16 + activity * 0.055,
-            0.085
-        ) * inside;
-
-        float2 bottomPinkPoint = layerSpace(
-            fieldPoint,
-            2.34 - t * 0.14,
-            0.52 + 0.06 * cos(t * 0.19),
-            -0.18
-        );
-        float bottomPink = auraLobe(
-            bottomPinkPoint, float2(-0.30, 0.03), float2(0.90, 0.78), 0.34, -0.15, 0.058
-        ) * inside;
-
-        float layerShade = 0.56 + depth * 0.38;
-        float pulse = 0.94 + activity * 0.46;
-
-        float speakingMix = 1.0 - smoothstep(0.0, 0.6, abs(u.modeTint - 1.0));
-        float toolMix = 1.0 - smoothstep(0.0, 0.6, abs(u.modeTint - 2.0));
-        float mutedMix = 1.0 - smoothstep(0.0, 0.6, abs(u.modeTint - 3.0));
-
-        float3 cBlue1 = mix(float3(0.050, 0.42, 0.96), float3(0.10, 0.54, 1.00), speakingMix);
-        float3 cBlue2 = mix(float3(0.13, 0.64, 1.00), float3(0.32, 0.46, 1.00), toolMix);
-        float3 cPink1 = mix(float3(0.98, 0.13, 0.34), float3(1.00, 0.26, 0.48), speakingMix);
-        float3 cPink2 = mix(float3(0.80, 0.15, 0.76), float3(0.58, 0.26, 0.98), toolMix);
-        float3 cGreen1 = mix(float3(0.13, 0.88, 0.72), float3(0.20, 0.94, 0.86), toolMix);
-        float3 cGreen2 = float3(0.30, 0.96, 0.88);
-        float3 cPink3 = float3(0.94, 0.20, 0.52);
-
-        float3 field = float3(0.0);
-        field = screenLayer(field, cBlue1, blueRight * 0.66 * layerShade * pulse);
-        field = screenLayer(field, cBlue2, blueMiddle * 0.60 * layerShade * pulse);
-        field = screenLayer(field, cPink1, pinkTop * 0.63 * layerShade * pulse);
-        field = screenLayer(field, cPink2, pinkLeft * 0.58 * layerShade * pulse);
-        field = screenLayer(field, cGreen1, greenLeft * 0.48 * layerShade * pulse);
-        field = screenLayer(field, cGreen2, greenRight * 0.50 * layerShade * pulse);
-        field = screenLayer(field, cPink3, bottomPink * 0.42 * layerShade * pulse);
-
-        float overlap =
-            blueRight * pinkLeft +
-            blueMiddle * pinkTop +
-            greenRight * max(blueRight, pinkLeft) +
-            greenLeft * bottomPink;
-        float hot = smoothstep(0.50, 1.70, overlap) * exp(-dot(fieldPoint * 1.22, fieldPoint * 1.22));
-        field = screenLayer(field, float3(1.0, 0.95, 0.90), hot * (0.32 + activity * 0.36));
-
+        // Muted state softens saturation into calm silver-slate vapor
         if (mutedMix > 0.01) {
-          float luma = dot(field, float3(0.299, 0.587, 0.114));
-          float3 coolDim = float3(luma * 0.42, luma * 0.50, luma * 0.64);
-          field = mix(field, coolDim, mutedMix * 0.72);
+          float luma = dot(orbColor, float3(0.299, 0.587, 0.114));
+          float3 quietMist = float3(luma * 0.46, luma * 0.50, luma * 0.58);
+          orbColor = mix(orbColor, quietMist, mutedMix * 0.78);
+          edgeTint = mix(edgeTint, float3(0.24, 0.28, 0.36), mutedMix * 0.78);
         }
 
-        float fieldEnergy = max(field.r, max(field.g, field.b));
-        float rNorm = clamp(radius / 0.91, 0.0, 2.0);
-        float rPow5 = rNorm * rNorm * rNorm * rNorm * rNorm;
-        float volume = exp(-rPow5) * inside;
-        float3 light = field;
-        light += field * fieldEnergy * (0.14 + activity * 0.16);
-        light += float3(0.022, 0.044, 0.086) * volume;
+        // Soft moving edge shadow/mist feather (no crisp line anywhere)
+        float3 featheredOrb = orbColor * coreBody;
+        float mistBand = clamp(edgeMist - coreBody * 0.65, 0.0, 1.0);
+        featheredOrb += edgeTint * mistBand * (0.36 + activity * 0.24) * (0.65 + 0.35 * edgeNoiseA);
+        featheredOrb += edgeTint * outerVeil * (0.09 + activity * 0.08);
 
-        float sideArc = smoothstep(0.30, 0.91, abs(bodyPoint.x) / max(radius, 0.001));
-        float rimWidth = mix(0.012, 0.032, sideArc);
-        float rimDist = (radius - 0.992) / rimWidth;
-        float rim = exp(-(rimDist * rimDist));
-        float3 rimTint = mix(
-            float3(0.58, 0.16, 0.48),
-            float3(0.12, 0.52, 0.84),
-            smoothstep(-0.82, 0.82, bodyPoint.x)
-        );
-        light += rimTint * rim * (0.028 + sideArc * 0.10 + fieldEnergy * 0.058);
-        float fresnel = pow(max(0.0, 1.0 - depth), 3.1) * inside;
-        light += float3(0.10, 0.19, 0.32) * fresnel * 0.056;
-
-        light = light / (1.0 + light * 0.28);
-
-        float nearD = (radius - 1.0) / 0.17;
-        float farD = (radius - 1.0) / 0.36;
-        float nearGlow = exp(-(nearD * nearD));
-        float farGlow = exp(-(farD * farD));
-        float3 glow = mix(float3(0.16, 0.050, 0.14), float3(0.030, 0.12, 0.22), uv.x);
-        glow *= nearGlow * (0.022 + fieldEnergy * 0.058 + activity * 0.028 + speakingMix * 0.018)
-            + farGlow * (0.008 + activity * 0.010);
-
-        if (u.compact < 0.5 && mutedMix < 0.5) {
-          float ringWave =
-              sin(angle * 3.0 + t * 1.8) * 0.52 +
-              sin(angle * 6.0 - t * 1.25 + 1.5) * 0.30 +
-              sin(angle * 10.0 + t * 0.72 - 0.6) * 0.18;
-          float targetR = 1.08 + activity * 0.12 + ringWave * (0.014 + activity * 0.085);
-          float ringDist = (radius - targetR) / (0.010 + activity * 0.008);
-          float ringGlow = exp(-(ringDist * ringDist));
-          float3 ringColor = mix(
-              float3(0.25, 0.84, 1.0),
-              float3(0.95, 0.28, 0.76),
-              0.5 + 0.5 * sin(angle + t * 0.7)
-          );
-          glow += ringColor * ringGlow * (0.05 + activity * 0.26);
-        }
+        // Gentle filmic shoulder so bright silk heart never clips harshly
+        featheredOrb = featheredOrb / (1.0 + featheredOrb * 0.22);
 
         if (u.compact > 0.5) {
-          float edge = 1.0 - smoothstep(0.40, 0.495, length((pixel - safeRes * 0.5) / shortSide));
-          float glass = 0.10 * exp(-radius * radius * 0.42);
-          float3 radiance = clamp(light + glow, 0.0, 1.0);
-          float opacity = clamp(max(max(radiance.r, radiance.g), radiance.b) + glass, 0.0, 0.94);
-          float3 premultiplied = min(radiance + float3(0.40, 0.46, 0.54) * glass, float3(opacity));
-          return half4(half3(premultiplied * edge), half(opacity * edge));
+          float badgeFade = 1.0 - smoothstep(0.32, 0.495, length((pixel - safeRes * 0.5) / shortSide));
+          float alpha = clamp(max(coreBody, edgeMist * 0.72) * badgeFade, 0.0, 0.96);
+          float3 premul = clamp(featheredOrb, 0.0, 1.0) * badgeFade;
+          return half4(half3(premul), half(alpha));
         }
 
-        float3 finalColor = clamp(background + glow + light, 0.0, 1.0);
+        // Clean deep obsidian canvas with ultra-subtle ambient falloff
+        float3 background = float3(0.016, 0.018, 0.026);
+        float ambientBloom = exp(-rawR * rawR * 0.24) * (0.055 + activity * 0.035);
+        background += edgeTint * ambientBloom;
+
+        float3 finalColor = clamp(background + featheredOrb, 0.0, 1.0);
         return half4(half3(finalColor), 1.0);
       }
       """
@@ -545,46 +397,60 @@ private struct FallbackVoiceAuraCanvas: View {
         if !compact {
           context.fill(
             Path(CGRect(origin: .zero, size: size)),
-            with: .color(Color(red: 0.012, green: 0.020, blue: 0.039))
+            with: .color(Color(red: 0.016, green: 0.018, blue: 0.026))
           )
         }
         let cx = size.width * 0.5
         let cy = compact ? size.height * 0.5 : size.height * centerYFraction
         let shortSide = min(size.width, size.height)
-        let baseRadius = compact ? shortSide * 0.36 : min(size.width * 0.24, size.height * 0.14)
-        let colors: [Color] = [
-          Color(red: 0.25, green: 0.86, blue: 1.0),
-          Color(red: 0.26, green: 0.49, blue: 1.0),
-          Color(red: 0.54, green: 0.31, blue: 1.0),
-          Color(red: 0.97, green: 0.29, blue: 0.84),
-          Color(red: 0.29, green: 0.92, blue: 0.70),
-          Color(red: 0.25, green: 0.86, blue: 1.0),
-        ]
-        for ringIndex in 0..<5 {
-          let progress = CGFloat(ringIndex) / 4.0
-          let ringRadius = baseRadius * (0.72 + progress * 0.42)
-          var path = Path()
-          for sample in 0...96 {
-            let angle = Float.pi * 2.0 * Float(sample) / 96.0
-            let deformation = VoiceRingDynamics.radialOffset(
-              angle: angle,
-              ringIndex: ringIndex,
-              seconds: snapshot.phase,
-              energy: snapshot.energy
-            )
-            let r = ringRadius * CGFloat(1.0 + deformation)
-            let pt = CGPoint(x: cx + CGFloat(cos(angle)) * r, y: cy + CGFloat(sin(angle)) * r)
-            if sample == 0 { path.move(to: pt) } else { path.addLine(to: pt) }
-          }
-          path.closeSubpath()
-          let shading = GraphicsContext.Shading.conicGradient(
-            Gradient(colors: colors),
-            center: CGPoint(x: cx, y: cy),
-            angle: .degrees(Double(snapshot.phase * 28.0 + Float(ringIndex) * 32.0))
+        let baseRadius = compact ? shortSide * 0.40 : min(size.width * 0.27, size.height * 0.155)
+        let scale = CGFloat(1.0 + snapshot.energy * 0.14)
+        let center = CGPoint(x: cx, y: cy)
+        let driftX = CGFloat(cos(snapshot.phase * 0.45)) * baseRadius * 0.16
+        let driftY = CGFloat(sin(snapshot.phase * 0.37)) * baseRadius * 0.14
+
+        // Soft diffused outer veil — zero stroked rings
+        let outerRect = CGRect(
+          x: cx - baseRadius * 1.55 * scale,
+          y: cy - baseRadius * 1.55 * scale,
+          width: baseRadius * 3.1 * scale,
+          height: baseRadius * 3.1 * scale
+        )
+        context.fill(
+          Path(ellipseIn: outerRect),
+          with: .radialGradient(
+            Gradient(colors: [
+              Color(red: 0.24, green: 0.56, blue: 0.98).opacity(0.42),
+              Color(red: 0.14, green: 0.30, blue: 0.78).opacity(0.16),
+              Color.clear,
+            ]),
+            center: center,
+            startRadius: 0,
+            endRadius: baseRadius * 1.55 * scale
           )
-          context.opacity = 0.28 + Double(snapshot.energy) * 0.45
-          context.stroke(path, with: shading, style: StrokeStyle(lineWidth: 2.5 + CGFloat(snapshot.energy) * 3.0))
-        }
+        )
+
+        // Luminous drifting silk heart
+        let innerCenter = CGPoint(x: cx + driftX, y: cy + driftY)
+        let innerRect = CGRect(
+          x: innerCenter.x - baseRadius * 0.95 * scale,
+          y: innerCenter.y - baseRadius * 0.95 * scale,
+          width: baseRadius * 1.9 * scale,
+          height: baseRadius * 1.9 * scale
+        )
+        context.fill(
+          Path(ellipseIn: innerRect),
+          with: .radialGradient(
+            Gradient(colors: [
+              Color(red: 0.86, green: 0.95, blue: 1.0).opacity(0.85),
+              Color(red: 0.26, green: 0.64, blue: 0.98).opacity(0.45),
+              Color.clear,
+            ]),
+            center: innerCenter,
+            startRadius: 0,
+            endRadius: baseRadius * 0.95 * scale
+          )
+        )
       }
     }
   }

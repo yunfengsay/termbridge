@@ -1,4 +1,4 @@
-import { encodeControl, type BrainImageAttachment, type ControlMessage } from '@termbridge/protocol';
+import { encodeControl, type BrainImageAttachment, type ControlMessage, type GlobalBrainBackend } from '@termbridge/protocol';
 import type { BrainConversationService, BrainCoordinator } from '@termbridge/brain';
 import type { CompletionSupervisor } from '../completionSupervisor.js';
 import type { SilentExecutions, SilentModelTier } from '../silentExecution.js';
@@ -6,6 +6,8 @@ import type { SilentExecutions, SilentModelTier } from '../silentExecution.js';
 export interface BrainRouterRunInput {
   workflow?: 'standard' | 'silent';
   modelTier?: SilentModelTier;
+  backend?: GlobalBrainBackend;
+  localModel?: string;
   signal?: AbortSignal;
   requestId: string;
   text: string;
@@ -157,7 +159,7 @@ export function createBrainRouter(deps: BrainRouterDeps): BrainRouter {
             if (deps.inFlightBrainRequests.has(msg.requestId)) deps.addBrainWaiter(msg.requestId, clientId);
             return true;
           }
-          if (!deps.brainConversation) {
+          if (msg.backend !== 'local_agy' && !deps.brainConversation) {
             deps.sendToClient(clientId, encodeControl({
               t: 'error',
               message: 'Global Brain requires DASHSCOPE_API_KEY; local Codex fallback is disabled',
@@ -202,6 +204,8 @@ export function createBrainRouter(deps: BrainRouterDeps): BrainRouter {
             await deps.runGlobalExecutionFork({
               workflow: msg.workflow,
               modelTier: msg.modelTier,
+              backend: msg.backend,
+              localModel: msg.localModel,
               signal: silentSignal,
               requestId: msg.requestId,
               text: msg.text,

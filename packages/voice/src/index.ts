@@ -109,6 +109,8 @@ export interface BailianVoiceServiceOptions {
   searchUrl?: string;
   searchModel?: string;
   searchTimeoutMs?: number;
+  omniWorkspaceId?: string;
+  omniRegion?: string;
   realtimeSocketFactory?: RealtimeSocketFactory;
   /** Compatibility aliases for the former Brain-only transcriber. */
   baseUrl?: string;
@@ -156,8 +158,37 @@ interface BailianResponsesPayload {
 const DEFAULT_ENDPOINT = 'https://dashscope.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation';
 const DEFAULT_REALTIME_ENDPOINT = 'wss://dashscope.aliyuncs.com/api-ws/v1/realtime';
 const DEFAULT_RESPONSES_ENDPOINT = 'https://dashscope.aliyuncs.com/compatible-mode/v1/responses';
+const DEFAULT_OMNI_WORKSPACE_REGION = 'cn-beijing';
+const DEFAULT_OMNI_MODEL_LEGACY = 'qwen3.5-omni-flash-realtime';
+const DEFAULT_OMNI_MODEL_WORKSPACE = 'qwen3.8-omni-flash-realtime';
 const DEFAULT_MAX_OUTPUT_BYTES = 4 * 1024 * 1024;
 const MAX_SEARCH_QUERY_CHARS = 2_000;
+
+function resolveBailianOmniEndpoint(options: Pick<BailianVoiceServiceOptions, 'omniUrl' | 'omniWorkspaceId' | 'omniRegion' | 'realtimeUrl'>): string {
+  const explicit = options.omniUrl?.trim();
+  if (explicit) return explicit;
+  const workspaceId = options.omniWorkspaceId?.trim();
+  if (workspaceId && /^[A-Za-z0-9-]+$/.test(workspaceId)) {
+    const region = options.omniRegion?.trim() || DEFAULT_OMNI_WORKSPACE_REGION;
+    if (/^[a-z0-9-]+$/i.test(region)) {
+      return `wss://${workspaceId}.${region}.maas.aliyuncs.com/api-ws/v1/realtime`;
+    }
+  }
+  return options.realtimeUrl || DEFAULT_REALTIME_ENDPOINT;
+}
+
+function resolveBailianOmniModel(options: Pick<BailianVoiceServiceOptions, 'omniModel' | 'omniUrl' | 'omniWorkspaceId'>): string {
+  const explicit = options.omniModel?.trim();
+  if (explicit) return explicit;
+  const workspaceId = options.omniWorkspaceId?.trim();
+  if (workspaceId && /^[A-Za-z0-9-]+$/.test(workspaceId)) {
+    return DEFAULT_OMNI_MODEL_WORKSPACE;
+  }
+  if (options.omniUrl?.includes('.maas.aliyuncs.com')) {
+    return DEFAULT_OMNI_MODEL_WORKSPACE;
+  }
+  return DEFAULT_OMNI_MODEL_LEGACY;
+}
 
 export class BailianVoiceService implements VoiceService {
   readonly provider = 'bailian';
@@ -193,8 +224,8 @@ export class BailianVoiceService implements VoiceService {
     this.request = options.request ?? fetch;
     this.realtimeUrl = options.realtimeUrl || DEFAULT_REALTIME_ENDPOINT;
     this.realtimeModel = options.realtimeModel || 'qwen3-asr-flash-realtime';
-    this.omniUrl = options.omniUrl || options.realtimeUrl || DEFAULT_REALTIME_ENDPOINT;
-    this.omniModel = options.omniModel || 'qwen3.5-omni-flash-realtime';
+    this.omniUrl = resolveBailianOmniEndpoint(options);
+    this.omniModel = resolveBailianOmniModel(options);
     this.omniVoice = options.omniVoice?.trim() || undefined;
     this.searchUrl = options.searchUrl || DEFAULT_RESPONSES_ENDPOINT;
     this.searchModel = options.searchModel || 'qwen3.8-max';
@@ -519,6 +550,8 @@ export function createVoiceServices(env: NodeJS.ProcessEnv = process.env): Voice
     realtimeModel: env.TB_VOICE_REALTIME_MODEL,
     omniUrl: env.TB_VOICE_OMNI_URL,
     omniModel: env.TB_VOICE_OMNI_MODEL,
+    omniWorkspaceId: env.TB_VOICE_OMNI_WORKSPACE_ID || env.DASHSCOPE_WORKSPACE_ID,
+    omniRegion: env.TB_VOICE_OMNI_REGION,
     omniVoice: env.TB_VOICE_OMNI_VOICE,
     searchUrl: env.TB_VOICE_SEARCH_URL,
     searchModel: env.TB_VOICE_SEARCH_MODEL,

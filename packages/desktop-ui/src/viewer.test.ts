@@ -501,6 +501,25 @@ test('zoomed touch tap after pinch-zoom + dynamic resize emits atomic video clic
     assert.equal(clicks.length, 1, 'Zoomed tap after leaked pinch pointer must emit exactly one atomic left click');
     assert.equal(clicks[0].button, 0);
     assert.equal(cmds.filter(c => c.op === 'pointer' && c.action === 'move').length, 0, 'Atomic video click must not emit spurious move/drag');
+
+    // 3. Real iOS WKWebView event order: pointerdown fires IMMEDIATELY BEFORE touchstart(touches.length=1).
+    // touchstart must NEVER clear the live finger or swallow the click!
+    const beforeIosTap = f.sent.length;
+    const onTouchStart = f.events.get('touch:touchstart')!;
+    const onTouchMove = f.events.get('touch:touchmove')!;
+    const onTouchEnd = f.events.get('touch:touchend')!;
+    touch.onpointerdown({ pointerType: 'touch', pointerId: 20, isPrimary: true, clientX: 206, clientY: 350, preventDefault() {} });
+    onTouchStart({ touches: [{ identifier: 20 }], preventDefault() {} });
+    touch.onpointermove({ pointerType: 'touch', pointerId: 20, clientX: 208, clientY: 352 });
+    onTouchMove({ touches: [{ identifier: 20 }], preventDefault() {} });
+    touch.onpointerup({ pointerType: 'touch', pointerId: 20, clientX: 208, clientY: 352 });
+    onTouchEnd({ touches: [] });
+    await f.flush();
+
+    const iosCmds = f.sent.slice(beforeIosTap).filter(b => b[0] === 1).map(b => JSON.parse(new TextDecoder().decode(new Uint8Array(b.slice(1)))));
+    const iosClicks = iosCmds.filter(c => c.op === 'pointer' && c.action === 'click');
+    assert.equal(iosClicks.length, 1, 'iOS WKWebView pointerdown->touchstart->pointerup must emit a real click');
+    assert.equal(iosClicks[0].button, 0);
     f.window.Desktop.disconnected();
   } finally {
     delete (globalThis as any).VideoDecoder;

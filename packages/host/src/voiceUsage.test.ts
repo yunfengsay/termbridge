@@ -53,6 +53,13 @@ test('voice usage summary aggregates valid local records and ignores malformed l
   });
 });
 
+test('qwen3.8-omni-flash-realtime estimates lower Beijing rates and separate audio/text output', () => {
+  const v38 = { ...usage, model: 'qwen3.8-omni-flash-realtime' };
+  const expected = Number(((228 * 1.5 + 108 * 6 + 9 * 4.5 + 32 * 12) / 1_000_000).toFixed(8));
+  assert.equal(estimateVoiceCostCny(v38), expected);
+  assert.ok(estimateVoiceCostCny(v38) < estimateVoiceCostCny(usage));
+});
+
 test('Volcengine usage is retained without fabricating an unpublished local price', () => {
   const path = join(mkdtempSync(join(tmpdir(), 'termbridge-volc-usage-')), 'usage.jsonl');
   const record = appendVoiceUsage(
