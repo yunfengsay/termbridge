@@ -8,15 +8,21 @@ import Security
 #endif
 
 /// Monitors OS network interface / route transitions (Wi-Fi <-> 5G, VPN/proxy flips)
-/// so active `TermbridgeClient` connections immediately probe liveness instead of
-/// waiting up to a full heartbeat interval on a half-open zombie socket.
-private final class NetworkPathObserver: @unchecked Sendable {
+/// so active `TermbridgeClient` connections immediately probe liveness and `RouteSelectionCache`
+/// invalidates stale LAN verdicts when switching networks.
+final class NetworkPathObserver: @unchecked Sendable {
   static let shared = NetworkPathObserver()
   static let pathDidChangeNotification = Notification.Name("TermbridgeClient.networkPathDidChange")
 
   private let monitor = NWPathMonitor()
   private let queue = DispatchQueue(label: "com.termbridge.network-path-monitor")
+  private let stateLock = NSLock()
   private var lastSignature: String?
+  private var _snapshot: NetworkPathSnapshot = .unknown
+
+  var currentSnapshot: NetworkPathSnapshot {
+    stateLock.withLock { _snapshot }
+  }
 
   private init() {
     monitor.pathUpdateHandler = { [weak self] path in
@@ -25,15 +31,192 @@ private final class NetworkPathObserver: @unchecked Sendable {
         .map { "\($0.type):\($0.name)" }
         .sorted()
         .joined(separator: ",")
-      let signature = "\(path.status)|\(interfaces)|\(path.isExpensive)|\(path.isConstrained)"
-      let previous = self.lastSignature
-      self.lastSignature = signature
-      guard previous != nil, previous != signature else { return }
+      let isCellularOnly = path.usesInterfaceType(.cellular)
+        && !path.usesInterfaceType(.wifi)
+        && !path.usesInterfaceType(.wiredEthernet)
+      let allowsLAN = path.status == .satisfied && !isCellularOnly
+      let signature = "\(path.status)|\(interfaces)|\(path.isExpensive)|\(path.isConstrained)|lan:\(allowsLAN)"
+      let nextSnapshot = NetworkPathSnapshot(signature: signature, allowsLAN: allowsLAN)
+      let changed = self.stateLock.withLock { () -> Bool in
+        let previous = self.lastSignature
+        self.lastSignature = signature
+        self._snapshot = nextSnapshot
+        return previous != nil && previous != signature
+      }
+      guard changed else { return }
+      RouteSelectionCache.shared.invalidateForNetworkChange(newSignature: signature)
       DispatchQueue.main.async {
         NotificationCenter.default.post(name: Self.pathDidChangeNotification, object: nil)
       }
     }
     monitor.start(queue: queue)
+  }
+}
+
+/// Single-flight background LAN reachability prober.
+/// Runs a bounded silent handshake against a profile's direct LAN route without interrupting
+/// the active Relay session; when LAN becomes reachable, caches the verdict and posts
+/// `.termbridgeDirectRouteDidBecomeAvailable` so preview pools and session lists can upgrade.
+final class SmartRouteProber: @unchecked Sendable {
+  static let shared = SmartRouteProber()
+
+  private final class ActiveProbe: TermbridgeClientListener {
+    let routeSetKey: String
+    let configuredSettings: ConnectionSettings
+    let directRoute: ConnectionRoute
+    let fallbackRelay: ConnectionRoute
+    let network: NetworkPathSnapshot
+    let onFinish: () -> Void
+    private var client: TermbridgeClient?
+    private var deadline: DispatchWorkItem?
+    private var settled = false
+
+    init(
+      configuredSettings: ConnectionSettings,
+      directRoute: ConnectionRoute,
+      fallbackRelay: ConnectionRoute,
+      network: NetworkPathSnapshot,
+      timeout: TimeInterval,
+      onFinish: @escaping () -> Void
+    ) {
+      self.routeSetKey = configuredSettings.routeSetKey
+      self.configuredSettings = configuredSettings
+      self.directRoute = directRoute
+      self.fallbackRelay = fallbackRelay
+      self.network = network
+      self.onFinish = onFinish
+
+      let directSettings = configuredSettings.applyingRoute(directRoute)
+      let probeClient = TermbridgeClient(
+        settings: directSettings,
+        listener: self,
+        acceptsPeerTools: false,
+        quietDiagnostics: true,
+        allowSmartRouteSelection: false
+      )
+      self.client = probeClient
+      let timer = DispatchWorkItem { [weak self] in
+        self?.complete(succeeded: false)
+      }
+      self.deadline = timer
+      DispatchQueue.main.asyncAfter(deadline: .now() + timeout, execute: timer)
+      probeClient.connect()
+    }
+
+    func cancel() {
+      complete(succeeded: false, recordFailure: false)
+    }
+
+    private func complete(succeeded: Bool, recordFailure: Bool = true) {
+      guard !settled else { return }
+      settled = true
+      deadline?.cancel()
+      deadline = nil
+      let oldClient = client
+      client = nil
+      oldClient?.disconnect()
+
+      if succeeded {
+        let upgraded = RouteSelectionCache.shared.recordDirectSuccess(
+          for: configuredSettings,
+          route: directRoute,
+          network: network
+        )
+        if upgraded {
+          DispatchQueue.main.async {
+            NotificationCenter.default.post(
+              name: .termbridgeDirectRouteDidBecomeAvailable,
+              object: nil,
+              userInfo: [
+                "profileID": self.configuredSettings.profileID,
+                "routeSetKey": self.routeSetKey,
+                "relayURL": self.directRoute.relayURL,
+              ]
+            )
+          }
+        }
+      } else if recordFailure {
+        RouteSelectionCache.shared.recordDirectFailure(
+          for: configuredSettings,
+          fallbackRelay: fallbackRelay,
+          network: network
+        )
+      }
+      onFinish()
+    }
+
+    func client(_ client: TermbridgeClient, changedState state: ConnectionState) {
+      guard self.client === client else { return }
+      switch state {
+      case .failed, .disconnected:
+        complete(succeeded: false)
+      default:
+        break
+      }
+    }
+
+    func clientIsReady(_ client: TermbridgeClient) {
+      guard self.client === client else { return }
+      // If no specific hostID is pinned, handshake readiness is sufficient.
+      if configuredSettings.hostID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        complete(succeeded: true)
+      }
+    }
+
+    func client(_ client: TermbridgeClient, receivedControl message: ControlMessage) {
+      guard self.client === client else { return }
+      if message.type == "error" {
+        complete(succeeded: false)
+        return
+      }
+      if message.type == "host_list_result" {
+        let targetHost = configuredSettings.hostID.trimmingCharacters(in: .whitespacesAndNewlines)
+        if targetHost.isEmpty {
+          complete(succeeded: true)
+          return
+        }
+        let hosts = message.hosts()
+        let selected = message.string("selectedHostId")
+        let matched = selected == targetHost || hosts.contains(where: { $0.hostID == targetHost })
+        complete(succeeded: matched)
+      }
+    }
+
+    func client(_ client: TermbridgeClient, receivedPTYOutput data: Data, sid: Int) {}
+  }
+
+  private let lock = NSLock()
+  private var inFlight: [String: ActiveProbe] = [:]
+
+  func probeIfNeeded(for settings: ConnectionSettings, force: Bool = false, timeout: TimeInterval = 0.75) {
+    let network = NetworkPathObserver.shared.currentSnapshot
+    guard let directRoute = RouteSelectionCache.shared.shouldBackgroundProbe(
+      for: settings,
+      network: network,
+      force: force
+    ), let fallbackRelay = settings.relayRoutes.first else {
+      return
+    }
+    let key = settings.routeSetKey
+    DispatchQueue.main.async { [weak self] in
+      guard let self else { return }
+      let shouldStart = self.lock.withLock { self.inFlight[key] == nil }
+      guard shouldStart else { return }
+      let probe = ActiveProbe(
+        configuredSettings: settings,
+        directRoute: directRoute,
+        fallbackRelay: fallbackRelay,
+        network: network,
+        timeout: timeout
+      ) { [weak self] in
+        self?.lock.withLock {
+          self?.inFlight.removeValue(forKey: key)
+        }
+      }
+      self.lock.withLock {
+        self.inFlight[key] = probe
+      }
+    }
   }
 }
 
@@ -66,7 +249,12 @@ final class TermbridgeClient: NSObject {
   static func setDiagnosticHandler(_ handler: DiagnosticHandler?) { diagnostics.set(handler) }
   private let diagnosticHandler: DiagnosticHandler?
   private let diagnosticID = UUID().uuidString
-  private let settings: ConnectionSettings
+  private let configuredSettings: ConnectionSettings
+  private let allowSmartRouteSelection: Bool
+  private var settings: ConnectionSettings
+  private var preReadyFallbackRoute: ConnectionRoute?
+  private var activeNetworkSnapshot: NetworkPathSnapshot = .unknown
+  private var directRaceTimer: DispatchWorkItem?
   private weak var listener: TermbridgeClientListener?
   private var urlSession: URLSession?
   private let socketLock = NSLock()
@@ -82,6 +270,9 @@ final class TermbridgeClient: NSObject {
   private var failureReported = false
   private var _transportError: NSError?
   var transportError: NSError? { socketLock.withLock { _transportError } }
+  var activeRoute: ConnectionRoute { socketLock.withLock { settings.primaryRoute } }
+  var isUsingDirectRoute: Bool { socketLock.withLock { settings.isDirectConnection } }
+  var activeEndpointURL: String { socketLock.withLock { settings.relayURL } }
   private let acceptsPeerTools: Bool
   private let quietDiagnostics: Bool
   private var loggedControlEvents: Set<String> = []
@@ -91,6 +282,7 @@ final class TermbridgeClient: NSObject {
     let session: URLSession?
     let timer: DispatchSourceTimer?
     let helloTimer: DispatchWorkItem?
+    let raceTimer: DispatchWorkItem?
     let pathObserver: NSObjectProtocol?
   }
 
@@ -122,8 +314,11 @@ final class TermbridgeClient: NSObject {
 
   init(settings: ConnectionSettings, listener: TermbridgeClientListener, acceptsPeerTools: Bool = false,
        quietDiagnostics: Bool = false,
+       allowSmartRouteSelection: Bool = true,
        diagnostics: DiagnosticHandler? = nil) {
+    self.configuredSettings = settings
     self.settings = settings
+    self.allowSmartRouteSelection = allowSmartRouteSelection
     self.listener = listener
     self.acceptsPeerTools = acceptsPeerTools
     self.quietDiagnostics = quietDiagnostics
@@ -152,6 +347,29 @@ final class TermbridgeClient: NSObject {
   }
 
   func connect() {
+    let network = NetworkPathObserver.shared.currentSnapshot
+    let plan: RouteConnectPlan = allowSmartRouteSelection
+      ? RouteSelectionCache.shared.plan(for: configuredSettings, network: network)
+      : .single(primary: configuredSettings.primaryRoute, fallback: nil, backgroundProbeDirect: nil)
+
+    let chosenRoute: ConnectionRoute
+    let fallbackRoute: ConnectionRoute?
+    let raceDeadline: TimeInterval?
+    let backgroundProbeDirect: ConnectionRoute?
+
+    switch plan {
+    case .single(let primary, let fallback, let bgProbe):
+      chosenRoute = primary
+      fallbackRoute = fallback
+      raceDeadline = nil
+      backgroundProbeDirect = bgProbe
+    case .race(let direct, let relay, let headStart):
+      chosenRoute = direct
+      fallbackRoute = relay
+      raceDeadline = headStart
+      backgroundProbeDirect = nil
+    }
+
     let canConnect = socketLock.withLock { () -> Bool in
       guard socket == nil else { return false }
       closedByClient = false
@@ -159,6 +377,9 @@ final class TermbridgeClient: NSObject {
       handshakeReadyEmitted = false
       _transportError = nil
       loggedControlEvents.removeAll()
+      settings = configuredSettings.applyingRoute(chosenRoute)
+      preReadyFallbackRoute = fallbackRoute
+      activeNetworkSnapshot = network
       return true
     }
     guard canConnect else { return }
@@ -167,12 +388,21 @@ final class TermbridgeClient: NSObject {
     diagnose("connect")
     emitState(.connecting)
 
-    guard let url = URL(string: settings.relayURL.trimmingCharacters(in: .whitespacesAndNewlines))
+    if backgroundProbeDirect != nil {
+      SmartRouteProber.shared.probeIfNeeded(for: configuredSettings)
+    }
+
+    openActiveTransport(directRaceDeadline: raceDeadline)
+  }
+
+  private func openActiveTransport(directRaceDeadline: TimeInterval?) {
+    let currentSettings = socketLock.withLock { settings }
+    guard let url = URL(string: currentSettings.relayURL.trimmingCharacters(in: .whitespacesAndNewlines))
     else {
       fail("Invalid relay URL")
       return
     }
-    if settings.isDirectConnection {
+    if currentSettings.isDirectConnection {
       let scheme = url.scheme?.lowercased() ?? ""
       guard ["ws", "wss"].contains(scheme), url.host != nil else {
         fail("Invalid direct URL"); return
@@ -181,7 +411,7 @@ final class TermbridgeClient: NSObject {
       // used as a fallback. Legacy WSS keeps Network.framework for its pinned TLS.
       let task: DirectRelayWebSocket = scheme == "ws" ? SocketWebSocket(url: url)
         : DirectWebSocket(url: url, parameters: DirectWebSocket.parameters(
-          fingerprint: settings.normalizedFingerprint, secure: true))
+          fingerprint: currentSettings.normalizedFingerprint, secure: true))
       task.onOpen = { [weak self, weak task] in
         guard let self, let task, self.isCurrentSocket(task) else { return }
         self.diagnose("websocket_open"); self.emitState(.authenticating)
@@ -203,21 +433,24 @@ final class TermbridgeClient: NSObject {
         task.cancel(with: .normalClosure, reason: nil)
         return
       }
+      if let directRaceDeadline {
+        armDirectRaceDeadline(for: task, seconds: directRaceDeadline)
+      }
       startPingTimer(for: task)
       task.resume(); receiveNext(from: task)
       return
     }
-    let configuration = Self.sessionConfiguration(for: settings)
+    let configuration = Self.sessionConfiguration(for: currentSettings)
     let queue = OperationQueue()
     queue.name = "com.termbridge.ios.urlsession"
     queue.maxConcurrentOperationCount = 1
     let session = URLSession(configuration: configuration, delegate: WeakSessionDelegate(owner: self), delegateQueue: queue)
     var request = URLRequest(url: url)
     if url.scheme?.lowercased() == "wss",
-      settings.isHostedRoom,
-      !settings.secret.isEmpty
+      currentSettings.isHostedRoom,
+      !currentSettings.secret.isEmpty
     {
-      request.setValue(settings.secret, forHTTPHeaderField: "X-Termbridge-Room-Key")
+      request.setValue(currentSettings.secret, forHTTPHeaderField: "X-Termbridge-Room-Key")
     }
     let task = session.webSocketTask(with: request)
     task.maximumMessageSize = 2 * 1024 * 1024
@@ -235,6 +468,70 @@ final class TermbridgeClient: NSObject {
     startPingTimer(for: task)
     task.resume()
     receiveNext(from: task)
+  }
+
+  private func armDirectRaceDeadline(for task: RelayWebSocket, seconds: TimeInterval) {
+    let work = DispatchWorkItem { [weak self, weak task] in
+      guard let self, let task else { return }
+      _ = self.attemptFallbackToRelayIfAvailable(
+        reason: "Direct LAN probe timed out (\(Int(seconds * 1000))ms); falling back to relay",
+        from: task
+      )
+    }
+    let installed = socketLock.withLock { () -> Bool in
+      guard socket === task, !closedByClient, !failureReported, !handshakeReadyEmitted, preReadyFallbackRoute != nil else {
+        return false
+      }
+      directRaceTimer?.cancel()
+      directRaceTimer = work
+      return true
+    }
+    if installed {
+      transportQueue.asyncAfter(deadline: .now() + seconds, execute: work)
+    }
+  }
+
+  /// Transparently switches from an unreachable direct LAN route to the profile's Relay route
+  /// before `handshakeReadyEmitted` is reached, without surfacing a transient failure to the caller.
+  private func attemptFallbackToRelayIfAvailable(reason: String, from task: RelayWebSocket?) -> Bool {
+    let transition = socketLock.withLock { () -> (tornDown: TornDownTransport, fallback: ConnectionRoute, network: NetworkPathSnapshot)? in
+      guard !closedByClient, !failureReported, !handshakeReadyEmitted,
+            let fallback = preReadyFallbackRoute else { return nil }
+      if let task, socket !== task { return nil }
+      preReadyFallbackRoute = nil
+      let oldTask = socket
+      let oldSession = urlSession
+      let oldTimer = pingTimer
+      let oldHello = helloConfirmTimer
+      let oldRace = directRaceTimer
+      socket = nil
+      urlSession = nil
+      pingTimer = nil
+      helloConfirmTimer = nil
+      directRaceTimer = nil
+      awaitingPongSequence = 0
+      loggedControlEvents.removeAll()
+      settings = configuredSettings.applyingRoute(fallback)
+      let tornDown = TornDownTransport(
+        task: oldTask,
+        session: oldSession,
+        timer: oldTimer,
+        helloTimer: oldHello,
+        raceTimer: oldRace,
+        pathObserver: nil
+      )
+      return (tornDown, fallback, activeNetworkSnapshot)
+    }
+    guard let transition else { return false }
+    RouteSelectionCache.shared.recordDirectFailure(
+      for: configuredSettings,
+      fallbackRelay: transition.fallback,
+      network: transition.network
+    )
+    diagnose("direct_fallback_to_relay", ["reason": String(reason.prefix(120))])
+    cancelTransport(transition.tornDown, closeCode: .normalClosure, reason: nil)
+    openActiveTransport(directRaceDeadline: nil)
+    return true
   }
 
   /// Internal test seam for deterministic concurrent lifecycle tests with a mock `RelayWebSocket`.
@@ -279,12 +576,15 @@ final class TermbridgeClient: NSObject {
       session: urlSession,
       timer: pingTimer,
       helloTimer: helloConfirmTimer,
+      raceTimer: directRaceTimer,
       pathObserver: pathObserverToken
     )
     socket = nil
     urlSession = nil
     pingTimer = nil
     helloConfirmTimer = nil
+    directRaceTimer = nil
+    preReadyFallbackRoute = nil
     pathObserverToken = nil
     handshakeReadyEmitted = false
     awaitingPongSequence = 0
@@ -299,6 +599,7 @@ final class TermbridgeClient: NSObject {
   ) {
     tornDown.timer?.cancel()
     tornDown.helloTimer?.cancel()
+    tornDown.raceTimer?.cancel()
     if let observer = tornDown.pathObserver {
       NotificationCenter.default.removeObserver(observer)
     }
@@ -314,7 +615,11 @@ final class TermbridgeClient: NSObject {
       object: nil,
       queue: .main
     ) { [weak self] _ in
-      self?.probeAlive(timeout: 2.0)
+      guard let self else { return }
+      self.probeAlive(timeout: 2.0)
+      if self.allowSmartRouteSelection && !self.isUsingDirectRoute && self.configuredSettings.hasSmartRouteCandidates {
+        SmartRouteProber.shared.probeIfNeeded(for: self.configuredSettings, force: true)
+      }
     }
     let previous = socketLock.withLock { () -> NSObjectProtocol? in
       let old = pathObserverToken
@@ -345,7 +650,8 @@ final class TermbridgeClient: NSObject {
       }
       return
     }
-    let queue = settings.isDirectConnection ? DispatchQueue.main : transportQueue
+    let isDirect = socketLock.withLock { settings.isDirectConnection }
+    let queue = isDirect ? DispatchQueue.main : transportQueue
     let boundedTimeout = max(0.5, min(10.0, timeout))
     let completionLock = NSLock()
     var settled = false
@@ -491,7 +797,11 @@ final class TermbridgeClient: NSObject {
           if shouldLog { diagnose(message.type) }
         }
         if message.type == "error" {
-          diagnose("server_rejected", ["cause": Self.failureCategory(message.string("message") ?? "")])
+          let detail = message.string("message") ?? ""
+          diagnose("server_rejected", ["cause": Self.failureCategory(detail)])
+          if attemptFallbackToRelayIfAvailable(reason: detail.isEmpty ? "Direct relay rejected request" : detail, from: task) {
+            return
+          }
         } else {
           // Any non-error control frame after `hello` (such as `host_list_result` or
           // `relay_topology`) confirms the relay accepted routing to the target Host.
@@ -508,7 +818,8 @@ final class TermbridgeClient: NSObject {
   }
 
   private func handleAuthentication(_ message: ControlMessage, task: RelayWebSocket) {
-    if message.bool("required") == true && settings.secret.isEmpty {
+    let currentSettings = socketLock.withLock { settings }
+    if message.bool("required") == true && currentSettings.secret.isEmpty {
       fail("This relay requires its shared password", from: task)
       return
     }
@@ -521,12 +832,12 @@ final class TermbridgeClient: NSObject {
     do {
       response = try FrameCodec.control([
         "t": .string("auth_response"),
-        "mac": .string(HMACHelper.sha256Hex(secret: settings.secret, nonce: nonce)),
+        "mac": .string(HMACHelper.sha256Hex(secret: currentSettings.secret, nonce: nonce)),
       ])
       hello = try FrameCodec.control([
         "t": .string("hello"),
         "role": .string("client"),
-        "hostId": .string(settings.hostID.trimmingCharacters(in: .whitespacesAndNewlines)),
+        "hostId": .string(currentSettings.hostID.trimmingCharacters(in: .whitespacesAndNewlines)),
         "name": .string(clientName),
         "wantsHosts": .bool(true),
         "wantsTopology": .bool(true),
@@ -573,16 +884,26 @@ final class TermbridgeClient: NSObject {
   }
 
   private func confirmHandshakeReady(for task: RelayWebSocket) {
-    let shouldEmit = socketLock.withLock { () -> Bool in
+    let readyMeta = socketLock.withLock { () -> (route: ConnectionRoute, network: NetworkPathSnapshot)? in
       guard socket === task, !closedByClient, !failureReported, !handshakeReadyEmitted else {
-        return false
+        return nil
       }
       handshakeReadyEmitted = true
       helloConfirmTimer?.cancel()
       helloConfirmTimer = nil
-      return true
+      directRaceTimer?.cancel()
+      directRaceTimer = nil
+      preReadyFallbackRoute = nil
+      return (settings.primaryRoute, activeNetworkSnapshot)
     }
-    guard shouldEmit else { return }
+    guard let readyMeta else { return }
+    if allowSmartRouteSelection && configuredSettings.hasSmartRouteCandidates && readyMeta.route.isDirectConnection {
+      RouteSelectionCache.shared.recordDirectSuccess(
+        for: configuredSettings,
+        route: readyMeta.route,
+        network: readyMeta.network
+      )
+    }
     emitState(.connected)
     emit { $0.clientIsReady(self) }
   }
@@ -606,7 +927,8 @@ final class TermbridgeClient: NSObject {
   }
 
   private func startPingTimer(for task: RelayWebSocket) {
-    let queue = settings.isDirectConnection ? DispatchQueue.main : transportQueue
+    let isDirect = socketLock.withLock { settings.isDirectConnection }
+    let queue = isDirect ? DispatchQueue.main : transportQueue
     let timer = DispatchSource.makeTimerSource(queue: queue)
     timer.schedule(deadline: .now() + 15, repeating: 15)
     timer.setEventHandler { [weak self, weak task] in
@@ -658,17 +980,31 @@ final class TermbridgeClient: NSObject {
   }
 
   private func fail(_ error: Error, from task: RelayWebSocket? = nil) {
+    if attemptFallbackToRelayIfAvailable(reason: error.localizedDescription, from: task) {
+      return
+    }
     let nsError = error as NSError
-    let transition = socketLock.withLock { () -> (tornDown: TornDownTransport, httpStatus: Int?)? in
+    let transition = socketLock.withLock { () -> (tornDown: TornDownTransport, httpStatus: Int?, droppedDirect: (relay: ConnectionRoute, network: NetworkPathSnapshot)?)? in
       guard !closedByClient, !failureReported else { return nil }
       if let task, socket !== task { return nil }
       failureReported = true
       _transportError = nsError
       let httpStatus = ((socket as? URLSessionWebSocketTask)?.response as? HTTPURLResponse)?.statusCode
+      let droppedDirect: (ConnectionRoute, NetworkPathSnapshot)? =
+        (allowSmartRouteSelection && settings.isDirectConnection && configuredSettings.hasSmartRouteCandidates)
+        ? configuredSettings.relayRoutes.first.map { ($0, activeNetworkSnapshot) }
+        : nil
       let tornDown = extractTransportLocked()
-      return (tornDown, httpStatus)
+      return (tornDown, httpStatus, droppedDirect)
     }
     guard let transition else { return }
+    if let dropped = transition.droppedDirect {
+      RouteSelectionCache.shared.recordDirectFailure(
+        for: configuredSettings,
+        fallbackRelay: dropped.relay,
+        network: dropped.network
+      )
+    }
     var fields = ["domain": nsError.domain, "code": String(nsError.code)]
     if let httpStatus = transition.httpStatus { fields["httpStatus"] = String(httpStatus) }
     else if let status = DirectSocketError.httpStatus(of: error) { fields["httpStatus"] = String(status) }
@@ -684,15 +1020,29 @@ final class TermbridgeClient: NSObject {
   }
 
   private func fail(_ message: String, from task: RelayWebSocket? = nil) {
-    let tornDown = socketLock.withLock { () -> TornDownTransport? in
+    if attemptFallbackToRelayIfAvailable(reason: message, from: task) {
+      return
+    }
+    let transition = socketLock.withLock { () -> (tornDown: TornDownTransport, droppedDirect: (relay: ConnectionRoute, network: NetworkPathSnapshot)?)? in
       guard !closedByClient, !failureReported else { return nil }
       if let task, socket !== task { return nil }
       failureReported = true
-      return extractTransportLocked()
+      let droppedDirect: (ConnectionRoute, NetworkPathSnapshot)? =
+        (allowSmartRouteSelection && settings.isDirectConnection && configuredSettings.hasSmartRouteCandidates)
+        ? configuredSettings.relayRoutes.first.map { ($0, activeNetworkSnapshot) }
+        : nil
+      return (extractTransportLocked(), droppedDirect)
     }
-    guard let tornDown else { return }
+    guard let transition else { return }
+    if let dropped = transition.droppedDirect {
+      RouteSelectionCache.shared.recordDirectFailure(
+        for: configuredSettings,
+        fallbackRelay: dropped.relay,
+        network: dropped.network
+      )
+    }
     diagnose("failed", ["cause": Self.failureCategory(message)])
-    cancelTransport(tornDown, closeCode: .protocolError, reason: Data(message.utf8.prefix(100)))
+    cancelTransport(transition.tornDown, closeCode: .protocolError, reason: Data(message.utf8.prefix(100)))
     emitState(.failed(message))
   }
 
@@ -711,13 +1061,14 @@ final class TermbridgeClient: NSObject {
     guard let diagnosticHandler else { return }
     // Repeated offline retries suppress routine handshake chatter; log once a connection recovers.
     if quietDiagnostics && !["session_list_result", "host_list_result"].contains(event) { return }
-    let url = URLComponents(string: settings.relayURL)
+    let currentSettings = socketLock.withLock { settings }
+    let url = URLComponents(string: currentSettings.relayURL)
     var fields = ["attempt": diagnosticID,
       "endpoint": "\(url?.scheme ?? "invalid")://\(url?.host ?? "invalid"):\(url?.port ?? (url?.scheme == "wss" ? 443 : 80))",
-      "mode": settings.isDirectConnection ? "direct" : "relay",
-      "transport": !settings.isDirectConnection ? "urlsession" : url?.scheme?.lowercased() == "ws" ? "socket" : "network",
-      "passwordConfigured": String(!settings.secret.isEmpty), "hostConfigured": String(!settings.hostID.isEmpty),
-      "tlsPinConfigured": String(!settings.tlsFingerprint.isEmpty)]
+      "mode": currentSettings.isDirectConnection ? "direct" : "relay",
+      "transport": !currentSettings.isDirectConnection ? "urlsession" : url?.scheme?.lowercased() == "ws" ? "socket" : "network",
+      "passwordConfigured": String(!currentSettings.secret.isEmpty), "hostConfigured": String(!currentSettings.hostID.isEmpty),
+      "tlsPinConfigured": String(!currentSettings.tlsFingerprint.isEmpty)]
     fields.merge(extra) { _, new in new }
     diagnosticHandler("connection.\(event)", fields)
   }
@@ -759,6 +1110,9 @@ extension TermbridgeClient {
   }
 
   private func didClose(_ task: RelayWebSocket, code closeCode: URLSessionWebSocketTask.CloseCode, reason: Data?) {
+    if attemptFallbackToRelayIfAvailable(reason: "Direct socket closed (\(closeCode.rawValue))", from: task) {
+      return
+    }
     let transition = socketLock.withLock { () -> (tornDown: TornDownTransport, shouldEmitDisconnected: Bool)? in
       guard socket === task else { return nil }
       let shouldEmit = !closedByClient && !failureReported
@@ -801,9 +1155,10 @@ extension TermbridgeClient {
     challenge: URLAuthenticationChallenge,
     completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
   ) {
-    let fingerprint = settings.normalizedFingerprint
+    let currentSettings = socketLock.withLock { settings }
+    let fingerprint = currentSettings.normalizedFingerprint
     guard !fingerprint.isEmpty,
-      settings.relayURL.lowercased().hasPrefix("wss://"),
+      currentSettings.relayURL.lowercased().hasPrefix("wss://"),
       challenge.protectionSpace.authenticationMethod == NSURLAuthenticationMethodServerTrust,
       let trust = challenge.protectionSpace.serverTrust,
       let chain = SecTrustCopyCertificateChain(trust) as? [SecCertificate],

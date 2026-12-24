@@ -79,8 +79,11 @@ final class GlobalConversationViewModel: ObservableObject {
   private var fatal = false
   var started = false
 
-  init(profileID: UUID? = nil) {
+  init(profileID: UUID? = nil, initialDraft: String? = nil) {
     self.profileID = profileID
+    if let initialDraft, !initialDraft.isEmpty {
+      self.draft = initialDraft
+    }
     call.send = { [weak self] fields in
       self?.client?.sendControl(fields) == true
     }

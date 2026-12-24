@@ -139,6 +139,9 @@ final class AgentChatViewModel: ObservableObject {
     }
     if let client, connected {
       client.probeAlive(timeout: 2.0)
+      if !client.isUsingDirectRoute && settings.hasSmartRouteCandidates {
+        SmartRouteProber.shared.probeIfNeeded(for: settings, force: true)
+      }
     } else if client == nil {
       reconnectWork?.cancel()
       reconnectWork = nil

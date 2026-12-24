@@ -5,9 +5,26 @@ import UIKit
 import WidgetKit
 #endif
 
+struct ProjectDirectoryEntry: Identifiable, Hashable {
+  let name: String
+  let isDirectory: Bool
+  var id: String { "\(isDirectory ? "d" : "f"):\(name)" }
+}
+
+struct ProjectDirectoryListing {
+  let resolvedPath: String
+  let entries: [ProjectDirectoryEntry]
+  let truncated: Bool
+}
+
 @MainActor
 final class SessionListViewModel: ObservableObject {
   @Published private(set) var sessions: [SessionInfo] = []
+  @Published private(set) var projects: [ProjectRecord] = []
+  @Published private(set) var availableProjectDirectories: [String] = []
+  @Published private(set) var availableProjectWorkspaces: [String] = []
+  @Published private(set) var hasLoadedProjects = false
+  @Published var projectError: String?
   @Published private(set) var agents: [String] = []
   @Published private(set) var hosts: [HostInfo] = []
   @Published private(set) var connectionState: ConnectionState = .disconnected
@@ -17,11 +34,15 @@ final class SessionListViewModel: ObservableObject {
   /// sidebar reads this instead of re-reading storage during a view update.
   @Published private(set) var profiles = SettingsStore.profiles()
   @Published private(set) var phoneActions: IOSPhoneActionCenter
+  @Published private(set) var activeTransportIsDirect = false
 
   private var client: TermbridgeClient?
   private var reconnectWork: DispatchWorkItem?
   private var pollWork: DispatchWorkItem?
   private var phoneActionsCancellable: AnyCancellable?
+  private var directUpgradeObserver: NSObjectProtocol?
+  private var projectMutationCompletions: [String: (Result<ProjectRecord?, Error>) -> Void] = [:]
+  private var directoryListCompletions: [String: (Result<ProjectDirectoryListing, Error>) -> Void] = [:]
   private var started = false
   private var loaded = false
   private var fatal = false
@@ -32,8 +53,31 @@ final class SessionListViewModel: ObservableObject {
     let initial = SettingsStore.load()
     activeProfile = initial
     profiles = SettingsStore.profiles()
+    activeTransportIsDirect = initial.isDirectConnection
     phoneActions = IOSPhoneActionCenter.scoped(to: initial)
     bindPhoneActions(phoneActions)
+    directUpgradeObserver = NotificationCenter.default.addObserver(
+      forName: .termbridgeDirectRouteDidBecomeAvailable,
+      object: nil,
+      queue: .main
+    ) { [weak self] note in
+      Task { @MainActor [weak self] in
+        guard let self, self.started else { return }
+        if let key = note.userInfo?["routeSetKey"] as? String, key != self.activeProfile.routeSetKey {
+          return
+        }
+        guard self.activeProfile.hasSmartRouteCandidates,
+              !self.activeTransportIsDirect else { return }
+        self.consecutiveReconnectFailures = 0
+        self.connectNow()
+      }
+    }
+  }
+
+  deinit {
+    if let observer = directUpgradeObserver {
+      NotificationCenter.default.removeObserver(observer)
+    }
   }
 
   private func bindPhoneActions(_ center: IOSPhoneActionCenter) {
@@ -93,12 +137,132 @@ final class SessionListViewModel: ObservableObject {
     client.sendControl(["t": .string("agents")])
   }
 
+  func refreshProjects(includeSuggestions: Bool = false) {
+    guard let client, isConnected else {
+      if !isConnected {
+        consecutiveReconnectFailures = 0
+        connectNow()
+      }
+      return
+    }
+    var fields: [String: MessagePackValue] = [
+      "t": .string("projects_list"),
+      "requestId": .string("proj-list-\(UUID().uuidString.prefix(8))"),
+    ]
+    if includeSuggestions {
+      fields["includeSuggestions"] = .bool(true)
+    }
+    client.sendControl(fields)
+  }
+
+  func project(withID id: String) -> ProjectRecord? {
+    projects.first { $0.id == id }
+  }
+
+  func saveProject(
+    id: String? = nil,
+    name: String,
+    icon: String,
+    color: String,
+    pinned: Bool,
+    cwd: String?,
+    workspace: String?,
+    notes: String?,
+    createDirectory: Bool = false,
+    completion: ((Result<ProjectRecord?, Error>) -> Void)? = nil
+  ) {
+    guard let client, isConnected else {
+      let err = NSError(
+        domain: "TermbridgeProjects", code: -1,
+        userInfo: [NSLocalizedDescriptionKey: "未连接到 Mac 主机，无法保存项目"]
+      )
+      projectError = err.localizedDescription
+      completion?(.failure(err))
+      return
+    }
+    let requestID = "proj-save-\(UUID().uuidString.prefix(10))"
+    if let completion {
+      projectMutationCompletions[requestID] = completion
+    }
+    var fields: [String: MessagePackValue] = [
+      "t": .string("project_upsert"),
+      "requestId": .string(requestID),
+      "name": .string(name.trimmingCharacters(in: .whitespacesAndNewlines)),
+      "icon": .string(icon),
+      "color": .string(color),
+      "pinned": .bool(pinned),
+      "cwd": .string(cwd?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""),
+      "workspace": .string(workspace?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""),
+      "notes": .string(notes?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""),
+    ]
+    if let id, !id.isEmpty {
+      fields["id"] = .string(id)
+    }
+    if createDirectory {
+      fields["createDirectory"] = .bool(true)
+    }
+    client.sendControl(fields)
+  }
+
+  func toggleProjectPin(_ project: ProjectRecord) {
+    saveProject(
+      id: project.id,
+      name: project.name,
+      icon: project.icon,
+      color: project.color,
+      pinned: !project.pinned,
+      cwd: project.cwd,
+      workspace: project.workspace,
+      notes: project.notes
+    )
+  }
+
+  func deleteProject(_ project: ProjectRecord) {
+    guard let client, isConnected else {
+      projectError = "未连接到 Mac 主机，无法删除项目"
+      return
+    }
+    let requestID = "proj-del-\(UUID().uuidString.prefix(10))"
+    projects.removeAll { $0.id == project.id }
+    client.sendControl([
+      "t": .string("project_delete"),
+      "requestId": .string(requestID),
+      "id": .string(project.id),
+    ])
+  }
+
+  func listProjectDirectory(
+    projectID: String,
+    relativePath: String,
+    completion: @escaping (Result<ProjectDirectoryListing, Error>) -> Void
+  ) {
+    guard let client, isConnected else {
+      completion(.failure(NSError(
+        domain: "TermbridgeProjects", code: -1,
+        userInfo: [NSLocalizedDescriptionKey: "未连接到 Mac 主机"]
+      )))
+      return
+    }
+    let requestID = "proj-dir-\(UUID().uuidString.prefix(10))"
+    directoryListCompletions[requestID] = completion
+    let cleanPath = relativePath.trimmingCharacters(in: .whitespacesAndNewlines)
+    client.sendControl([
+      "t": .string("session_directory_list"),
+      "requestId": .string(requestID),
+      "sessionId": .string("project:\(projectID)"),
+      "path": .string(cleanPath.isEmpty ? "." : cleanPath),
+    ])
+  }
+
   /// Foreground return probe: verifies the existing socket is alive rather than
   /// assuming a half-open backgrounded connection can still deliver frames.
   func handleForegroundReturn() {
     guard started else { return }
     if let client, isConnected {
       client.probeAlive(timeout: 2.0)
+      if !client.isUsingDirectRoute && activeProfile.hasSmartRouteCandidates {
+        SmartRouteProber.shared.probeIfNeeded(for: activeProfile, force: true)
+      }
       refresh()
     } else {
       consecutiveReconnectFailures = 0
@@ -107,9 +271,16 @@ final class SessionListViewModel: ObservableObject {
   }
 
   func settingsDidChange() {
+    RouteSelectionCache.shared.reset()
     loaded = false
+    hasLoadedProjects = false
     consecutiveReconnectFailures = 0
     sessions = []
+    projects = []
+    availableProjectDirectories = []
+    availableProjectWorkspaces = []
+    projectMutationCompletions.removeAll()
+    directoryListCompletions.removeAll()
     agents = []
     hosts = []
     activeProfile = SettingsStore.load()
@@ -213,12 +384,18 @@ extension SessionListViewModel: TermbridgeClientListener {
   nonisolated func clientIsReady(_ client: TermbridgeClient) {
     Task { @MainActor in
       guard self.client === client else { return }
+      self.activeTransportIsDirect = client.isUsingDirectRoute
       client.sendControl(["t": .string("session_list")])
       phoneActions.connect { [weak client] fields in
         client?.sendControl(fields) == true
       }
       client.sendControl(["t": .string(RemoteDesktopProtocol.subscribe), "deviceId": .string(UIDevice.current.identifierForVendor?.uuidString ?? activeProfile.profileID.uuidString), "foreground": .bool(true)])
       client.sendControl(["t": .string("agents")])
+      client.sendControl([
+        "t": .string("projects_list"),
+        "requestId": .string("proj-init-\(UUID().uuidString.prefix(8))"),
+        "includeSuggestions": .bool(true),
+      ])
     }
   }
 
@@ -271,6 +448,70 @@ extension SessionListViewModel: TermbridgeClientListener {
         #endif
         schedulePoll()
       case "agents_result": agents = Array(Set(message.strings("names"))).sorted()
+      case "projects_list_result":
+        hasLoadedProjects = true
+        if let err = message.string("error"), !err.isEmpty {
+          projectError = err
+        } else {
+          projects = message.projects()
+        }
+        let dirs = message.strings("availableDirectories")
+        if !dirs.isEmpty { availableProjectDirectories = dirs }
+        let workspaces = message.strings("availableWorkspaces")
+        if !workspaces.isEmpty { availableProjectWorkspaces = workspaces }
+      case "project_mutate_result":
+        let reqID = message.string("requestId") ?? ""
+        let completion = projectMutationCompletions.removeValue(forKey: reqID)
+        let ok = message.bool("ok") ?? false
+        if ok {
+          let updated = message.project()
+          if let updated {
+            if let idx = projects.firstIndex(where: { $0.id == updated.id }) {
+              projects[idx] = updated
+            } else {
+              projects.insert(updated, at: 0)
+            }
+          } else if let deletedID = message.string("deletedId") {
+            projects.removeAll { $0.id == deletedID }
+          }
+          completion?(.success(updated))
+        } else {
+          let detail = message.string("error") ?? "保存项目失败"
+          projectError = detail
+          completion?(.failure(NSError(
+            domain: "TermbridgeProjects", code: -2,
+            userInfo: [NSLocalizedDescriptionKey: detail]
+          )))
+        }
+      case "session_directory_result":
+        if let reqID = message.string("requestId"),
+           let completion = directoryListCompletions.removeValue(forKey: reqID) {
+          if let err = message.string("error"), !err.isEmpty {
+            completion(.failure(NSError(
+              domain: "TermbridgeProjects", code: -3,
+              userInfo: [NSLocalizedDescriptionKey: err]
+            )))
+          } else {
+            let resolvedPath = message.string("path") ?? ""
+            let truncated = message.bool("truncated") ?? false
+            var entries: [ProjectDirectoryEntry] = []
+            if case .array(let rawItems) = message.fields["entries"] {
+              for item in rawItems {
+                if let map = item.mapValue, let name = map["name"]?.stringValue {
+                  entries.append(ProjectDirectoryEntry(
+                    name: name,
+                    isDirectory: map["directory"]?.boolValue ?? false
+                  ))
+                }
+              }
+            }
+            completion(.success(ProjectDirectoryListing(
+              resolvedPath: resolvedPath,
+              entries: entries,
+              truncated: truncated
+            )))
+          }
+        }
       case "error":
         let detail = message.string("message") ?? "Host rejected the request"
         client.disconnect()

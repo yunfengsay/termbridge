@@ -65,6 +65,7 @@ export interface ControlToolEnvironment {
   inspectImages(question: string, assetIds?: string[]): Promise<Record<string, unknown>>;
   workspaceFiles(action: WorkspaceFileAction, path: string, options?: WorkspaceFileOptions): Promise<Record<string, unknown>>;
   brainMemory?(args: Record<string, unknown>): Promise<Record<string, unknown>>;
+  manageProjects?(args: Record<string, unknown>): Promise<Record<string, unknown>>;
   phoneAction(request: PhoneActionRequest, callId: string): Promise<Record<string, unknown>>;
   homeAssistant(args: Record<string, unknown>, callId: string): Promise<Record<string, unknown>>;
   dispatchAgent(

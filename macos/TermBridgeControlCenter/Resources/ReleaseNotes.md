@@ -1,3 +1,13 @@
+## TermBridge 0.3.73
+
+- **同局域网自动直连优先（macOS / iOS / Host）**：
+  - 当检测到手机、Mac 客户端与目标 Host 处于同一内网时，连接建立前自动并发竞速探测内网直连候选地址（`SmartRouteProber` + `RouteSelectionCache`），优先直连内网并缓存最优路径，无需手动切换或反复绕行公网中继；切回前台或内网恢复可用时自动触发重探与无缝升级直连，并在连接状态清晰标识「内网 / 中继」。
+- **内置 Host 极速图片预览与按需无损原图**：
+  - `session_file_read` 新增按需快速缩放预览通道（`previewMaxDimension` + 预览 LRU 缓存 + 304 校验），大幅缩短局域网与弱网下大图加载等待时间，支持首屏秒开并在需要时一键加载无损原图。
+- **内置 Host 新增可选「项目管理」协议与 Global Brain 全权管理能力**：
+  - Host 新增原子持久化 `ProjectStore`（`~/.termbridge/projects.json`，不使用时零落盘），支持 `projects_list` / `project_upsert` / `project_delete` 跨端实时广播、按目录前缀与 Herdr/Rex 工作区自动关联在线会话，并支持以 `project:<id>` 直接打开项目目录预览与 Git 代码改动 Review、`session_create` 自动展开 `~/` 目录启动新会话。
+  - Global Brain 注册共享工具 `manage_projects`（文本、语音与本地 Agy 均支持列表/查看/新建/更新/置顶/删除项目，删除仅移除元数据不动磁盘文件），并在存在项目时自动注入有界 `[Projects]` 上下文以便派发任务直达目标项目目录。
+
 ## TermBridge 0.3.72
 
 - **macOS 首次打开独立窗口全面升级 Liquid Glass 液态玻璃材质**：

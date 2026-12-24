@@ -36,11 +36,11 @@ struct ArtifactPreviewView: View {
             if progress > 0 && progress < 1 {
               ProgressView(value: progress)
                 .frame(maxWidth: 220)
-              Text("\(Int((progress * 100).rounded()))%")
+              Text("\(reader.isUsingDirectRoute ? "内网直连" : "中继") · \(Int((progress * 100).rounded()))%")
                 .font(.caption.monospacedDigit())
                 .foregroundStyle(.secondary)
             } else {
-              ProgressView("正在读取文件…")
+              ProgressView(reader.isUsingDirectRoute ? "内网直连读取中…" : "正在读取文件…")
             }
           }
           .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -75,6 +75,12 @@ struct ArtifactPreviewView: View {
           if supportsSourceToggle {
             Button(showRawSource ? "渲染视图" : "源码") {
               showRawSource.toggle()
+            }
+            .font(.subheadline)
+          }
+          if case .loaded(let file) = reader.state, file.isPreview {
+            Button("原图") {
+              reader.loadOriginal()
             }
             .font(.subheadline)
           }
@@ -190,7 +196,11 @@ struct ArtifactPreviewView: View {
           .foregroundStyle(Color.accentColor)
       }
       Spacer(minLength: 4)
-      Text(ByteCountFormatter.string(fromByteCount: Int64(file.size), countStyle: .file))
+      Text(
+        file.isPreview
+          ? "预览 · 原图 \(ByteCountFormatter.string(fromByteCount: Int64(file.originalSize), countStyle: .file))"
+          : ByteCountFormatter.string(fromByteCount: Int64(file.size), countStyle: .file)
+      )
         .font(.caption2.monospacedDigit())
         .foregroundStyle(.secondary)
     }

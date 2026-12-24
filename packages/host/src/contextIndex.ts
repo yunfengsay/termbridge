@@ -413,6 +413,47 @@ export class AgentContextIndex {
     return clipPromptWithFooter(lines.join('\n'), footer);
   }
 
+  /**
+   * Compact baseline specifically for the realtime voice frontend (e.g. Qwen-Omni).
+   * Keeps active session names/statuses (for accurate ASR/pronunciation/pronouns) and recent
+   * Global turns while leaving verbose terminal previews, historical direct messages, and full
+   * task prompts strictly to `fork_execution` where live tools run.
+   */
+  buildVoiceFrontendContext(input: {
+    messages: GlobalContextMessage[];
+    now?: number;
+    timeZone?: string;
+  }): string {
+    const now = input.now ?? Date.now();
+    const timeZone = validTimeZone(input.timeZone || Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC');
+    const records = this.ranked('', now);
+    const working = records.filter((record) => record.status === 'working').length;
+    const done = records.filter((record) => record.status === 'done').length;
+    const lines: string[] = [
+      `Host local time: ${formatLocalTime(now, timeZone)} (${timeZone}).`,
+      `Active TB roster: ${records.length} sessions (${working} working, ${done} done).`,
+    ];
+    if (records.length > 0) {
+      lines.push('Active sessions (name/agent/status only; use fork_execution for live details):');
+      for (const record of records.slice(0, 24)) {
+        const name = cleanInline(preferredContextName(record), 60);
+        const agent = cleanInline(record.agent || record.command, 32);
+        const ws = cleanInline(record.workspace || '', 40);
+        const wsPart = ws && ws !== name ? `, ws=${ws}` : '';
+        lines.push(`- ${name} (${agent}, ${record.status}${wsPart})`);
+      }
+    }
+    const recentMessages = input.messages.slice(-4);
+    if (recentMessages.length > 0) {
+      lines.push('', 'Recent Global turns:');
+      for (const message of recentMessages) {
+        const speaker = message.role === 'user' ? 'user' : 'assistant';
+        lines.push(`- ${speaker}: ${cleanInline(message.text, 220)}`);
+      }
+    }
+    return lines.join('\n').slice(0, 2_800);
+  }
+
   private read(): AgentContextSnapshot {
     if (!existsSync(this.path)) return { generatedAt: 0, records: [], userMessages: [] };
     try {

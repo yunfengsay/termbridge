@@ -125,6 +125,52 @@ struct ConnectionSettings: Equatable, Identifiable {
     return routes
   }
 
+  var directRoutes: [ConnectionRoute] {
+    allRoutes.filter { $0.isDirectConnection && !$0.relayURL.isEmpty }
+  }
+
+  var relayRoutes: [ConnectionRoute] {
+    allRoutes.filter { !$0.isDirectConnection && !$0.relayURL.isEmpty }
+  }
+
+  var hasSmartRouteCandidates: Bool {
+    !directRoutes.isEmpty && !relayRoutes.isEmpty
+  }
+
+  /// Stable non-secret key identifying this profile's Host ID and configured route URLs/pins.
+  var routeSetKey: String {
+    let host = hostID.trimmingCharacters(in: .whitespacesAndNewlines)
+    let routeDesc = allRoutes
+      .map { "\($0.relayURL.lowercased())|\($0.tlsFingerprint)|\($0.mode?.rawValue ?? "auto")" }
+      .sorted()
+      .joined(separator: ";")
+    let raw = "\(host)||\(routeDesc)"
+    return SHA256.hash(data: Data(raw.utf8)).map { String(format: "%02x", $0) }.joined()
+  }
+
+  func applyingRoute(_ route: ConnectionRoute) -> ConnectionSettings {
+    let target = route.normalized()
+    guard !target.relayURL.isEmpty else { return normalized() }
+    return ConnectionSettings(
+      profileID: profileID,
+      relayURL: target.relayURL,
+      hostID: hostID,
+      secret: target.secret,
+      tlsFingerprint: target.tlsFingerprint,
+      hostName: hostName,
+      mode: target.mode,
+      origin: origin,
+      alternateRoutes: alternateRoutes
+    ).normalized()
+  }
+
+  func removingAlternateRoute(_ route: ConnectionRoute) -> ConnectionSettings {
+    let target = route.normalized()
+    var next = normalized()
+    next.alternateRoutes.removeAll { $0.sameURL(as: target) }
+    return next.normalized()
+  }
+
   var routeSummary: String {
     let alternates = allRoutes.dropFirst()
     guard !alternates.isEmpty else { return channelLabel }
@@ -437,6 +483,7 @@ struct ConnectionProfileState: Equatable {
 
 extension Notification.Name {
   static let termbridgeSettingsDidChange = Notification.Name("termbridge.settings.changed")
+  static let termbridgeDirectRouteDidBecomeAvailable = Notification.Name("termbridge.route.directBecameAvailable")
 }
 
 enum SettingsStore {
@@ -809,4 +856,189 @@ struct DesktopCredentialStore {
     guard status == errSecSuccess else { throw NSError(domain: NSOSStatusErrorDomain, code: Int(status)) }
   }
   func clear() { SecItemDelete(query as CFDictionary) }
+}
+
+/// Snapshot of the OS network path used to scope cached LAN reachability verdicts.
+struct NetworkPathSnapshot: Equatable, Sendable {
+  let signature: String
+  let allowsLAN: Bool
+
+  static let unknown = NetworkPathSnapshot(signature: "unknown", allowsLAN: true)
+}
+
+/// Immediate connection plan produced by `RouteSelectionCache` for a multi-route profile.
+enum RouteConnectPlan: Equatable, Sendable {
+  case single(primary: ConnectionRoute, fallback: ConnectionRoute?, backgroundProbeDirect: ConnectionRoute?)
+  case race(direct: ConnectionRoute, relay: ConnectionRoute, headStart: TimeInterval)
+}
+
+/// Network-path-scoped LAN preference cache.
+/// - Cellular-only paths (`allowsLAN == false`) skip LAN probing in 0ms and connect straight to Relay.
+/// - Fresh verified LAN routes connect directly in 0ms, keeping Relay as a transparent pre-ready failover.
+/// - Unknown Wi-Fi/Ethernet paths use a staggered Happy-Eyeballs race (350ms LAN head start).
+/// - External Wi-Fi where LAN failed caches Relay with exponential backoff (45s -> 90s -> 120s) so
+///   opening sessions never pays repeated probe penalties, and re-probes silently in the background.
+final class RouteSelectionCache: @unchecked Sendable {
+  static let shared = RouteSelectionCache()
+
+  static let directSuccessTTL: TimeInterval = 300
+  static let relayReprobeBaseTTL: TimeInterval = 45
+  static let relayReprobeMaxTTL: TimeInterval = 120
+  static let raceHeadStart: TimeInterval = 0.35
+
+  private enum Verdict {
+    case direct(route: ConnectionRoute, verifiedAt: Date)
+    case relay(route: ConnectionRoute, checkedAt: Date, consecutiveFailures: Int)
+  }
+
+  private struct CacheKey: Hashable {
+    let routeSetKey: String
+    let networkSignature: String
+  }
+
+  private let lock = NSLock()
+  private let now: @Sendable () -> Date
+  private var entries: [CacheKey: Verdict] = [:]
+
+  init(now: @escaping @Sendable () -> Date = Date.init) {
+    self.now = now
+  }
+
+  func plan(for settings: ConnectionSettings, network: NetworkPathSnapshot) -> RouteConnectPlan {
+    guard settings.hasSmartRouteCandidates,
+          let direct = settings.directRoutes.first,
+          let relay = settings.relayRoutes.first
+    else {
+      return .single(primary: settings.primaryRoute, fallback: nil, backgroundProbeDirect: nil)
+    }
+    guard network.allowsLAN else {
+      return .single(primary: relay, fallback: nil, backgroundProbeDirect: nil)
+    }
+
+    let key = CacheKey(routeSetKey: settings.routeSetKey, networkSignature: network.signature)
+    let currentTime = now()
+    let cached = lock.withLock { entries[key] }
+
+    if let cached {
+      switch cached {
+      case .direct(let route, let verifiedAt):
+        if settings.allRoutes.contains(where: { $0.sameEndpoint(as: route) }),
+           currentTime.timeIntervalSince(verifiedAt) <= Self.directSuccessTTL {
+          return .single(primary: route, fallback: relay, backgroundProbeDirect: nil)
+        }
+      case .relay(let route, let checkedAt, let failures):
+        if settings.allRoutes.contains(where: { $0.sameEndpoint(as: route) }) {
+          let exponent = Double(max(0, min(failures - 1, 2)))
+          let backoff = min(Self.relayReprobeMaxTTL, Self.relayReprobeBaseTTL * pow(2.0, exponent))
+          let elapsed = currentTime.timeIntervalSince(checkedAt)
+          if elapsed < backoff {
+            return .single(primary: route, fallback: nil, backgroundProbeDirect: nil)
+          }
+          // Backoff expired: connect straight to Relay with 0ms delay and refresh LAN in background.
+          return .single(primary: route, fallback: nil, backgroundProbeDirect: direct)
+        }
+      }
+    }
+
+    return .race(direct: direct, relay: relay, headStart: Self.raceHeadStart)
+  }
+
+  func preferredCachedRoute(for settings: ConnectionSettings, network: NetworkPathSnapshot) -> ConnectionRoute? {
+    guard settings.hasSmartRouteCandidates else { return nil }
+    if !network.allowsLAN { return settings.relayRoutes.first }
+    let key = CacheKey(routeSetKey: settings.routeSetKey, networkSignature: network.signature)
+    let currentTime = now()
+    let cached = lock.withLock { entries[key] }
+    guard let cached else { return nil }
+    switch cached {
+    case .direct(let route, let verifiedAt):
+      guard settings.allRoutes.contains(where: { $0.sameEndpoint(as: route) }),
+            currentTime.timeIntervalSince(verifiedAt) <= Self.directSuccessTTL else { return nil }
+      return route
+    case .relay(let route, _, _):
+      guard settings.allRoutes.contains(where: { $0.sameEndpoint(as: route) }) else { return nil }
+      return route
+    }
+  }
+
+  func shouldBackgroundProbe(
+    for settings: ConnectionSettings,
+    network: NetworkPathSnapshot,
+    force: Bool = false
+  ) -> ConnectionRoute? {
+    guard settings.hasSmartRouteCandidates,
+          network.allowsLAN,
+          let direct = settings.directRoutes.first
+    else { return nil }
+    let key = CacheKey(routeSetKey: settings.routeSetKey, networkSignature: network.signature)
+    let currentTime = now()
+    let cached = lock.withLock { entries[key] }
+    if let cached {
+      switch cached {
+      case .direct(_, let verifiedAt):
+        if !force && currentTime.timeIntervalSince(verifiedAt) <= Self.directSuccessTTL * 0.5 {
+          return nil
+        }
+      case .relay(_, let checkedAt, let failures):
+        if !force {
+          let exponent = Double(max(0, min(failures - 1, 2)))
+          let backoff = min(Self.relayReprobeMaxTTL, Self.relayReprobeBaseTTL * pow(2.0, exponent))
+          if currentTime.timeIntervalSince(checkedAt) < backoff { return nil }
+        }
+      }
+    }
+    return direct
+  }
+
+  @discardableResult
+  func recordDirectSuccess(
+    for settings: ConnectionSettings,
+    route: ConnectionRoute,
+    network: NetworkPathSnapshot
+  ) -> Bool {
+    guard settings.hasSmartRouteCandidates, network.allowsLAN else { return false }
+    let key = CacheKey(routeSetKey: settings.routeSetKey, networkSignature: network.signature)
+    let currentTime = now()
+    return lock.withLock {
+      let wasDirect: Bool
+      if case .direct(let prev, let prevTime) = entries[key],
+         prev.sameEndpoint(as: route),
+         currentTime.timeIntervalSince(prevTime) <= Self.directSuccessTTL {
+        wasDirect = true
+      } else {
+        wasDirect = false
+      }
+      entries[key] = .direct(route: route.normalized(), verifiedAt: currentTime)
+      return !wasDirect
+    }
+  }
+
+  func recordDirectFailure(
+    for settings: ConnectionSettings,
+    fallbackRelay: ConnectionRoute,
+    network: NetworkPathSnapshot
+  ) {
+    guard settings.hasSmartRouteCandidates else { return }
+    let key = CacheKey(routeSetKey: settings.routeSetKey, networkSignature: network.signature)
+    let currentTime = now()
+    lock.withLock {
+      let nextFailures: Int
+      if case .relay(_, _, let prev) = entries[key] {
+        nextFailures = min(prev + 1, 8)
+      } else {
+        nextFailures = 1
+      }
+      entries[key] = .relay(route: fallbackRelay.normalized(), checkedAt: currentTime, consecutiveFailures: nextFailures)
+    }
+  }
+
+  func invalidateForNetworkChange(newSignature: String) {
+    lock.withLock {
+      entries = entries.filter { $0.key.networkSignature == newSignature }
+    }
+  }
+
+  func reset() {
+    lock.withLock { entries.removeAll() }
+  }
 }

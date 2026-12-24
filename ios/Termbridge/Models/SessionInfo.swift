@@ -1660,6 +1660,8 @@ struct SessionFileChunk {
     static let globalSessionID = "@global"
     static let defaultChunkBytes = 128 * 1024
     static let maxChunkBytes = 512 * 1024
+    static let relayChunkBytes = 256 * 1024
+    static let defaultRelayImagePreviewDimension = 1600
     static let encodingGzip = "gzip"
   let path: String?
   let rootPath: String?
@@ -1670,6 +1672,8 @@ struct SessionFileChunk {
   let data: Data
   let eof: Bool
   let notModified: Bool
+  let isPreview: Bool
+  let originalSize: Int
   init?(message: ControlMessage) {
     guard message.type == "session_file_result", let name = message.string("name"),
       !name.isEmpty, name != ".", name != "..", !name.contains("/"), !name.contains("\\"),
@@ -1680,12 +1684,20 @@ struct SessionFileChunk {
       let wireData = message.data("data"),
       let eof = message.bool("eof")
     else { return nil }
+    let isPreview = message.bool("isPreview") == true
+    let originalSize: Int
+    if let reportedOriginal = message.int("originalSize"), (0...200 * 1024 * 1024).contains(reportedOriginal) {
+      originalSize = reportedOriginal
+    } else {
+      originalSize = size
+    }
     let notModified = message.bool("notModified") == true
     if notModified {
       guard offset == 0, eof, wireData.isEmpty else { return nil }
       self.path = message.string("path"); self.rootPath = message.string("rootPath")
       self.name = name; self.size = size; self.version = version
       self.offset = 0; self.data = Data(); self.eof = true; self.notModified = true
+      self.isPreview = isPreview; self.originalSize = originalSize
       return
     }
     let decodedData: Data
@@ -1709,6 +1721,7 @@ struct SessionFileChunk {
     self.path = message.string("path"); self.rootPath = message.string("rootPath")
     self.name = name; self.size = size; self.version = version
     self.offset = offset; self.data = decodedData; self.eof = eof; self.notModified = false
+    self.isPreview = isPreview; self.originalSize = originalSize
   }
 }
 
@@ -1722,5 +1735,230 @@ enum NativeTerminalScroll {
     guard (0...65535).contains(sid), lines != 0, (-100...100).contains(lines) else { return nil }
     return ["t": .string("session_scroll"), "sid": .int(Int64(sid)),
       "direction": .string(lines > 0 ? "up" : "down"), "lines": .int(Int64(abs(lines)))]
+  }
+}
+
+/// Optional Host-persisted project record shared across iOS, macOS, Android, and Global Brain.
+struct ProjectRecord: Identifiable, Hashable, Sendable {
+  let id: String
+  var name: String
+  var icon: String
+  var color: String
+  var pinned: Bool
+  var cwd: String?
+  var workspace: String?
+  var notes: String?
+  var archived: Bool
+  let createdAtMs: Double
+  var updatedAtMs: Double
+  var lastActivityAtMs: Double?
+  var activeSessionCount: Int
+  var attentionSessionCount: Int
+
+  var effectiveActivityDate: Date {
+    let ms = max(updatedAtMs, lastActivityAtMs ?? 0)
+    return Date(timeIntervalSince1970: ms / 1_000)
+  }
+
+  /// Compact relative time matching the iOS Projects list (e.g. `刚刚`, `31 分钟`, `4 小时前`, `12月6日`).
+  func relativeTimeText(now: Date = Date(), sessions: [SessionInfo] = []) -> String {
+    let latestMs = effectiveActivityMs(sessions: sessions)
+    return Self.formatRelativeTime(ms: latestMs, now: now)
+  }
+
+  func effectiveActivityMs(sessions: [SessionInfo]) -> Double {
+    var best = max(updatedAtMs, lastActivityAtMs ?? 0)
+    for session in matchingSessions(from: sessions) {
+      if let completed = session.completedAtMilliseconds, completed > best {
+        best = completed
+      }
+      if session.createdAtMilliseconds > best {
+        best = session.createdAtMilliseconds
+      }
+      if session.isActiveOrAttention {
+        best = max(best, Date().timeIntervalSince1970 * 1_000)
+      }
+    }
+    return best
+  }
+
+  static func formatRelativeTime(ms: Double, now: Date = Date()) -> String {
+    guard ms > 0 else { return "" }
+    let date = Date(timeIntervalSince1970: ms / 1_000)
+    let delta = max(0, now.timeIntervalSince(date))
+    if delta < 90 { return "刚刚" }
+    let minutes = Int(delta / 60)
+    if minutes < 60 { return "\(minutes) 分钟" }
+    let hours = Int(delta / 3600)
+    if hours < 24 { return "\(hours) 小时前" }
+    let calendar = Calendar.current
+    let comps = calendar.dateComponents([.year, .month, .day], from: date)
+    let nowComps = calendar.dateComponents([.year], from: now)
+    if let month = comps.month, let day = comps.day {
+      if comps.year == nowComps.year {
+        return "\(month)月\(day)日"
+      }
+      if let year = comps.year {
+        return "\(year)/\(month)/\(day)"
+      }
+    }
+    return ""
+  }
+
+  /// Matches live sessions belonging to this project by bound `cwd`, `workspace`, or directory basename.
+  func matchingSessions(from sessions: [SessionInfo]) -> [SessionInfo] {
+    let normalizedCwd = Self.normalizePath(cwd)
+    let normalizedWorkspace = workspace?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    let hasWorkspace = normalizedWorkspace.map { !$0.isEmpty } ?? false
+    guard normalizedCwd != nil || hasWorkspace else { return [] }
+
+    return SessionInfo.prioritized(sessions.filter { session in
+      if let targetCwd = normalizedCwd, let sessionCwd = Self.normalizePath(session.cwd) {
+        if sessionCwd == targetCwd || sessionCwd.hasPrefix(targetCwd + "/") {
+          return true
+        }
+      }
+      if hasWorkspace, let targetWs = normalizedWorkspace,
+         let sessionWs = session.workspace?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+         !sessionWs.isEmpty, sessionWs == targetWs {
+        return true
+      }
+      return false
+    })
+  }
+
+  static func normalizePath(_ raw: String?) -> String? {
+    guard let raw else { return nil }
+    var value = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !value.isEmpty else { return nil }
+    while value.count > 1 && value.hasSuffix("/") { value.removeLast() }
+    if value.hasPrefix("~/") {
+      value = String(value.dropFirst(2))
+    }
+    // Strip leading /Users/<name>/ or /home/<name>/ so `~/code/foo` matches `/Users/developer/code/foo`.
+    for prefix in ["/Users/", "/home/"] where value.hasPrefix(prefix) {
+      let rest = value.dropFirst(prefix.count)
+      if let slash = rest.firstIndex(of: "/") {
+        value = String(rest[rest.index(after: slash)...])
+      }
+    }
+    return value.lowercased()
+  }
+
+  static func sfSymbolName(for iconKey: String) -> String {
+    switch iconKey.lowercased() {
+    case "house", "home": return "house"
+    case "heart": return "heart"
+    case "phone": return "phone"
+    case "globe", "planet": return "globe.americas"
+    case "moon": return "moon"
+    case "monitor", "desktop": return "desktopcomputer"
+    case "bolt", "zap": return "bolt"
+    case "users", "team": return "person.2"
+    case "mail", "mailbox": return "envelope"
+    case "ghost": return "face.smiling"
+    case "sparkles": return "sparkles"
+    case "terminal": return "terminal"
+    case "code": return "chevron.left.forwardslash.chevron.right"
+    case "cube", "box": return "cube"
+    case "doc", "document": return "doc.text"
+    case "camera": return "camera"
+    case "waveform", "voice": return "waveform"
+    case "paperplane", "ship": return "paperplane"
+    case "flame": return "flame"
+    case "star": return "star"
+    case "compass": return "safari"
+    case "signpost": return "signpost.right.and.left"
+    case "window": return "macwindow"
+    default: return "folder"
+    }
+  }
+
+  static let curatedIcons: [String] = [
+    "house", "heart", "phone", "globe", "moon", "monitor", "bolt", "users",
+    "mail", "sparkles", "terminal", "code", "cube", "doc", "camera", "waveform",
+    "paperplane", "flame", "star", "folder", "signpost", "window", "compass", "ghost",
+  ]
+
+  static let curatedColors: [String] = [
+    "rose", "purple", "indigo", "blue", "teal", "green", "amber", "slate",
+  ]
+
+  init(
+    id: String,
+    name: String,
+    icon: String = "folder",
+    color: String = "blue",
+    pinned: Bool = false,
+    cwd: String? = nil,
+    workspace: String? = nil,
+    notes: String? = nil,
+    archived: Bool = false,
+    createdAtMs: Double = Date().timeIntervalSince1970 * 1_000,
+    updatedAtMs: Double = Date().timeIntervalSince1970 * 1_000,
+    lastActivityAtMs: Double? = nil,
+    activeSessionCount: Int = 0,
+    attentionSessionCount: Int = 0
+  ) {
+    self.id = id
+    self.name = name
+    self.icon = icon
+    self.color = color
+    self.pinned = pinned
+    self.cwd = cwd
+    self.workspace = workspace
+    self.notes = notes
+    self.archived = archived
+    self.createdAtMs = createdAtMs
+    self.updatedAtMs = updatedAtMs
+    self.lastActivityAtMs = lastActivityAtMs
+    self.activeSessionCount = activeSessionCount
+    self.attentionSessionCount = attentionSessionCount
+  }
+
+  init?(map: [String: MessagePackValue]) {
+    guard let id = map["id"]?.stringValue, !id.isEmpty,
+          let name = map["name"]?.stringValue, !name.isEmpty
+    else { return nil }
+    self.id = id
+    self.name = name
+    self.icon = map["icon"]?.stringValue ?? "folder"
+    self.color = map["color"]?.stringValue ?? "blue"
+    self.pinned = map["pinned"]?.boolValue ?? false
+    self.cwd = map["cwd"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+    self.workspace = map["workspace"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+    self.notes = map["notes"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+    self.archived = map["archived"]?.boolValue ?? false
+    self.createdAtMs = Self.numericTimestamp(map["createdAt"]) ?? 0
+    self.updatedAtMs = Self.numericTimestamp(map["updatedAt"]) ?? self.createdAtMs
+    self.lastActivityAtMs = Self.numericTimestamp(map["lastActivityAt"])
+    self.activeSessionCount = map["activeSessionCount"]?.intValue ?? 0
+    self.attentionSessionCount = map["attentionSessionCount"]?.intValue ?? 0
+  }
+
+  private static func numericTimestamp(_ value: MessagePackValue?) -> Double? {
+    guard let value else { return nil }
+    if let i = value.intValue { return Double(i) }
+    if case .double(let d) = value { return d }
+    return nil
+  }
+}
+
+private extension String {
+  var nilIfEmpty: String? { isEmpty ? nil : self }
+}
+
+extension ControlMessage {
+  func projects() -> [ProjectRecord] {
+    guard case .array(let items) = fields["projects"] else { return [] }
+    return items.compactMap { item in
+      guard let map = item.mapValue else { return nil }
+      return ProjectRecord(map: map)
+    }
+  }
+
+  func project(named key: String = "project") -> ProjectRecord? {
+    guard let map = fields[key]?.mapValue else { return nil }
+    return ProjectRecord(map: map)
   }
 }

@@ -6635,6 +6635,22 @@ var LocalBrainCapabilitySchema = z.object({
   defaultModel: z.string().min(1).max(80).optional(),
   models: z.array(LocalBrainModelOptionSchema).max(32).optional()
 });
+var ProjectRecordSchema = z.object({
+  id: z.string().min(1).max(64),
+  name: z.string().min(1).max(120),
+  icon: z.string().min(1).max(40),
+  color: z.string().min(1).max(32),
+  pinned: z.boolean(),
+  cwd: z.string().max(1024).optional(),
+  workspace: z.string().max(160).optional(),
+  notes: z.string().max(4e3).optional(),
+  archived: z.boolean().optional(),
+  createdAt: z.number().int().nonnegative(),
+  updatedAt: z.number().int().nonnegative(),
+  lastActivityAt: z.number().int().nonnegative().optional(),
+  activeSessionCount: z.number().int().nonnegative().optional(),
+  attentionSessionCount: z.number().int().nonnegative().optional()
+});
 var ControlMessageSchema = z.discriminatedUnion("t", [
   AutomationSchema,
   ProxyTunnelSchema,
@@ -6867,7 +6883,9 @@ var ControlMessageSchema = z.discriminatedUnion("t", [
     // Opt-in lossless gzip transport compression per chunk (used only when smaller).
     acceptEncoding: z.literal("gzip").optional(),
     // Conditional revalidation on offset=0: Host returns notModified=true with 0 bytes when unchanged.
-    ifNoneMatchVersion: z.string().min(1).max(256).optional()
+    ifNoneMatchVersion: z.string().min(1).max(256).optional(),
+    // Optional bounded raster preview dimension (pixels, longest edge) for fast mobile image viewing over relay.
+    previewMaxDimension: z.number().int().min(256).max(4096).optional()
   }),
   z.object({
     t: z.literal("session_file_result"),
@@ -6884,6 +6902,8 @@ var ControlMessageSchema = z.discriminatedUnion("t", [
     encoding: z.literal("gzip").optional(),
     rawLength: z.number().int().min(0).max(512 * 1024).optional(),
     notModified: z.boolean().optional(),
+    isPreview: z.boolean().optional(),
+    originalSize: z.number().int().min(0).max(200 * 1024 * 1024).optional(),
     error: z.string().max(1e3).optional()
   }),
   // ---- mobile Git review (client <-> host) ----
@@ -6946,6 +6966,49 @@ var ControlMessageSchema = z.discriminatedUnion("t", [
     sessionId: z.string().min(1).max(256),
     ok: z.boolean(),
     branch: z.string().min(1).max(256).optional(),
+    error: z.string().max(1e3).optional()
+  }),
+  // ---- optional Host-persisted projects (client <-> host, also managed by Global Brain) ----
+  z.object({
+    t: z.literal("projects_list"),
+    requestId: z.string().min(1).max(128).optional(),
+    includeArchived: z.boolean().optional(),
+    includeSuggestions: z.boolean().optional()
+  }),
+  z.object({
+    t: z.literal("projects_list_result"),
+    requestId: z.string().min(1).max(128).optional(),
+    projects: z.array(ProjectRecordSchema).max(200),
+    availableDirectories: z.array(z.string().min(1).max(512)).max(120).optional(),
+    availableWorkspaces: z.array(z.string().min(1).max(160)).max(120).optional(),
+    error: z.string().max(1e3).optional()
+  }),
+  z.object({
+    t: z.literal("project_upsert"),
+    requestId: z.string().min(1).max(128),
+    id: z.string().min(1).max(64).optional(),
+    name: z.string().min(1).max(120),
+    icon: z.string().min(1).max(40).optional(),
+    color: z.string().min(1).max(32).optional(),
+    pinned: z.boolean().optional(),
+    cwd: z.string().max(1024).optional(),
+    workspace: z.string().max(160).optional(),
+    notes: z.string().max(4e3).optional(),
+    archived: z.boolean().optional(),
+    createDirectory: z.boolean().optional()
+  }),
+  z.object({
+    t: z.literal("project_delete"),
+    requestId: z.string().min(1).max(128),
+    id: z.string().min(1).max(64)
+  }),
+  z.object({
+    t: z.literal("project_mutate_result"),
+    requestId: z.string().min(1).max(128),
+    ok: z.boolean(),
+    action: z.enum(["create", "update", "delete"]),
+    project: ProjectRecordSchema.optional(),
+    deletedId: z.string().max(64).optional(),
     error: z.string().max(1e3).optional()
   }),
   // Semantic composer send. PTY input remains the transport for terminal

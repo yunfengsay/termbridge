@@ -27,11 +27,14 @@ struct GlobalConversationView: View {
 
   init(
     profileID: UUID? = nil,
+    initialDraft: String? = nil,
     callPresentationID: UUID? = nil,
     phoneActions: IOSPhoneActionCenter? = nil,
     openSession: @escaping (String, String, String) -> Void
   ) {
-    _model = StateObject(wrappedValue: GlobalConversationViewModel(profileID: profileID))
+    _model = StateObject(
+      wrappedValue: GlobalConversationViewModel(profileID: profileID, initialDraft: initialDraft)
+    )
     self.callPresentationID = callPresentationID
     self.phoneActions = phoneActions
     self.openSession = openSession

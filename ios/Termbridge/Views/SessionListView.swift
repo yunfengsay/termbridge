@@ -4,6 +4,7 @@ struct SessionListView: View {
   @Environment(\.scenePhase) private var scenePhase
   @Environment(\.colorScheme) private var colorScheme
   @AppStorage(TerminalThemePreset.defaultsKey) private var terminalThemeRaw = TerminalThemePreset.auto.rawValue
+  @AppStorage("main.selectedRootTab") private var savedRootTabRaw = "sessions"
   @StateObject private var model = SessionListViewModel()
   @State private var preferredCompactColumn: NavigationSplitViewColumn = .detail
   @State private var sidebarItem: SidebarItem?
@@ -41,6 +42,22 @@ struct SessionListView: View {
                 profileID: model.activeProfile.profileID)
             }
             .id(model.activeProfile.profileID)
+          } else if sidebarItem == .projects {
+            ProjectsPane(
+              model: model,
+              openProject: { project in
+                detailStack = AppDetailStackRouter.push(
+                  .project(ProjectRoute(
+                    projectID: project.id,
+                    profileID: model.activeProfile.profileID
+                  )),
+                  onto: detailStack
+                )
+              }
+            )
+            .safeAreaInset(edge: .bottom) {
+              rootSwitcherBar(active: .projects)
+            }
           } else {
             SessionsPane(
               model: model,
@@ -66,6 +83,9 @@ struct SessionListView: View {
               showPhoneActions: { showPhoneActions = true },
               kill: { killCandidate = $0 }
             )
+            .safeAreaInset(edge: .bottom) {
+              rootSwitcherBar(active: .sessions)
+            }
           }
         }
         .navigationDestination(for: AppDetailRoute.self) { route in
@@ -73,6 +93,7 @@ struct SessionListView: View {
           case .globalChat(let chatRoute):
             GlobalConversationView(
               profileID: chatRoute.profileID,
+              initialDraft: chatRoute.initialDraft,
               callPresentationID: detailStack.last == route ? callPresentationID : nil,
               phoneActions: model.phoneActions
             ) { sessionID, displayName, source in
@@ -89,6 +110,42 @@ struct SessionListView: View {
           case .review(let reviewRoute):
             ReviewScreen(route: reviewRoute)
               .id(reviewRoute.id)
+          case .project(let projectRoute):
+            ProjectDetailView(
+              model: model,
+              projectID: projectRoute.projectID,
+              openSession: { session in
+                detailStack = AppDetailStackRouter.push(
+                  .terminal(TerminalRoute.attach(session, profileID: projectRoute.profileID)),
+                  onto: detailStack
+                )
+              },
+              createSession: { agent, cwd, displayName in
+                detailStack = AppDetailStackRouter.push(
+                  .terminal(TerminalRoute.create(
+                    agent: agent,
+                    cwd: cwd,
+                    displayName: displayName,
+                    profileID: projectRoute.profileID
+                  )),
+                  onto: detailStack
+                )
+              },
+              askGlobal: { project in
+                detailStack = AppDetailStackRouter.push(
+                  .globalChat(GlobalChatRoute(
+                    profileID: projectRoute.profileID,
+                    initialDraft: "关于项目「\(project.name)」："
+                  )),
+                  onto: detailStack
+                )
+              },
+              openReview: { reviewRoute in
+                detailStack = AppDetailStackRouter.push(.review(reviewRoute), onto: detailStack)
+              },
+              killSession: { killCandidate = $0 }
+            )
+            .id(projectRoute.id)
           }
         }
       }
@@ -152,7 +209,11 @@ struct SessionListView: View {
     }
     .onAppear {
       hasAppeared = true
-      if sidebarItem == nil { sidebarItem = .mac(model.activeProfile.profileID) }
+      if sidebarItem == nil {
+        sidebarItem = savedRootTabRaw == "projects"
+          ? .projects
+          : .mac(model.activeProfile.profileID)
+      }
       model.start()
       if SettingsStore.isConfigured { NotificationCoordinator.shared.requestAuthorization() }
       flushPendingExternalNavigation(afterActivationBeat: true)
@@ -172,6 +233,9 @@ struct SessionListView: View {
     .onChange(of: detailStack) { oldStack, newStack in
       if newStack.isEmpty && !oldStack.isEmpty {
         model.refresh()
+        if sidebarItem == .projects {
+          model.refreshProjects(includeSuggestions: false)
+        }
       } else if newStack.count < oldStack.count,
         let topProfileID = newStack.last?.profileID,
         topProfileID != model.activeProfile.profileID
@@ -196,6 +260,11 @@ struct SessionListView: View {
       } else if oldItem != nil && oldItem != item {
         detailStack = []
       }
+      if item == .projects {
+        savedRootTabRaw = "projects"
+      } else if item?.macProfileID != nil {
+        savedRootTabRaw = "sessions"
+      }
       // Picking a Mac is the act of switching to it; the detail column then shows
       // that Mac's sessions, so the sidebar can never disagree with what is shown.
       if let profileID = item?.macProfileID, profileID != model.activeProfile.profileID {
@@ -214,6 +283,29 @@ struct SessionListView: View {
 
   private var appTheme: ResolvedTerminalTheme {
     TerminalThemePreset.from(rawValue: terminalThemeRaw).resolve(for: colorScheme)
+  }
+
+  private func rootSwitcherBar(
+    active: RootDestinationSwitcherBar.RootSwitcherDestination
+  ) -> some View {
+    RootDestinationSwitcherBar(
+      activeDestination: active,
+      attentionCount: model.attentionCount
+    ) { destination in
+      switch destination {
+      case .sessions:
+        savedRootTabRaw = "sessions"
+        sidebarItem = .mac(model.activeProfile.profileID)
+      case .projects:
+        savedRootTabRaw = "projects"
+        sidebarItem = .projects
+      case .global:
+        detailStack = AppDetailStackRouter.push(
+          .globalChat(GlobalChatRoute(profileID: model.activeProfile.profileID)),
+          onto: detailStack
+        )
+      }
+    }
   }
 
   private var sidebar: some View {
@@ -242,6 +334,8 @@ struct SessionListView: View {
         }
         Label("Global", systemImage: "bubble.left.and.bubble.right.fill")
           .tag(SidebarItem.global)
+        Label("项目", systemImage: "folder")
+          .tag(SidebarItem.projects)
       }
       .listRowBackground(appTheme.appSurface)
 
@@ -253,6 +347,11 @@ struct SessionListView: View {
             Text(profile.displayName).lineLimit(1)
             Spacer()
             if profile.profileID == model.activeProfile.profileID {
+              if model.isConnected {
+                Text(model.activeTransportIsDirect ? "内网" : "中继")
+                  .font(.caption2)
+                  .foregroundStyle(.secondary)
+              }
               Circle().fill(model.isConnected ? appTheme.appAccent : Color.secondary)
                 .frame(width: 7, height: 7)
             }
@@ -786,7 +885,7 @@ private struct SessionsPane: View {
   }
 }
 
-private struct SessionRowView: View {
+struct SessionRowView: View {
   let session: SessionInfo
   let ringBackground: Color
   let onEnter: () -> Void

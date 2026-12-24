@@ -292,3 +292,86 @@ test('readSessionFile supports 512 KiB chunks, lossless gzip compression, and if
     assert.deepEqual(rawBin.data, randomBin);
   } finally { await rm(root, { recursive: true, force: true }); }
 });
+
+test('readSessionFile serves bounded resized JPEG previews when previewMaxDimension is requested for large images', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'termbridge-file-img-preview-'));
+  try {
+    const { default: sharp } = await import('sharp');
+    // Build a realistic noisy 2400x1600 PNG (> 1 MiB) so preview resizing produces a huge byte reduction.
+    const width = 2400;
+    const height = 1600;
+    const raw = Buffer.alloc(width * height * 3);
+    for (let y = 0; y < height; y++) {
+      for (let x = 0; x < width; x++) {
+        const idx = (y * width + x) * 3;
+        raw[idx] = (x * 7 + y * 3 + ((x ^ y) & 0x3f)) & 0xff;
+        raw[idx + 1] = (x * 5 + y * 11) & 0xff;
+        raw[idx + 2] = ((x * y) >> 4) & 0xff;
+      }
+    }
+    const pngBytes = await sharp(raw, { raw: { width, height, channels: 3 } }).png({ compressionLevel: 1 }).toBuffer();
+    assert.ok(pngBytes.length > 512 * 1024, `expected large PNG fixture, got ${pngBytes.length}`);
+    await writeFile(join(root, 'launch-live-late.png'), pngBytes);
+
+    // 1. Preview request shrinks dramatically and returns isPreview=true + originalSize.
+    const previewChunk = await readSessionFile(root, {
+      path: 'launch-live-late.png',
+      offset: 0,
+      chunkSize: 256 * 1024,
+      previewMaxDimension: 1200,
+    });
+    assert.equal(previewChunk.isPreview, true);
+    assert.equal(previewChunk.originalSize, pngBytes.length);
+    assert.ok(previewChunk.size < pngBytes.length * 0.5, `expected preview < 50% of original, got ${previewChunk.size}/${pngBytes.length}`);
+    let assembled = previewChunk.data;
+    let offset = previewChunk.data.length;
+    while (offset < previewChunk.size) {
+      const next = await readSessionFile(root, {
+        path: 'launch-live-late.png',
+        offset,
+        version: previewChunk.version,
+        chunkSize: 256 * 1024,
+        previewMaxDimension: 1200,
+      });
+      assert.equal(next.isPreview, true);
+      assembled = Buffer.concat([assembled, next.data]);
+      offset += next.data.length;
+    }
+    assert.equal(assembled.length, previewChunk.size);
+    const meta = await sharp(assembled).metadata();
+    assert.equal(meta.format, 'jpeg');
+    assert.ok((meta.width ?? 9999) <= 1200 && (meta.height ?? 9999) <= 1200);
+
+    // 2. Conditional revalidation on preview version returns 304 notModified=true + isPreview=true.
+    const revalidated = await readSessionFile(root, {
+      path: 'launch-live-late.png',
+      offset: 0,
+      ifNoneMatchVersion: previewChunk.version,
+      previewMaxDimension: 1200,
+    });
+    assert.equal(revalidated.notModified, true);
+    assert.equal(revalidated.isPreview, true);
+    assert.equal(revalidated.originalSize, pngBytes.length);
+    assert.equal(revalidated.data.length, 0);
+
+    // 3. Explicit original request (omitting previewMaxDimension) or download=true returns exact lossless bytes.
+    const fullFirst = await readSessionFile(root, {
+      path: 'launch-live-late.png',
+      offset: 0,
+      chunkSize: 512 * 1024,
+    });
+    assert.equal(fullFirst.isPreview, undefined);
+    assert.equal(fullFirst.size, pngBytes.length);
+    assert.deepEqual(fullFirst.data, pngBytes.subarray(0, fullFirst.data.length));
+
+    const downloadFirst = await readSessionFile(root, {
+      path: 'launch-live-late.png',
+      offset: 0,
+      chunkSize: 512 * 1024,
+      download: true,
+      previewMaxDimension: 1200,
+    });
+    assert.equal(downloadFirst.isPreview, undefined);
+    assert.equal(downloadFirst.size, pngBytes.length);
+  } finally { await rm(root, { recursive: true, force: true }); }
+});

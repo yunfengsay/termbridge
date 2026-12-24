@@ -16,6 +16,7 @@ import {
   WORKSPACE_FILES_TOOL,
 } from './brainTools/filesAndMemoryTools.js';
 import { INSPECT_WORKSPACE_TOOL } from './brainTools/workspaceTool.js';
+import { MANAGE_PROJECTS_TOOL } from './brainTools/projectsTool.js';
 import {
   objectValue,
   type ControlToolEnvironment,
@@ -42,6 +43,7 @@ export const GLOBAL_BRAIN_TOOL_REGISTRATIONS: ControlToolRegistration[] = [
   SEARCH_WEB_TOOL,
   WORKSPACE_FILES_TOOL,
   BRAIN_MEMORY_TOOL,
+  MANAGE_PROJECTS_TOOL,
   PHONE_ACTION_TOOL,
   HOME_ASSISTANT_TOOL,
   CANCEL_EXECUTION_TOOL,

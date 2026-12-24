@@ -1,0 +1,123 @@
+import Foundation
+import Testing
+@testable import Termbridge
+
+@Suite("ProjectRecord & Project Navigation")
+struct ProjectRecordTests {
+  @Test("Decodes projects_list_result control payload cleanly")
+  func decodesProjectsList() throws {
+    let message = ControlMessage(fields: [
+      "t": .string("projects_list_result"),
+      "projects": .array([
+        .map([
+          "id": .string("proj_abc123"),
+          "name": .string("元画布"),
+          "icon": .string("sparkles"),
+          "color": .string("indigo"),
+          "pinned": .bool(true),
+          "cwd": .string("~/code/canvas-three-gpu"),
+          "workspace": .string("canvas"),
+          "notes": .string("核心渲染与桌面交互"),
+          "createdAt": .int(1_700_000_000_000),
+          "updatedAt": .int(1_700_000_060_000),
+          "lastActivityAt": .int(1_700_000_120_000),
+          "activeSessionCount": .int(2),
+          "attentionSessionCount": .int(1),
+        ]),
+      ]),
+    ])
+
+    let projects = message.projects()
+    #expect(projects.count == 1)
+    let first = try #require(projects.first)
+    #expect(first.id == "proj_abc123")
+    #expect(first.name == "元画布")
+    #expect(first.icon == "sparkles")
+    #expect(first.color == "indigo")
+    #expect(first.pinned == true)
+    #expect(first.cwd == "~/code/canvas-three-gpu")
+    #expect(first.workspace == "canvas")
+    #expect(first.activeSessionCount == 2)
+    #expect(first.attentionSessionCount == 1)
+    #expect(ProjectRecord.sfSymbolName(for: first.icon) == "sparkles")
+  }
+
+  @Test("Matches live sessions across tilde and absolute home paths plus workspace names")
+  func matchesSessionsByCwdPrefixAndWorkspace() {
+    let project = ProjectRecord(
+      id: "proj_1",
+      name: "Canvas",
+      cwd: "~/code/canvas-three-gpu",
+      workspace: "motif"
+    )
+    let matchingSubdir = SessionInfo(
+      sessionID: "herdr:w1:p1",
+      command: "codex",
+      cols: 120,
+      rows: 36,
+      createdAtMilliseconds: 1000,
+      viewers: 1,
+      source: "herdr",
+      name: "Codex",
+      status: "working",
+      cwd: "/Users/developer/code/canvas-three-gpu/apps/macos-host"
+    )
+    let matchingWorkspace = SessionInfo(
+      sessionID: "herdr:w2:p2",
+      command: "claude",
+      cols: 120,
+      rows: 36,
+      createdAtMilliseconds: 2000,
+      viewers: 0,
+      source: "herdr",
+      name: "Claude",
+      workspace: "Motif",
+      status: "waiting_approval"
+    )
+    let unrelated = SessionInfo(
+      sessionID: "herdr:w3:p3",
+      command: "zsh",
+      cols: 80,
+      rows: 24,
+      createdAtMilliseconds: 3000,
+      viewers: 0,
+      source: "herdr",
+      name: "Other",
+      cwd: "/Users/developer/code/canvas-three-gpu-extra"
+    )
+
+    let matched = project.matchingSessions(from: [unrelated, matchingSubdir, matchingWorkspace])
+    // Attention session is prioritized before working session; unrelated prefix-collision is excluded.
+    #expect(matched.map(\.sessionID) == ["herdr:w2:p2", "herdr:w1:p1"])
+  }
+
+  @Test("Formats compact Chinese relative timestamps matching the Projects UI")
+  func formatsCompactRelativeTimestamps() {
+    let now = Date(timeIntervalSince1970: 1_765_000_000) // Dec 2025
+    let nowMs = now.timeIntervalSince1970 * 1_000
+
+    #expect(ProjectRecord.formatRelativeTime(ms: nowMs - 30_000, now: now) == "刚刚")
+    #expect(ProjectRecord.formatRelativeTime(ms: nowMs - 31 * 60 * 1_000, now: now) == "31 分钟")
+    #expect(ProjectRecord.formatRelativeTime(ms: nowMs - 4 * 3600 * 1_000, now: now) == "4 小时前")
+    let threeDaysAgo = ProjectRecord.formatRelativeTime(ms: nowMs - 3 * 86400 * 1_000, now: now)
+    #expect(threeDaysAgo.contains("月") && threeDaysAgo.contains("日"))
+  }
+
+  @Test("TerminalRoute carries optional cwd and AppDetailRoute supports ProjectRoute")
+  func navigationRoutesSupportProjectsAndCwd() {
+    let profileID = UUID()
+    let createWithCwd = TerminalRoute.create(
+      agent: "codex",
+      cwd: "~/code/termbridge-oss",
+      displayName: "codex · TermBridge",
+      profileID: profileID
+    )
+    #expect(createWithCwd.cwd == "~/code/termbridge-oss")
+    #expect(createWithCwd.id.contains("~/code/termbridge-oss"))
+
+    let projRoute = AppDetailRoute.project(ProjectRoute(projectID: "proj_1", profileID: profileID))
+    #expect(projRoute.profileID == profileID)
+    let stack = AppDetailStackRouter.push(projRoute, onto: [])
+    #expect(stack == [projRoute])
+  }
+}

@@ -26,6 +26,75 @@ export const FILE_MIN_CHUNK_BYTES = 4 * 1024;
 export const FILE_MAX_CHUNK_BYTES = 512 * 1024;
 export const FILE_MAX_BYTES = 20 * 1024 * 1024;
 export const FILE_DOWNLOAD_MAX_BYTES = 200 * 1024 * 1024;
+const IMAGE_PREVIEW_EXT = /\.(?:png|jpe?g|webp|heic|heif|tiff?|bmp|avif)$/i;
+const IMAGE_PREVIEW_MIN_BYTES = 192 * 1024;
+const IMAGE_PREVIEW_MIN_DIMENSION = 256;
+const IMAGE_PREVIEW_MAX_DIMENSION = 4096;
+const IMAGE_PREVIEW_CACHE_MAX_ENTRIES = 12;
+const IMAGE_PREVIEW_CACHE_MAX_BYTES = 8 * 1024 * 1024;
+const IMAGE_PREVIEW_MAX_PIXELS = 64_000_000;
+
+interface CachedImagePreview {
+  data: Buffer | null;
+  version: string;
+}
+
+const imagePreviewCache = new Map<string, CachedImagePreview>();
+let imagePreviewCacheBytes = 0;
+
+function getCachedImagePreview(key: string): CachedImagePreview | undefined {
+  const hit = imagePreviewCache.get(key);
+  if (!hit) return undefined;
+  imagePreviewCache.delete(key);
+  imagePreviewCache.set(key, hit);
+  return hit;
+}
+
+function setCachedImagePreview(key: string, entry: CachedImagePreview): void {
+  const existing = imagePreviewCache.get(key);
+  if (existing) {
+    imagePreviewCacheBytes -= existing.data?.length ?? 0;
+    imagePreviewCache.delete(key);
+  }
+  imagePreviewCache.set(key, entry);
+  imagePreviewCacheBytes += entry.data?.length ?? 0;
+  while (imagePreviewCache.size > IMAGE_PREVIEW_CACHE_MAX_ENTRIES || imagePreviewCacheBytes > IMAGE_PREVIEW_CACHE_MAX_BYTES) {
+    const oldest = imagePreviewCache.entries().next().value;
+    if (!oldest) break;
+    imagePreviewCache.delete(oldest[0]);
+    imagePreviewCacheBytes -= oldest[1].data?.length ?? 0;
+  }
+}
+
+function resolvePreviewMaxDimension(requested?: number): number | undefined {
+  if (typeof requested !== 'number' || !Number.isSafeInteger(requested)) return undefined;
+  return Math.max(IMAGE_PREVIEW_MIN_DIMENSION, Math.min(IMAGE_PREVIEW_MAX_DIMENSION, requested));
+}
+
+async function renderImagePreview(target: string, rawVersion: string, originalSize: number, maxDim: number): Promise<CachedImagePreview> {
+  const cacheKey = `${rawVersion}:preview:${maxDim}`;
+  const cached = getCachedImagePreview(cacheKey);
+  if (cached) return cached;
+  try {
+    const { default: sharp } = await import('sharp');
+    const preview = await sharp(target, { limitInputPixels: IMAGE_PREVIEW_MAX_PIXELS })
+      .rotate()
+      .resize({ width: maxDim, height: maxDim, fit: 'inside', withoutEnlargement: true })
+      .jpeg({ quality: 82 })
+      .toBuffer();
+    if (preview.length > 0 && preview.length < Math.floor(originalSize * 0.75)) {
+      const entry: CachedImagePreview = { data: preview, version: cacheKey };
+      setCachedImagePreview(cacheKey, entry);
+      return entry;
+    }
+  } catch {
+    // Fall back transparently to the original lossless bytes if sharp cannot decode this image.
+  }
+  const fallback: CachedImagePreview = { data: null, version: rawVersion };
+  setCachedImagePreview(cacheKey, fallback);
+  return fallback;
+}
+
 export interface SessionFileRequest {
   path: string;
   offset: number;
@@ -34,6 +103,7 @@ export interface SessionFileRequest {
   chunkSize?: number;
   acceptEncoding?: 'gzip';
   ifNoneMatchVersion?: string;
+  previewMaxDimension?: number;
 }
 
 export interface SessionFileChunkResult {
@@ -48,6 +118,8 @@ export interface SessionFileChunkResult {
   encoding?: 'gzip';
   rawLength?: number;
   notModified?: boolean;
+  isPreview?: boolean;
+  originalSize?: number;
 }
 
 function resolveChunkBytes(requested?: number): number {
@@ -143,8 +215,46 @@ export async function readSessionFile(cwd: string, request: SessionFileRequest,
     const metadata = await file.stat({ bigint: true });
     if (!metadata.isFile() || metadata.ino !== BigInt(before.ino) || metadata.dev !== BigInt(before.dev)) throw new Error('File changed; reopen its preview');
     const size = Number(metadata.size);
-    const version = `${metadata.dev}:${metadata.ino}:${metadata.size}:${metadata.mtimeNs}:${metadata.ctimeNs}`;
-    if (size > maxBytes || offset > size || (offset > 0 && !request.version) ||
+    const rawVersion = `${metadata.dev}:${metadata.ino}:${metadata.size}:${metadata.mtimeNs}:${metadata.ctimeNs}`;
+    if (size > maxBytes) throw new Error('File changed; reopen its preview');
+
+    const previewMaxDim = download === true ? undefined : resolvePreviewMaxDimension(request.previewMaxDimension);
+    const wantsImagePreview = previewMaxDim !== undefined && size > IMAGE_PREVIEW_MIN_BYTES && IMAGE_PREVIEW_EXT.test(target);
+
+    if (wantsImagePreview && previewMaxDim !== undefined) {
+      const expectedPreviewVersion = `${rawVersion}:preview:${previewMaxDim}`;
+      if (offset === 0 && request.ifNoneMatchVersion === expectedPreviewVersion) {
+        const cached = getCachedImagePreview(expectedPreviewVersion);
+        return {
+          name: basename(target), path: target, rootPath,
+          size: cached?.data?.length ?? size,
+          version: expectedPreviewVersion,
+          offset: 0, data: Buffer.alloc(0), eof: true, notModified: true,
+          isPreview: true, originalSize: size,
+        };
+      }
+      const preview = await renderImagePreview(target, rawVersion, size, previewMaxDim);
+      if (preview.data) {
+        const previewSize = preview.data.length;
+        const previewVersion = preview.version;
+        if (offset > previewSize || (offset > 0 && !request.version) ||
+            (request.version !== undefined && request.version !== previewVersion)) throw new Error('File changed; reopen its preview');
+        const after = await file.stat({ bigint: true });
+        if (after.size !== metadata.size || after.mtimeNs !== metadata.mtimeNs || after.ctimeNs !== metadata.ctimeNs) throw new Error('File changed; reopen its preview');
+        const chunkBytes = resolveChunkBytes(request.chunkSize);
+        const slice = Buffer.from(preview.data.subarray(offset, Math.min(previewSize, offset + chunkBytes)));
+        const encoded = maybeGzipChunk(slice, request.acceptEncoding);
+        return {
+          name: basename(target), path: target, rootPath,
+          size: previewSize, version: previewVersion, offset,
+          ...encoded, eof: offset + slice.length === previewSize,
+          isPreview: true, originalSize: size,
+        };
+      }
+    }
+
+    const version = rawVersion;
+    if (offset > size || (offset > 0 && !request.version) ||
         (request.version !== undefined && request.version !== version)) throw new Error('File changed; reopen its preview');
     if (offset === 0 && request.ifNoneMatchVersion && request.ifNoneMatchVersion === version) {
       return {

@@ -46,6 +46,7 @@ final class TerminalViewModel: ObservableObject {
   private var sessionID: String?
   private let agent: String
   private let source: String
+  private let initialCwd: String?
   private var cols = 80
   private var rows = 24
   private var started = false
@@ -62,6 +63,7 @@ final class TerminalViewModel: ObservableObject {
     sessionID = route.sessionID
     agent = route.agent
     source = route.source
+    initialCwd = route.cwd?.trimmingCharacters(in: .whitespacesAndNewlines)
     title = route.displayName
     terminal.onReady = { [weak self] cols, rows in
       self?.terminalDidBecomeReady(cols: cols, rows: rows)
@@ -130,6 +132,9 @@ final class TerminalViewModel: ObservableObject {
     guard started, !fatal else { return }
     if let client, isAttached {
       client.probeAlive(timeout: 2.0)
+      if !client.isUsingDirectRoute && pinnedSettings.hasSmartRouteCandidates {
+        SmartRouteProber.shared.probeIfNeeded(for: pinnedSettings, force: true)
+      }
     } else if client == nil {
       reconnectWork?.cancel()
       reconnectWork = nil
@@ -607,14 +612,18 @@ extension TerminalViewModel: TermbridgeClientListener {
       }
       client.sendControl(fields)
     } else {
-      client.sendControl([
+      var fields: [String: MessagePackValue] = [
         "t": .string("session_create"),
         "agent": .string(agent),
         "cols": .int(Int64(cols)),
         "rows": .int(Int64(rows)),
         "clientPlatform": .string("ios"),
         "clientName": .string(UIDevice.current.name),
-      ])
+      ]
+      if let initialCwd, !initialCwd.isEmpty {
+        fields["cwd"] = .string(initialCwd)
+      }
+      client.sendControl(fields)
     }
   }
 

@@ -138,7 +138,11 @@ struct ConnectionSettingsView: View {
                 HStack {
                   VStack(alignment: .leading, spacing: 3) {
                     Text(profile.displayName).foregroundStyle(.primary)
-                    Text(profile.hostID.isEmpty ? "Discover host after connecting" : profile.hostID)
+                    Text(
+                      profile.hostID.isEmpty
+                        ? profile.routeSummary
+                        : "\(profile.routeSummary) · \(profile.hostID)"
+                    )
                       .font(.caption).foregroundStyle(.secondary).lineLimit(1)
                   }
                   Spacer()
@@ -153,6 +157,46 @@ struct ConnectionSettingsView: View {
                 }
               }
             }
+          }
+          .listRowBackground(theme.appSurface)
+        }
+
+        if let currentProfile = editingProfile, !currentProfile.alternateRoutes.isEmpty {
+          Section {
+            ForEach(Array(currentProfile.allRoutes.enumerated()), id: \.offset) { index, route in
+              HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                  Text(route.channelLabel)
+                    .font(.subheadline)
+                    .foregroundStyle(.primary)
+                  Text(route.relayURL)
+                    .font(.caption.monospaced())
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                }
+                Spacer()
+                if index == 0 {
+                  Text("默认")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                } else {
+                  Button("设为默认") {
+                    switchPrimaryRoute(of: currentProfile, to: route)
+                  }
+                  .font(.caption)
+                }
+              }
+              .swipeActions {
+                if index > 0 {
+                  Button("移除", role: .destructive) {
+                    removeAlternateRoute(of: currentProfile, route: route)
+                  }
+                }
+              }
+            }
+          } header: { Text("连接通道") } footer: {
+            Text("同一局域网时自动优先内网直连，离开内网自动切换中继。")
           }
           .listRowBackground(theme.appSurface)
         }
@@ -245,9 +289,32 @@ struct ConnectionSettingsView: View {
     .tint(TerminalThemePreset.from(rawValue: terminalTheme) == .auto ? Color(uiColor: .systemBlue) : TerminalThemePreset.from(rawValue: terminalTheme).accentColor)
   }
 
+  private var editingProfile: ConnectionSettings? {
+    profiles.first { $0.profileID == profileID }
+  }
+
   private func select(_ profile: ConnectionSettings) {
     guard SettingsStore.select(profile.profileID) else { return }
+    RouteSelectionCache.shared.reset()
     populate(profile)
+    onSave()
+  }
+
+  private func switchPrimaryRoute(of profile: ConnectionSettings, to route: ConnectionRoute) {
+    let switched = profile.switchingRoute(to: route)
+    SettingsStore.save(switched)
+    RouteSelectionCache.shared.reset()
+    profiles = SettingsStore.profiles()
+    populate(switched)
+    onSave()
+  }
+
+  private func removeAlternateRoute(of profile: ConnectionSettings, route: ConnectionRoute) {
+    let updated = profile.removingAlternateRoute(route)
+    SettingsStore.save(updated)
+    RouteSelectionCache.shared.reset()
+    profiles = SettingsStore.profiles()
+    populate(updated)
     onSave()
   }
 
@@ -291,9 +358,11 @@ struct ConnectionSettingsView: View {
     let endpoint: String
     do { endpoint = direct ? try LANConnection.endpoint(address: relayURL, port: port, useTLS: useTLS) : relayURL }
     catch { self.error = error.localizedDescription; return }
+    let existingAlternates = editingProfile?.alternateRoutes ?? []
     let settings = ConnectionSettings(
       profileID: profileID, relayURL: endpoint, hostID: hostID, secret: secret,
-      tlsFingerprint: direct && !useTLS ? "" : fingerprint, hostName: hostName, mode: direct ? .direct : .relay)
+      tlsFingerprint: direct && !useTLS ? "" : fingerprint, hostName: hostName, mode: direct ? .direct : .relay,
+      alternateRoutes: existingAlternates)
     if let validation = settings.validationError { error = validation; return }
     if direct && !(1...256).contains(secret.count) { error = "连接密码须为 1–256 个字符。"; return }
     guard direct && useTLS && settings.normalizedFingerprint.isEmpty else { persist(settings); return }
@@ -323,6 +392,7 @@ struct ConnectionSettingsView: View {
   }
   private func persist(_ settings: ConnectionSettings) {
     SettingsStore.save(settings)
+    RouteSelectionCache.shared.reset()
     profiles = SettingsStore.profiles()
     error = nil
     onSave()

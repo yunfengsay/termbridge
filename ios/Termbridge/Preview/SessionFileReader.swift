@@ -14,6 +14,40 @@ private final class PreviewFileCache: @unchecked Sendable {
     let size: Int
     let sha256: String
     let fileName: String
+    let isPreview: Bool
+    let originalSize: Int
+
+    init(
+      version: String,
+      resolvedPath: String,
+      name: String,
+      size: Int,
+      sha256: String,
+      fileName: String,
+      isPreview: Bool = false,
+      originalSize: Int? = nil
+    ) {
+      self.version = version
+      self.resolvedPath = resolvedPath
+      self.name = name
+      self.size = size
+      self.sha256 = sha256
+      self.fileName = fileName
+      self.isPreview = isPreview
+      self.originalSize = originalSize ?? size
+    }
+
+    init(from decoder: Decoder) throws {
+      let c = try decoder.container(keyedBy: CodingKeys.self)
+      version = try c.decode(String.self, forKey: .version)
+      resolvedPath = try c.decode(String.self, forKey: .resolvedPath)
+      name = try c.decode(String.self, forKey: .name)
+      size = try c.decode(Int.self, forKey: .size)
+      sha256 = try c.decode(String.self, forKey: .sha256)
+      fileName = try c.decode(String.self, forKey: .fileName)
+      isPreview = try c.decodeIfPresent(Bool.self, forKey: .isPreview) ?? false
+      originalSize = try c.decodeIfPresent(Int.self, forKey: .originalSize) ?? size
+    }
   }
 
   struct CachedEntry: Sendable {
@@ -31,16 +65,16 @@ private final class PreviewFileCache: @unchecked Sendable {
     try? FileManager.default.createDirectory(at: rootDir, withIntermediateDirectories: true)
   }
 
-  private func keyDirectory(hostID: String, sessionID: String, rawPath: String) -> URL {
-    let digest = SHA256.hash(data: Data("\(hostID)|\(sessionID)|\(rawPath)".utf8))
+  private func keyDirectory(hostID: String, sessionID: String, rawPath: String, variant: String) -> URL {
+    let digest = SHA256.hash(data: Data("\(hostID)|\(sessionID)|\(rawPath)|\(variant)".utf8))
       .map { String(format: "%02x", $0) }.joined()
     return rootDir.appendingPathComponent(digest, isDirectory: true)
   }
 
-  func lookup(hostID: String, sessionID: String, rawPath: String) -> CachedEntry? {
+  func lookup(hostID: String, sessionID: String, rawPath: String, variant: String = "original") -> CachedEntry? {
     lock.lock()
     defer { lock.unlock() }
-    let dir = keyDirectory(hostID: hostID, sessionID: sessionID, rawPath: rawPath)
+    let dir = keyDirectory(hostID: hostID, sessionID: sessionID, rawPath: rawPath, variant: variant)
     let metaURL = dir.appendingPathComponent(".meta.json")
     guard let raw = try? Data(contentsOf: metaURL),
       let metadata = try? JSONDecoder().decode(Metadata.self, from: raw)
@@ -56,16 +90,19 @@ private final class PreviewFileCache: @unchecked Sendable {
     hostID: String,
     sessionID: String,
     rawPath: String,
+    variant: String = "original",
     resolvedPath: String,
     name: String,
     size: Int,
     version: String,
     sha256: String,
+    isPreview: Bool = false,
+    originalSize: Int? = nil,
     data: Data
   ) -> URL? {
     lock.lock()
     defer { lock.unlock() }
-    let dir = keyDirectory(hostID: hostID, sessionID: sessionID, rawPath: rawPath)
+    let dir = keyDirectory(hostID: hostID, sessionID: sessionID, rawPath: rawPath, variant: variant)
     let safeName = name.components(separatedBy: CharacterSet(charactersIn: "/\\")).last ?? "file"
     let fileName = (safeName.isEmpty || safeName == "." || safeName == "..") ? "file" : safeName
     let fileURL = dir.appendingPathComponent(fileName)
@@ -82,7 +119,9 @@ private final class PreviewFileCache: @unchecked Sendable {
         name: name,
         size: size,
         sha256: sha256,
-        fileName: fileName
+        fileName: fileName,
+        isPreview: isPreview,
+        originalSize: originalSize ?? size
       )
       let encoded = try JSONEncoder().encode(metadata)
       try encoded.write(to: metaURL, options: .atomic)
@@ -132,15 +171,48 @@ private final class PreviewConnectionPool: TermbridgeClientListener {
   static let shared = PreviewConnectionPool()
 
   private var settingsFingerprint: String?
+  private var activeRouteSetKey: String?
   private var client: TermbridgeClient?
   private var isReady = false
   private var idleDisconnectWork: DispatchWorkItem?
   private var readyWaiters: [UUID: () -> Void] = [:]
   private var failureListeners: [UUID: (String) -> Void] = [:]
   private var requestHandlers: [String: (ControlMessage) -> Void] = [:]
+  private var directUpgradeObserver: NSObjectProtocol?
+
+  var activeTransportIsDirect: Bool {
+    client?.isUsingDirectRoute ?? false
+  }
+
+  private init() {
+    directUpgradeObserver = NotificationCenter.default.addObserver(
+      forName: .termbridgeDirectRouteDidBecomeAvailable,
+      object: nil,
+      queue: .main
+    ) { [weak self] note in
+      Task { @MainActor [weak self] in
+        guard let self else { return }
+        if let key = note.userInfo?["routeSetKey"] as? String,
+           let activeKey = self.activeRouteSetKey,
+           key != activeKey {
+          return
+        }
+        if let client = self.client,
+           !client.isUsingDirectRoute,
+           self.requestHandlers.isEmpty,
+           self.readyWaiters.isEmpty {
+          self.tearDown(error: nil)
+        }
+      }
+    }
+  }
 
   private static func fingerprint(for settings: ConnectionSettings) -> String {
-    let raw = "\(settings.profileID.uuidString)|\(settings.hostID)|\(settings.relayURL)|\(settings.normalizedFingerprint)|\(settings.secret)"
+    let routesSummary = settings.allRoutes
+      .map { "\($0.relayURL)|\($0.tlsFingerprint)|\($0.secret)" }
+      .sorted()
+      .joined(separator: ";")
+    let raw = "\(settings.profileID.uuidString)|\(settings.hostID)|\(settings.routeSetKey)|\(routesSummary)"
     return SHA256.hash(data: Data(raw.utf8)).map { String(format: "%02x", $0) }.joined()
   }
 
@@ -156,16 +228,29 @@ private final class PreviewConnectionPool: TermbridgeClientListener {
 
     let fp = Self.fingerprint(for: settings)
     if settingsFingerprint == fp, let client {
-      if isReady {
-        onReady()
-      } else {
-        readyWaiters[token] = onReady
+      let cachedPreferred = RouteSelectionCache.shared.preferredCachedRoute(
+        for: settings,
+        network: NetworkPathObserver.shared.currentSnapshot
+      )
+      let shouldUpgradeToDirect = cachedPreferred?.isDirectConnection == true
+        && !client.isUsingDirectRoute
+        && requestHandlers.isEmpty
+      if !shouldUpgradeToDirect {
+        if isReady {
+          if !client.isUsingDirectRoute && settings.hasSmartRouteCandidates {
+            SmartRouteProber.shared.probeIfNeeded(for: settings)
+          }
+          onReady()
+        } else {
+          readyWaiters[token] = onReady
+        }
+        return
       }
-      return
     }
 
     tearDown(error: nil)
     settingsFingerprint = fp
+    activeRouteSetKey = settings.routeSetKey
     readyWaiters[token] = onReady
     let next = TermbridgeClient(settings: settings, listener: self)
     client = next
@@ -219,6 +304,7 @@ private final class PreviewConnectionPool: TermbridgeClientListener {
     failureListeners.removeAll()
     isReady = false
     settingsFingerprint = nil
+    activeRouteSetKey = nil
     client?.disconnect()
     client = nil
     if let error {
@@ -288,6 +374,8 @@ final class SessionFileReader: ObservableObject {
     let sha256: String
     let tempFileURL: URL?
     let predecodedImage: UIImage?
+    let isPreview: Bool
+    let originalSize: Int
   }
 
   enum LoadState {
@@ -297,9 +385,11 @@ final class SessionFileReader: ObservableObject {
     case failed(String)
   }
 
-  private static let maxInFlightChunks = 6
+  private static let directMaxInFlightChunks = 6
+  private static let relayMaxInFlightChunks = 3
 
   @Published private(set) var state: LoadState = .idle
+  @Published private(set) var isUsingDirectRoute = false
 
   private let settings: ConnectionSettings
   private let sessionID: String
@@ -312,7 +402,13 @@ final class SessionFileReader: ObservableObject {
   private var expectedSize: Int?
   private var resolvedPath: String?
   private var resolvedName: String?
+  private var receivedIsPreview = false
+  private var receivedOriginalSize: Int?
   private var negotiatedChunkSize = SessionFileChunk.maxChunkBytes
+  private var activeMaxInFlightChunks = SessionFileReader.directMaxInFlightChunks
+  private var activePreviewDimension: Int?
+  private var activeCacheVariant = "original"
+  private var preferOriginal = false
   private var nextRequestOffset = 0
   private var cachedEntry: PreviewFileCache.CachedEntry?
   private var finishTask: Task<Void, Never>?
@@ -332,6 +428,11 @@ final class SessionFileReader: ObservableObject {
     reload()
   }
 
+  func loadOriginal() {
+    preferOriginal = true
+    reload()
+  }
+
   func reload() {
     cancelActiveWork()
     if let error = settings.validationError {
@@ -340,11 +441,6 @@ final class SessionFileReader: ObservableObject {
     }
     active = true
     state = .loading(progress: 0)
-    cachedEntry = PreviewFileCache.shared.lookup(
-      hostID: settings.hostID,
-      sessionID: sessionID,
-      rawPath: target.rawPath
-    )
 
     PreviewConnectionPool.shared.ensureReady(
       settings: settings,
@@ -378,13 +474,55 @@ final class SessionFileReader: ObservableObject {
     expectedSize = nil
     resolvedPath = nil
     resolvedName = nil
+    receivedIsPreview = false
+    receivedOriginalSize = nil
     negotiatedChunkSize = SessionFileChunk.maxChunkBytes
+    activeMaxInFlightChunks = Self.directMaxInFlightChunks
+    activePreviewDimension = nil
+    activeCacheVariant = "original"
     nextRequestOffset = 0
     cachedEntry = nil
   }
 
   private func requestInitialChunk() {
     guard active else { return }
+    let direct = PreviewConnectionPool.shared.activeTransportIsDirect
+    isUsingDirectRoute = direct
+
+    // Tune chunk size, concurrency, and preview mode to the actual transport.
+    // Over LAN Direct, pull full lossless originals at max speed; over WAN Relay,
+    // use bounded 256 KiB x 3 pipelining and request a fast 1600px JPEG preview for images
+    // unless the user asked for the original or we already cached the lossless original locally.
+    let cachedOriginal = PreviewFileCache.shared.lookup(
+      hostID: settings.hostID,
+      sessionID: sessionID,
+      rawPath: target.rawPath,
+      variant: "original"
+    )
+    if direct || preferOriginal || target.kind != .image || cachedOriginal != nil {
+      activePreviewDimension = nil
+      activeCacheVariant = "original"
+      cachedEntry = cachedOriginal
+    } else {
+      let dim = SessionFileChunk.defaultRelayImagePreviewDimension
+      activePreviewDimension = dim
+      activeCacheVariant = "preview-\(dim)"
+      cachedEntry = PreviewFileCache.shared.lookup(
+        hostID: settings.hostID,
+        sessionID: sessionID,
+        rawPath: target.rawPath,
+        variant: activeCacheVariant
+      )
+    }
+
+    if direct {
+      negotiatedChunkSize = SessionFileChunk.maxChunkBytes
+      activeMaxInFlightChunks = Self.directMaxInFlightChunks
+    } else {
+      negotiatedChunkSize = SessionFileChunk.relayChunkBytes
+      activeMaxInFlightChunks = Self.relayMaxInFlightChunks
+    }
+
     sendChunkRequest(offset: 0, ifNoneMatchVersion: cachedEntry?.metadata.version)
   }
 
@@ -400,6 +538,9 @@ final class SessionFileReader: ObservableObject {
       "chunkSize": .int(Int64(negotiatedChunkSize)),
       "acceptEncoding": .string(SessionFileChunk.encodingGzip),
     ]
+    if let previewDim = activePreviewDimension {
+      fields["previewMaxDimension"] = .int(Int64(previewDim))
+    }
     if let version = expectedVersion, offset > 0 {
       fields["version"] = .string(version)
     }
@@ -468,6 +609,13 @@ final class SessionFileReader: ObservableObject {
     expectedSize = chunk.size
     resolvedPath = chunk.path ?? target.path
     resolvedName = chunk.name
+    if isFirstChunk {
+      receivedIsPreview = chunk.isPreview
+      receivedOriginalSize = chunk.originalSize
+      if !chunk.isPreview {
+        activeCacheVariant = "original"
+      }
+    }
 
     if receivedChunks[chunk.offset] == nil {
       receivedChunks[chunk.offset] = chunk.data
@@ -477,7 +625,8 @@ final class SessionFileReader: ObservableObject {
     if isFirstChunk {
       // Automatically adapt step size to both 512 KiB new Hosts and 128 KiB legacy Hosts.
       if !chunk.eof && chunk.data.count > 0 {
-        negotiatedChunkSize = min(SessionFileChunk.maxChunkBytes, max(SessionFileChunk.defaultChunkBytes, chunk.data.count))
+        let cap = isUsingDirectRoute ? SessionFileChunk.maxChunkBytes : SessionFileChunk.relayChunkBytes
+        negotiatedChunkSize = min(cap, max(SessionFileChunk.defaultChunkBytes, chunk.data.count))
       }
       nextRequestOffset = chunk.offset + chunk.data.count
     }
@@ -488,7 +637,9 @@ final class SessionFileReader: ObservableObject {
         path: resolvedPath ?? target.path,
         name: resolvedName ?? target.fileName,
         size: totalSize,
-        version: chunk.version
+        version: chunk.version,
+        isPreview: receivedIsPreview,
+        originalSize: receivedOriginalSize ?? totalSize
       )
       return
     }
@@ -502,7 +653,7 @@ final class SessionFileReader: ObservableObject {
   }
 
   private func fillPipeline(totalSize: Int) {
-    while active, inFlightRequests.count < Self.maxInFlightChunks, nextRequestOffset < totalSize {
+    while active, inFlightRequests.count < activeMaxInFlightChunks, nextRequestOffset < totalSize {
       let offset = nextRequestOffset
       nextRequestOffset += negotiatedChunkSize
       sendChunkRequest(offset: offset)
@@ -519,6 +670,8 @@ final class SessionFileReader: ObservableObject {
     let meta = entry.metadata
     let resolvedPath = chunk.path ?? meta.resolvedPath
     let name = chunk.name
+    let isPreview = chunk.isPreview || meta.isPreview
+    let originalSize = max(meta.originalSize, chunk.originalSize)
     finishTask = Task.detached(priority: .userInitiated) { [weak self] in
       guard let data = try? Data(contentsOf: fileURL) else {
         await MainActor.run {
@@ -536,7 +689,9 @@ final class SessionFileReader: ObservableObject {
         data: data,
         sha256: meta.sha256,
         tempFileURL: fileURL,
-        predecodedImage: decodedImage
+        predecodedImage: decodedImage,
+        isPreview: isPreview,
+        originalSize: originalSize
       )
       await MainActor.run {
         guard let self else { return }
@@ -545,7 +700,14 @@ final class SessionFileReader: ObservableObject {
     }
   }
 
-  private func finishFromChunks(path: String, name: String, size: Int, version: String) {
+  private func finishFromChunks(
+    path: String,
+    name: String,
+    size: Int,
+    version: String,
+    isPreview: Bool,
+    originalSize: Int
+  ) {
     timeoutWork?.cancel()
     timeoutWork = nil
     active = false
@@ -558,6 +720,7 @@ final class SessionFileReader: ObservableObject {
     let hostID = settings.hostID
     let sessionID = self.sessionID
     let rawPath = target.rawPath
+    let cacheVariant = activeCacheVariant
     let isImage = target.kind == .image
 
     finishTask = Task.detached(priority: .userInitiated) { [weak self] in
@@ -578,11 +741,14 @@ final class SessionFileReader: ObservableObject {
         hostID: hostID,
         sessionID: sessionID,
         rawPath: rawPath,
+        variant: cacheVariant,
         resolvedPath: path,
         name: name,
         size: size,
         version: version,
         sha256: sha,
+        isPreview: isPreview,
+        originalSize: originalSize,
         data: assembled
       )
       let decodedImage: UIImage? = isImage ? (UIImage(data: assembled)?.preparingForDisplay() ?? UIImage(data: assembled)) : nil
@@ -595,7 +761,9 @@ final class SessionFileReader: ObservableObject {
         data: assembled,
         sha256: sha,
         tempFileURL: cachedURL,
-        predecodedImage: decodedImage
+        predecodedImage: decodedImage,
+        isPreview: isPreview,
+        originalSize: originalSize
       )
       await MainActor.run {
         guard let self else { return }

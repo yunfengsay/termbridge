@@ -103,7 +103,7 @@ private struct ProbeOutcome {
             return try await withCheckedThrowingContinuation { continuation in
                 self.continuation = continuation
                 let attempt = self.attempt
-                let client = TermbridgeClient(settings: settings, listener: self, diagnostics: { event, fields in
+                let client = TermbridgeClient(settings: settings, listener: self, allowSmartRouteSelection: false, diagnostics: { event, fields in
                     AppDiagnostics.shared.record(event, fields.merging(["attempt": attempt]) { _, new in new })
                 })
                 self.client = client

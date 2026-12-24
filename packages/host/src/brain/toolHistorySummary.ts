@@ -137,6 +137,17 @@ function summarizeToolOutcome(
   if (toolName === 'brain_memory') {
     return `${String(args.action || 'memory')} ${String(parsed.section || args.query || '')}`.trim();
   }
+  if (toolName === 'manage_projects') {
+    const action = String(parsed.action || args.action || 'list');
+    if (action === 'list') {
+      return `list (count=${Number(parsed.count ?? 0)})`;
+    }
+    const project = parsed.project && typeof parsed.project === 'object'
+      ? parsed.project as { name?: string; id?: string; cwd?: string }
+      : undefined;
+    const label = String(project?.name || parsed.name || args.newName || args.name || args.projectId || '');
+    return `${action} ${label}${project?.cwd ? ` (${project.cwd})` : ''}`.trim();
+  }
   if (toolName === 'search_web') {
     return `query="${String(args.query || '').slice(0, 80)}"`;
   }

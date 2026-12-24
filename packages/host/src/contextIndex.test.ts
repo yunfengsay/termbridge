@@ -259,4 +259,51 @@ describe('AgentContextIndex', () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it('builds a compact voice frontend context preserving active names and recent turns without verbose history dumps', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'termbridge-context-voice-'));
+    try {
+      const index = new AgentContextIndex(join(dir, 'context.json'));
+      index.observe([
+        {
+          sessionId: 'herdr:w1:p1', source: 'herdr', workspace: 'termbridge', command: 'agy',
+          name: '主程架构', agent: 'agy', status: 'working', preview: 'A'.repeat(300),
+          context: 'B'.repeat(1_500),
+        },
+        {
+          sessionId: 'herdr:w2:p2', source: 'herdr', workspace: 'ios', command: 'codex',
+          name: 'iOS客户端', agent: 'codex', status: 'done', preview: 'C'.repeat(300),
+        },
+      ], 1_000);
+      for (let i = 0; i < 10; i++) {
+        index.recordUserMessage({
+          sessionId: 'herdr:w1:p1', source: 'herdr', command: 'agy',
+          text: `historical-direct-msg-${i} ${'X'.repeat(400)}`,
+        }, 1_100 + i);
+      }
+
+      const compact = index.buildVoiceFrontendContext({
+        messages: [
+          { role: 'user', text: '旧消息1', createdAt: 1_000 },
+          { role: 'brain', text: '旧回复1', createdAt: 1_010 },
+          { role: 'user', text: '刚才主程进展如何？', createdAt: 1_020 },
+          { role: 'brain', text: '主程正在跑测试。', createdAt: 1_030 },
+          { role: 'user', text: '好的知道了', createdAt: 1_040 },
+          { role: 'brain', text: '收到。', createdAt: 1_050 },
+        ],
+        now: 2_000,
+        timeZone: 'Asia/Shanghai',
+      });
+
+      assert.ok(compact.length < 1_000, `expected compact voice context, got ${compact.length} chars`);
+      assert.match(compact, /Active TB roster: 2 sessions \(1 working, 1 done\)/);
+      assert.match(compact, /主程架构 \(agy, working/);
+      assert.match(compact, /iOS客户端 \(codex, done/);
+      assert.match(compact, /刚才主程进展如何？/);
+      assert.doesNotMatch(compact, /historical-direct-msg-0/, 'stale direct message dumps belong in fork_execution, not voice frontend');
+      assert.doesNotMatch(compact, /A{50}/, 'verbose terminal previews belong in fork_execution');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

@@ -1283,6 +1283,7 @@ object SessionFileProtocol {
     const val REVISION_HEAD = "HEAD"
     const val DEFAULT_CHUNK_BYTES = 128 * 1024
     const val MAX_CHUNK_BYTES = 512 * 1024
+    const val RELAY_IMAGE_PREVIEW_DIMENSION = 1600
     const val ENCODING_GZIP = "gzip"
     const val MAX_FILE_BYTES = 20 * 1024 * 1024
     const val MAX_DOWNLOAD_BYTES = 200 * 1024 * 1024
@@ -1292,10 +1293,37 @@ data class SessionFileChunk(
     val size: Long, val version: String, val offset: Long, val data: ByteArray, val eof: Boolean,
     val path: String? = null, val rootPath: String? = null,
     val encoding: String? = null, val rawLength: Int? = null, val notModified: Boolean = false,
+    val isPreview: Boolean = false, val originalSize: Long = size,
 )
 
 data class SessionDirectoryEntry(val name: String, val directory: Boolean)
 data class SessionDirectoryResult(
     val requestId: String, val sessionId: String, val path: String?, val rootPath: String?,
     val entries: List<SessionDirectoryEntry>, val truncated: Boolean, val error: String?,
+)
+
+/** Optional Host-persisted project records shared across clients and Global Brain. */
+object ProjectProtocol {
+    const val LIST = "projects_list"
+    const val LIST_RESULT = "projects_list_result"
+    const val UPSERT = "project_upsert"
+    const val DELETE = "project_delete"
+    const val MUTATE_RESULT = "project_mutate_result"
+}
+
+data class ProjectRecord(
+    val id: String,
+    val name: String,
+    val icon: String = "folder",
+    val color: String = "blue",
+    val pinned: Boolean = false,
+    val cwd: String? = null,
+    val workspace: String? = null,
+    val notes: String? = null,
+    val archived: Boolean = false,
+    val createdAt: Long = 0L,
+    val updatedAt: Long = 0L,
+    val lastActivityAt: Long? = null,
+    val activeSessionCount: Int = 0,
+    val attentionSessionCount: Int = 0,
 )

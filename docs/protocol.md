@@ -444,14 +444,15 @@ do not lower a retained revision tombstone automatically.
 
 ### Desktop workspace file browsing and native scrolling
 
-`session_file_read { requestId, sessionId, path, offset, version?, revision?, download?, chunkSize?, acceptEncoding?, ifNoneMatchVersion? }` requests one
+`session_file_read { requestId, sessionId, path, offset, version?, revision?, download?, chunkSize?, acceptEncoding?, ifNoneMatchVersion?, previewMaxDimension? }` requests one
 binary chunk (default 128 KiB for legacy clients; callers may request `chunkSize` up to 512 KiB).
 `revision: 'HEAD'` reads the file as committed in its Git repository (also after it was deleted), with `version` naming the blob,
 so a commit between chunks aborts the read instead of mixing two versions. When `acceptEncoding: 'gzip'` is set, the Host may
 losslessly gzip-compress a chunk if it shrinks the payload and sets `encoding: 'gzip'` with the uncompressed `rawLength`.
+When `previewMaxDimension` (`256..4096`) is set on a non-download raster image larger than 192 KiB, the Host may serve a bounded resized JPEG preview (when strictly smaller than 75% of the original) and set `isPreview: true` with `originalSize` so mobile clients over WAN relays open large screenshots immediately while still offering one-tap lossless original loading; older Hosts ignore the optional field and return the original bytes.
 When `offset === 0` and `ifNoneMatchVersion` matches the live file version, the Host responds with `notModified: true`,
 empty `data`, and `eof: true` so clients can reuse their local cache immediately. `session_file_result` echoes the request and
-session IDs and returns `{ name, path, rootPath, size, version, offset, data, eof, encoding?, rawLength?, notModified? }`
+session IDs and returns `{ name, path, rootPath, size, version, offset, data, eof, encoding?, rawLength?, notModified?, isPreview?, originalSize? }`
 or a bounded `error`. Clients may request sequential or concurrently pipelined offsets after receiving `size` and `version`
 from chunk 0, carrying the first response's `version` on every following request; a changed file aborts the read.
 In-memory previews are limited to 20 MiB; explicit streaming downloads (`download: true`)
@@ -511,6 +512,16 @@ Cancellation, disconnect and replacement discard old replies. A history read
 failure returns `session_scroll_result { sid, ok: false, error?: string }` without
 disconnecting the terminal. Mobile reading views retain their existing contract;
 ordinary PTY terminals retain local scrollback and application mouse handling.
+
+## Optional Host-persisted Projects
+
+Projects are an optional organization layer persisted on the Host (`~/.termbridge/projects.json`, 0600, no secrets) and shared across clients and Global Brain (`manage_projects` tool). Sessions remain usable with zero projects configured.
+
+- `projects_list { requestId?, includeArchived?, includeSuggestions? }` requests the Host's project catalog.
+- `projects_list_result { requestId?, projects, availableDirectories?, availableWorkspaces?, error? }` returns bounded `ProjectRecord` items (`{ id, name, icon, color, pinned, cwd?, workspace?, notes?, archived?, createdAt, updatedAt, lastActivityAt?, activeSessionCount?, attentionSessionCount? }`) plus optional discovered directories under `TB_BRAIN_FILES_ROOT` and active Herdr/Rex workspace names. The Host also broadcasts `projects_list_result` (without `requestId`) after any UI or Global Brain mutation so connected clients stay synchronized in real time.
+- `project_upsert { requestId, id?, name, icon?, color?, pinned?, cwd?, workspace?, notes?, archived?, createDirectory? }` creates (`id` omitted) or updates (`id` present) a project. `createDirectory: true` only creates a missing directory inside `TB_BRAIN_FILES_ROOT` and rejects traversal or private paths.
+- `project_delete { requestId, id }` removes only the project metadata record; it never deletes files on disk or stops running sessions.
+- `project_mutate_result { requestId, ok, action, project?, deletedId?, error? }` acknowledges the mutation.
 
 ## Windows computer peer tools
 

@@ -6,6 +6,7 @@ import Foundation
 /// "Sessions" entry to disagree with which Mac is active.
 enum SidebarItem: Hashable {
   case global
+  case projects
   case mac(UUID)
 
   var macProfileID: UUID? {
@@ -20,23 +21,27 @@ struct TerminalRoute: Hashable, Identifiable {
   let displayName: String
   let source: String
   let profileID: UUID?
+  let cwd: String?
 
   init(
     sessionID: String?,
     agent: String,
     displayName: String,
     source: String,
-    profileID: UUID? = nil
+    profileID: UUID? = nil,
+    cwd: String? = nil
   ) {
     self.sessionID = sessionID
     self.agent = agent
     self.displayName = displayName
     self.source = source
     self.profileID = profileID
+    self.cwd = cwd
   }
 
   var id: String {
-    let base = sessionID ?? "new:\(agent)"
+    let cwdSuffix = cwd.flatMap { $0.isEmpty ? nil : ":\($0)" } ?? ""
+    let base = sessionID ?? "new:\(agent)\(cwdSuffix)"
     if let profileID {
       return "\(profileID.uuidString):\(base)"
     }
@@ -58,10 +63,21 @@ struct TerminalRoute: Hashable, Identifiable {
       profileID: profileID)
   }
 
-  static func create(agent: String, profileID: UUID? = nil) -> TerminalRoute {
-    TerminalRoute(
-      sessionID: nil, agent: agent, displayName: agent == "shell" ? "Shell" : agent,
-      source: "pty", profileID: profileID)
+  static func create(
+    agent: String,
+    cwd: String? = nil,
+    displayName: String? = nil,
+    profileID: UUID? = nil
+  ) -> TerminalRoute {
+    let defaultName = agent == "shell" ? "Shell" : agent
+    return TerminalRoute(
+      sessionID: nil,
+      agent: agent,
+      displayName: displayName ?? defaultName,
+      source: "pty",
+      profileID: profileID,
+      cwd: cwd
+    )
   }
 }
 
@@ -103,8 +119,21 @@ struct ReviewRoute: Hashable, Identifiable {
 
 struct GlobalChatRoute: Hashable, Identifiable {
   let profileID: UUID
+  let initialDraft: String?
+
+  init(profileID: UUID, initialDraft: String? = nil) {
+    self.profileID = profileID
+    self.initialDraft = initialDraft
+  }
 
   var id: String { "global:\(profileID.uuidString)" }
+}
+
+struct ProjectRoute: Hashable, Identifiable {
+  let projectID: String
+  let profileID: UUID
+
+  var id: String { "project:\(profileID.uuidString):\(projectID)" }
 }
 
 /// Typed navigation stack element inside the primary `NavigationStack`, allowing
@@ -114,12 +143,14 @@ enum AppDetailRoute: Hashable, Identifiable {
   case terminal(TerminalRoute)
   case globalChat(GlobalChatRoute)
   case review(ReviewRoute)
+  case project(ProjectRoute)
 
   var id: String {
     switch self {
     case .terminal(let route): return "terminal:\(route.id)"
     case .globalChat(let route): return route.id
     case .review(let route): return route.id
+    case .project(let route): return route.id
     }
   }
 
@@ -128,6 +159,7 @@ enum AppDetailRoute: Hashable, Identifiable {
     case .terminal(let route): return route.profileID
     case .globalChat(let route): return route.profileID
     case .review(let route): return route.profileID
+    case .project(let route): return route.profileID
     }
   }
 }

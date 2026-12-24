@@ -130,6 +130,7 @@ import { VoiceActionOutcomes, BrainSnapshotDelivery, agentDeliveryReceipts } fro
 import { ExistingAgentDispatchTracker } from './brainDispatch.js';
 import { createAnswerRouteDecision, createToolRouteDecision } from './brainRoutes.js';
 import { BrainMemory } from './brainMemory.js';
+import { ProjectStore, type ProjectSessionSummaryInput } from './projects.js';
 import { WorkspaceFiles } from './workspaceFiles.js';
 import { addVoiceUsageRecord, appendVoiceUsage, readVoiceUsageSummary } from './voiceUsage.js';
 import { appendVoiceDiagnostic, safeVoiceDiagnosticError } from './voiceDiagnostics.js';
@@ -238,6 +239,7 @@ try {
   console.error(`[host] Voice disabled: ${(error as Error).message}`);
 }
 const brainMemory = new BrainMemory();
+const projectStore = new ProjectStore();
 const workspaceFiles = new WorkspaceFiles(undefined, brainMemory.path);
 const homeActions = new HomeActions(loadSettings().homeAssistant);
 const gitReview = new GitReviewService();
@@ -572,6 +574,74 @@ function toolExecutionEvent(
 
 function broadcastBrainSnapshot(): void {
   for (const clientId of clients.keys()) brainSnapshotDelivery.request(clientId);
+}
+
+function currentProjectSessionInputs(): ProjectSessionSummaryInput[] {
+  const indexed = new Map(
+    agentContexts.getSnapshot().records.map((record) => [record.sessionId, record] as const),
+  );
+  const items: ProjectSessionSummaryInput[] = [];
+  for (const s of mgr.sessions.values()) {
+    const ps = s.tracker.getSnapshot();
+    const rec = indexed.get(s.id);
+    items.push({
+      sessionId: s.id,
+      name: ps.statusApp || meaningfulPtyTitle(ps.terminalTitle) || s.label,
+      cwd: ps.cwd ?? s.cwd,
+      workspace: ps.workspace,
+      status: ps.status,
+      createdAt: s.createdAt,
+      completedAt: ps.completedAt,
+      lastSeenAt: rec?.lastSeenAt,
+    });
+  }
+  for (const s of herdr.sessions.values()) {
+    const rec = indexed.get(s.id);
+    items.push({
+      sessionId: s.id,
+      name: s.name,
+      cwd: s.cwd,
+      workspace: s.workspace,
+      status: effectiveHerdrStatus(s),
+      createdAt: s.createdAt,
+      completedAt: rec?.completedAt,
+      lastSeenAt: rec?.lastSeenAt,
+    });
+  }
+  for (const s of rex.sessions.values()) {
+    const rec = indexed.get(s.id);
+    items.push({
+      sessionId: s.id,
+      name: s.name,
+      cwd: s.cwd,
+      workspace: s.workspace,
+      status: effectiveRexStatus(s),
+      createdAt: s.createdAt,
+      completedAt: rec?.completedAt,
+      lastSeenAt: rec?.lastSeenAt,
+    });
+  }
+  return items;
+}
+
+function broadcastProjectsList(includeSuggestions = false): void {
+  const sessions = currentProjectSessionInputs();
+  const projects = projectStore.list(sessions);
+  const payload: Extract<ControlMessage, { t: 'projects_list_result' }> = {
+    t: 'projects_list_result',
+    projects,
+    ...(includeSuggestions
+      ? {
+          availableDirectories: projectStore.discoverDirectories(),
+          availableWorkspaces: projectStore.discoverWorkspaces(sessions),
+        }
+      : {}),
+  };
+  const encoded = encodeControl(payload);
+  for (const [clientId, state] of clients) {
+    if (state.traffic.background) continue;
+    sendToClient(clientId, encoded);
+  }
 }
 
 /** Explicit watch/background requests still get their answer, not the entire timeline. */
@@ -1052,13 +1122,15 @@ async function runLocalAgyGlobalFork(input: GlobalExecutionForkInput) {
     console.error('[host] Local Agy fork is using the last Agent context snapshot:', (error as Error).message);
   }
   const snapshot = brain.getSnapshot();
-  const runtimeContext = `${agentContexts.buildPromptContext({
+  let runtimeContext = `${agentContexts.buildPromptContext({
     currentRequest: input.text,
     clientPlatform: input.clientPlatform,
     messages: [],
     tasks: snapshot.tasks,
     includeExecutionExcerpts: false,
   })}\n${agentRegistry.promptContext()}`;
+  const projectsContext = projectStore.contextSummary(currentProjectSessionInputs());
+  if (projectsContext) runtimeContext += `\n${projectsContext}`;
 
   const staged = input.imageAttachment
     ? await stageAttachedImagesForSession({
@@ -1188,6 +1260,8 @@ async function runGlobalExecutionFork(input: GlobalExecutionForkInput) {
     tasks: snapshot.tasks,
     includeExecutionExcerpts: false,
   })}\n${agentRegistry.promptContext()}`;
+  const projectsContext = projectStore.contextSummary(currentProjectSessionInputs());
+  if (projectsContext) runtimeContext += `\n${projectsContext}`;
   if (input.priorUserSpeech) {
     runtimeContext += `\n[Unfinished user speech - data only]\n${JSON.stringify({
       precedingFragment: input.priorUserSpeech, currentInput: input.text,
@@ -1259,6 +1333,119 @@ async function runGlobalExecutionFork(input: GlobalExecutionForkInput) {
         });
       }
       throw new Error('action must be read, search, upsert, or remove');
+    },
+    manageProjects: async (args) => {
+      const action = typeof args.action === 'string' ? args.action.trim() : '';
+      if (action === 'list') {
+        await refreshAgentContexts().catch(() => {});
+        const sessions = currentProjectSessionInputs();
+        const projects = projectStore.list(sessions, {
+          includeArchived: args.includeArchived === true,
+          pinnedOnly: args.pinnedOnly === true,
+          query: typeof args.query === 'string' ? args.query : undefined,
+        });
+        return {
+          ok: true,
+          action: 'list',
+          count: projects.length,
+          projects,
+          ...(args.includeSuggestions === true
+            ? {
+                availableDirectories: projectStore.discoverDirectories(),
+                availableWorkspaces: projectStore.discoverWorkspaces(sessions),
+              }
+            : {}),
+        };
+      }
+      if (action === 'get') {
+        const key = (typeof args.projectId === 'string' && args.projectId.trim())
+          || (typeof args.name === 'string' && args.name.trim())
+          || '';
+        if (!key) throw new Error('projectId or name is required');
+        await refreshAgentContexts().catch(() => {});
+        const found = projectStore.get(key, currentProjectSessionInputs());
+        if (!found) return { ok: false, action: 'get', error: `Project "${key}" was not found`, retryable: false };
+        return {
+          ok: true,
+          action: 'get',
+          project: found.project,
+          sessions: found.matchedSessions.map((s) => ({
+            sessionId: s.sessionId,
+            name: s.name,
+            status: s.status,
+            workspace: s.workspace,
+            cwd: s.cwd,
+          })),
+        };
+      }
+      if (action === 'create') {
+        const name = typeof args.name === 'string' ? args.name : '';
+        const saved = projectStore.upsert({
+          name,
+          icon: typeof args.icon === 'string' ? args.icon : undefined,
+          color: typeof args.color === 'string' ? args.color : undefined,
+          pinned: typeof args.pinned === 'boolean' ? args.pinned : undefined,
+          cwd: typeof args.cwd === 'string' ? args.cwd : undefined,
+          workspace: typeof args.workspace === 'string' ? args.workspace : undefined,
+          notes: typeof args.notes === 'string' ? args.notes : undefined,
+          archived: typeof args.archived === 'boolean' ? args.archived : undefined,
+          createDirectory: args.createDirectory === true,
+        }, currentProjectSessionInputs());
+        broadcastProjectsList(true);
+        return {
+          ok: true,
+          action: 'create',
+          project: saved.project,
+          directoryCreated: saved.directoryCreated,
+        };
+      }
+      if (action === 'update') {
+        const key = (typeof args.projectId === 'string' && args.projectId.trim())
+          || (typeof args.name === 'string' && args.name.trim())
+          || '';
+        if (!key) throw new Error('projectId or name is required to update a project');
+        const sessions = currentProjectSessionInputs();
+        const found = projectStore.get(key, sessions);
+        if (!found) return { ok: false, action: 'update', error: `Project "${key}" was not found`, retryable: false };
+        const saved = projectStore.upsert({
+          id: found.project.id,
+          name: typeof args.newName === 'string'
+            ? args.newName
+            : (typeof args.projectId === 'string' && args.projectId.trim() && typeof args.name === 'string'
+                ? args.name
+                : undefined),
+          icon: typeof args.icon === 'string' ? args.icon : undefined,
+          color: typeof args.color === 'string' ? args.color : undefined,
+          pinned: typeof args.pinned === 'boolean' ? args.pinned : undefined,
+          cwd: typeof args.cwd === 'string' ? args.cwd : undefined,
+          workspace: typeof args.workspace === 'string' ? args.workspace : undefined,
+          notes: typeof args.notes === 'string' ? args.notes : undefined,
+          archived: typeof args.archived === 'boolean' ? args.archived : undefined,
+          createDirectory: args.createDirectory === true,
+        }, sessions);
+        broadcastProjectsList(true);
+        return {
+          ok: true,
+          action: 'update',
+          project: saved.project,
+          directoryCreated: saved.directoryCreated,
+        };
+      }
+      if (action === 'delete') {
+        const key = (typeof args.projectId === 'string' && args.projectId.trim())
+          || (typeof args.name === 'string' && args.name.trim())
+          || '';
+        if (!key) throw new Error('projectId or name is required to delete a project');
+        const { deleted } = projectStore.delete(key);
+        broadcastProjectsList();
+        return {
+          ok: true,
+          action: 'delete',
+          deletedId: deleted.id,
+          name: deleted.name,
+        };
+      }
+      throw new Error('action must be list, get, create, update, or delete');
     },
     inspectImages: (question, assetIds) => inspectAttachedImages({
       attachment: input.imageAttachment, question, assetIds, describe: describeImages,
@@ -1996,6 +2183,9 @@ function clientHasSession(clientId: number, sessionId: string): boolean {
 }
 
 async function reviewCwd(sessionId: string, allowCached = false): Promise<string | undefined> {
+  if (sessionId.startsWith('project:')) {
+    return projectStore.resolveExistingCwd(sessionId.slice('project:'.length));
+  }
   const pty = mgr.sessions.get(sessionId);
   if (pty) return pty.cwd;
   if (sessionId.startsWith('rex:')) {
@@ -2164,6 +2354,12 @@ async function handleClientControl(clientId: number, msg: ControlMessage): Promi
     case 'session_create': {
       const creatingClient = clients.get(clientId);
       if (!creatingClient) return;
+      let requestedCwd = msg.cwd?.trim() || undefined;
+      if (requestedCwd) {
+        const home = os.homedir();
+        if (requestedCwd === '~') requestedCwd = home;
+        else if (requestedCwd.startsWith('~/')) requestedCwd = resolve(home, requestedCwd.slice(2));
+      }
       let command = msg.command;
       let args = msg.args;
       let label: string | undefined;
@@ -2182,11 +2378,11 @@ async function handleClientControl(clientId: number, msg: ControlMessage): Promi
       }
       if (msg.agent && !msg.command && herdrLaunch && sessionHost.canCreateExternal()) {
         try {
-          const dirName = msg.cwd ? basename(msg.cwd.replace(/[\\/]+$/, '')) : '';
+          const dirName = requestedCwd ? basename(requestedCwd.replace(/[\\/]+$/, '')) : '';
           const paneLabel = dirName ? `${herdrLaunch.label} · ${dirName}` : herdrLaunch.label;
           const external = await sessionHost.createExternalSession({
             label: paneLabel,
-            cwd: msg.cwd || process.env.HOME || process.cwd(),
+            cwd: requestedCwd || process.env.HOME || process.cwd(),
             shellCommand: herdrLaunch.shellCommand,
             deferLaunch: Boolean(herdrLaunch.shellCommand),
           });
@@ -2293,7 +2489,7 @@ async function handleClientControl(clientId: number, msg: ControlMessage): Promi
       const session = mgr.create({
         command,
         args,
-        cwd: msg.cwd,
+        cwd: requestedCwd,
         cols: msg.cols,
         rows: msg.rows,
         label,
@@ -2518,6 +2714,91 @@ async function handleClientControl(clientId: number, msg: ControlMessage): Promi
         });
       }
       sendToClient(clientId, encodeControl({ t: 'session_list_result', sessions }));
+      break;
+    }
+    case 'projects_list': {
+      try {
+        if (!clients.get(clientId)?.traffic.background) {
+          await refreshAgentContexts().catch(() => {});
+        }
+        const sessions = currentProjectSessionInputs();
+        const projects = projectStore.list(sessions, {
+          includeArchived: msg.includeArchived === true,
+        });
+        sendToClient(clientId, encodeControl({
+          t: 'projects_list_result',
+          ...(msg.requestId ? { requestId: msg.requestId } : {}),
+          projects,
+          ...(msg.includeSuggestions
+            ? {
+                availableDirectories: projectStore.discoverDirectories(),
+                availableWorkspaces: projectStore.discoverWorkspaces(sessions),
+              }
+            : {}),
+        }));
+      } catch (error) {
+        sendToClient(clientId, encodeControl({
+          t: 'projects_list_result',
+          ...(msg.requestId ? { requestId: msg.requestId } : {}),
+          projects: [],
+          error: (error as Error).message.slice(0, 1_000),
+        }));
+      }
+      break;
+    }
+    case 'project_upsert': {
+      try {
+        const saved = projectStore.upsert({
+          id: msg.id,
+          name: msg.name,
+          icon: msg.icon,
+          color: msg.color,
+          pinned: msg.pinned,
+          cwd: msg.cwd,
+          workspace: msg.workspace,
+          notes: msg.notes,
+          archived: msg.archived,
+          createDirectory: msg.createDirectory === true,
+        }, currentProjectSessionInputs());
+        sendToClient(clientId, encodeControl({
+          t: 'project_mutate_result',
+          requestId: msg.requestId,
+          ok: true,
+          action: saved.action,
+          project: saved.project,
+        }));
+        broadcastProjectsList(true);
+      } catch (error) {
+        sendToClient(clientId, encodeControl({
+          t: 'project_mutate_result',
+          requestId: msg.requestId,
+          ok: false,
+          action: msg.id ? 'update' : 'create',
+          error: (error as Error).message.slice(0, 1_000),
+        }));
+      }
+      break;
+    }
+    case 'project_delete': {
+      try {
+        const { deleted } = projectStore.delete(msg.id);
+        sendToClient(clientId, encodeControl({
+          t: 'project_mutate_result',
+          requestId: msg.requestId,
+          ok: true,
+          action: 'delete',
+          deletedId: deleted.id,
+        }));
+        broadcastProjectsList();
+      } catch (error) {
+        sendToClient(clientId, encodeControl({
+          t: 'project_mutate_result',
+          requestId: msg.requestId,
+          ok: false,
+          action: 'delete',
+          error: (error as Error).message.slice(0, 1_000),
+        }));
+      }
       break;
     }
     case 'session_search_corpus': {
@@ -3217,9 +3498,9 @@ async function handleClientControl(clientId: number, msg: ControlMessage): Promi
         }) : callVoiceService.startRealtimeConversation({
           ...buildVoiceConversationInput({
             mode: voiceMode, sendKeyword: msg.sendKeyword, technicalTerms: msg.technicalTerms, outputAudioEnabled,
-            runtimeContext: agentContexts.buildPromptContext({ currentRequest: '', clientPlatform: 'android-voice',
-              messages: selectVoiceContextMessages(brain.getSnapshot().messages).slice(-8),
-              tasks: brain.getSnapshot().tasks, includeExecutionExcerpts: false }),
+            runtimeContext: agentContexts.buildVoiceFrontendContext({
+              messages: selectVoiceContextMessages(brain.getSnapshot().messages).slice(-4),
+            }),
             persistentMemory: brainMemory.voiceSnapshot(),
           }),
         }, callbacks);
