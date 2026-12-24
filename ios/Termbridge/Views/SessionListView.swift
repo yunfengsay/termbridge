@@ -758,7 +758,11 @@ private struct SessionsPane: View {
               session: session,
               ringBackground: rowBg,
               onEnter: { open(session) },
-              onKill: { kill(session) }
+              onKill: { kill(session) },
+              projects: model.projects,
+              onMoveToProject: { target in
+                model.assignSession(session.sessionID, to: target)
+              }
             )
             .listRowInsets(EdgeInsets(top: 0, leading: 0, bottom: 0, trailing: 0))
             .listRowBackground(rowBg)
@@ -890,6 +894,8 @@ struct SessionRowView: View {
   let ringBackground: Color
   let onEnter: () -> Void
   let onKill: () -> Void
+  var projects: [ProjectRecord] = []
+  var onMoveToProject: ((ProjectRecord) -> Void)? = nil
 
   var body: some View {
     Button(action: onEnter) {
@@ -985,6 +991,17 @@ struct SessionRowView: View {
     }
     .buttonStyle(.plain)
     .contextMenu {
+      if !projects.isEmpty, let onMoveToProject {
+        Menu("归入项目", systemImage: "folder") {
+          ForEach(projects) { project in
+            Button {
+              onMoveToProject(project)
+            } label: {
+              Label(project.name, systemImage: ProjectRecord.sfSymbolName(for: project.icon))
+            }
+          }
+        }
+      }
       if !session.isHerdr {
         Button("终止会话", systemImage: "trash", role: .destructive, action: onKill)
       }

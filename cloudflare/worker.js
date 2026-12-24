@@ -6643,6 +6643,7 @@ var ProjectRecordSchema = z.object({
   pinned: z.boolean(),
   cwd: z.string().max(1024).optional(),
   workspace: z.string().max(160).optional(),
+  sessionIds: z.array(z.string().min(1).max(256)).max(200).optional(),
   notes: z.string().max(4e3).optional(),
   archived: z.boolean().optional(),
   createdAt: z.number().int().nonnegative(),
@@ -6993,6 +6994,9 @@ var ControlMessageSchema = z.discriminatedUnion("t", [
     pinned: z.boolean().optional(),
     cwd: z.string().max(1024).optional(),
     workspace: z.string().max(160).optional(),
+    sessionIds: z.array(z.string().min(1).max(256)).max(200).optional(),
+    addSessionIds: z.array(z.string().min(1).max(256)).max(200).optional(),
+    removeSessionIds: z.array(z.string().min(1).max(256)).max(200).optional(),
     notes: z.string().max(4e3).optional(),
     archived: z.boolean().optional(),
     createDirectory: z.boolean().optional()

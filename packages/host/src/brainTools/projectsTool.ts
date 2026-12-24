@@ -19,7 +19,8 @@ export const MANAGE_PROJECTS_TOOL: ControlToolRegistration = registerControlTool
   readOnly: false,
   description:
     'List, inspect, create, update, pin/unpin, archive, or delete optional TermBridge Projects persisted on the Host (~/.termbridge/projects.json). ' +
-    'A project can optionally bind a Mac working directory (cwd) and/or Herdr/Rex workspace name so matching live sessions group automatically, or stay standalone with no bound directory. ' +
+    'Session membership is exclusive in strict priority order: explicit sessionIds > exact workspace > most-specific cwd prefix. ' +
+    'IMPORTANT: Herdr\'s default "TermBridge" workspace holds remotely launched sessions from many unrelated projects — NEVER bind workspace="TermBridge" to a project; assign those individual panes accurately via sessionIds/addSessionIds based on their actual title/task! ' +
     'Deleting a project removes metadata only — it never deletes files on disk or closes running sessions. ' +
     'When starting work for a project, pass its bound cwd to dispatch_agent or manage_session.',
   parameters: {
@@ -62,7 +63,25 @@ export const MANAGE_PROJECTS_TOOL: ControlToolRegistration = registerControlTool
       },
       workspace: {
         type: 'string',
-        description: 'Optional Herdr/Rex workspace name to auto-associate sessions. Pass "" on update to unbind.',
+        description: 'Optional dedicated Herdr/Rex workspace name (never use the catch-all "TermBridge" workspace). Pass "" on update to unbind.',
+      },
+      sessionIds: {
+        type: 'array',
+        maxItems: 200,
+        items: { type: 'string' },
+        description: 'Optional exact list of session IDs explicitly assigned to this project (highest priority; automatically moves sessions out of other projects). Pass [] on update to clear explicit assignments.',
+      },
+      addSessionIds: {
+        type: 'array',
+        maxItems: 200,
+        items: { type: 'string' },
+        description: 'Optional session IDs to add/move into this project without replacing existing assignments.',
+      },
+      removeSessionIds: {
+        type: 'array',
+        maxItems: 200,
+        items: { type: 'string' },
+        description: 'Optional session IDs to detach from this project.',
       },
       notes: {
         type: 'string',

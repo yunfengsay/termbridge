@@ -85,6 +85,7 @@ export interface StoredProjectRecord {
   pinned: boolean;
   cwd?: string;
   workspace?: string;
+  sessionIds?: string[];
   notes?: string;
   archived?: boolean;
   createdAt: number;
@@ -112,6 +113,9 @@ export interface UpsertProjectInput {
   pinned?: boolean;
   cwd?: string | null;
   workspace?: string | null;
+  sessionIds?: string[] | null;
+  addSessionIds?: string[];
+  removeSessionIds?: string[];
   notes?: string | null;
   archived?: boolean;
   createDirectory?: boolean;
@@ -161,13 +165,15 @@ export class ProjectStore {
     }
   }
 
-  /** List projects enriched with live session counts and latest activity timestamps. */
+  /** List projects enriched with exclusive live session assignments and latest activity timestamps. */
   list(
     sessions: ProjectSessionSummaryInput[] = [],
     options: { includeArchived?: boolean; pinnedOnly?: boolean; query?: string } = {},
   ): ProjectRecord[] {
     const query = options.query?.trim().toLowerCase() || '';
-    const enriched = this.readAll()
+    const allRecords = this.readAll();
+    const { byProjectId } = this.assignSessions(allRecords, sessions);
+    const enriched = allRecords
       .filter((record) => options.includeArchived || !record.archived)
       .filter((record) => !options.pinnedOnly || record.pinned)
       .filter((record) => {
@@ -177,7 +183,7 @@ export class ProjectStore {
           .toLowerCase();
         return haystack.includes(query);
       })
-      .map((record) => this.enrich(record, sessions));
+      .map((record) => this.enrich(record, byProjectId.get(record.id) ?? []));
 
     return enriched.sort((lhs, rhs) => {
       if (lhs.pinned !== rhs.pinned) return lhs.pinned ? -1 : 1;
@@ -188,14 +194,21 @@ export class ProjectStore {
     });
   }
 
+  /** Return live sessions that are not currently assigned to any non-archived project. */
+  unassignedSessions(sessions: ProjectSessionSummaryInput[]): ProjectSessionSummaryInput[] {
+    return this.assignSessions(this.readAll(), sessions).unassigned;
+  }
+
   /** Find a project by ID or exact/case-insensitive name (optionally enriched with live sessions). */
   get(
     idOrName: string,
     sessions: ProjectSessionSummaryInput[] = [],
   ): { project: ProjectRecord; matchedSessions: ProjectSessionSummaryInput[] } | undefined {
-    const record = this.findStored(this.readAll(), idOrName);
+    const allRecords = this.readAll();
+    const record = this.findStored(allRecords, idOrName);
     if (!record) return undefined;
-    const matchedSessions = this.matchSessions(record, sessions);
+    const { byProjectId } = this.assignSessions(allRecords, sessions);
+    const matchedSessions = byProjectId.get(record.id) ?? [];
     return {
       project: this.enrich(record, matchedSessions),
       matchedSessions,
@@ -288,6 +301,20 @@ export class ProjectStore {
       }
     }
 
+    let nextSessionIds: string[] = existing?.sessionIds ? [...existing.sessionIds] : [];
+    if (input.sessionIds !== undefined) {
+      nextSessionIds = input.sessionIds === null ? [] : sanitizeSessionIds(input.sessionIds);
+    }
+    if (input.addSessionIds && input.addSessionIds.length > 0) {
+      const merged = new Set(nextSessionIds);
+      for (const sid of sanitizeSessionIds(input.addSessionIds)) merged.add(sid);
+      nextSessionIds = [...merged].slice(0, MAX_PROJECTS);
+    }
+    if (input.removeSessionIds && input.removeSessionIds.length > 0) {
+      const removed = new Set(sanitizeSessionIds(input.removeSessionIds));
+      nextSessionIds = nextSessionIds.filter((sid) => !removed.has(sid));
+    }
+
     if (!isUpdate && records.length >= MAX_PROJECTS) {
       throw new Error(`Project limit (${MAX_PROJECTS}) reached; delete unused projects first`);
     }
@@ -300,20 +327,33 @@ export class ProjectStore {
       pinned,
       ...(cwd ? { cwd } : {}),
       ...(workspace ? { workspace } : {}),
+      ...(nextSessionIds.length > 0 ? { sessionIds: nextSessionIds } : {}),
       ...(notes ? { notes } : {}),
       ...(archived ? { archived: true } : {}),
       createdAt: existing?.createdAt ?? now,
       updatedAt: now,
     };
 
+    const claimed = new Set(nextSessionIds);
+    const scrubClaimed = (item: StoredProjectRecord): StoredProjectRecord => {
+      if (claimed.size === 0 || !item.sessionIds?.length) return item;
+      const kept = item.sessionIds.filter((sid) => !claimed.has(sid));
+      if (kept.length === item.sessionIds.length) return item;
+      const copy = { ...item };
+      if (kept.length > 0) copy.sessionIds = kept;
+      else delete copy.sessionIds;
+      return copy;
+    };
+
     const nextList = isUpdate
-      ? records.map((item) => (item.id === nextRecord.id ? nextRecord : item))
-      : [nextRecord, ...records];
+      ? records.map((item) => (item.id === nextRecord.id ? nextRecord : scrubClaimed(item)))
+      : [nextRecord, ...records.map(scrubClaimed)];
     this.atomicWrite(nextList);
 
+    const { byProjectId } = this.assignSessions(nextList, sessions);
     return {
       action: isUpdate ? 'update' : 'create',
-      project: this.enrich(nextRecord, sessions),
+      project: this.enrich(nextRecord, byProjectId.get(nextRecord.id) ?? []),
       directoryCreated,
     };
   }
@@ -386,6 +426,7 @@ export class ProjectStore {
       ];
       if (project.cwd) parts.push(`cwd=${project.cwd}`);
       if (project.workspace) parts.push(`ws=${project.workspace}`);
+      if (project.sessionIds && project.sessionIds.length > 0) parts.push(`pinnedSessions=${project.sessionIds.length}`);
       if ((project.attentionSessionCount ?? 0) > 0) parts.push(`attention=${project.attentionSessionCount}`);
       if ((project.activeSessionCount ?? 0) > 0) parts.push(`working=${project.activeSessionCount}`);
       if (project.notes) parts.push(`notes=${sanitizeInline(project.notes, 90)}`);
@@ -442,22 +483,83 @@ export class ProjectStore {
     return expanded;
   }
 
+  /**
+   * Exclusively assign each live session to at most one non-archived project using
+   * strict 3-tier priority so noisy shared directories or catch-all workspaces never
+   * cross-contaminate unrelated projects:
+   *   1. Explicit `sessionIds` membership (highest priority)
+   *   2. Exact `workspace` name match (case-insensitive)
+   *   3. Longest / most-specific `cwd` directory prefix match
+   */
+  assignSessions(
+    records: StoredProjectRecord[],
+    sessions: ProjectSessionSummaryInput[],
+  ): { byProjectId: Map<string, ProjectSessionSummaryInput[]>; unassigned: ProjectSessionSummaryInput[] } {
+    const activeProjects = records.filter((r) => !r.archived);
+    const byProjectId = new Map<string, ProjectSessionSummaryInput[]>();
+    for (const r of records) byProjectId.set(r.id, []);
+
+    const explicitOwner = new Map<string, string>();
+    const workspaceOwner = new Map<string, string>();
+    const cwdOwners: Array<{ id: string; normCwd: string }> = [];
+
+    for (const project of activeProjects) {
+      if (project.sessionIds) {
+        for (const sid of project.sessionIds) {
+          if (!explicitOwner.has(sid)) explicitOwner.set(sid, project.id);
+        }
+      }
+      const ws = project.workspace?.trim().toLowerCase();
+      if (ws && !workspaceOwner.has(ws)) {
+        workspaceOwner.set(ws, project.id);
+      }
+      if (project.cwd) {
+        const normCwd = this.normalizeForCompare(project.cwd);
+        if (normCwd) cwdOwners.push({ id: project.id, normCwd });
+      }
+    }
+    cwdOwners.sort((lhs, rhs) => rhs.normCwd.length - lhs.normCwd.length);
+
+    const unassigned: ProjectSessionSummaryInput[] = [];
+    for (const session of sessions) {
+      let ownerId = explicitOwner.get(session.sessionId);
+      if (!ownerId && session.workspace) {
+        ownerId = workspaceOwner.get(session.workspace.trim().toLowerCase());
+      }
+      if (!ownerId && session.cwd) {
+        const candidate = this.normalizeForCompare(session.cwd);
+        if (candidate) {
+          const match = cwdOwners.find(
+            ({ normCwd }) => candidate === normCwd || candidate.startsWith(`${normCwd}/`),
+          );
+          ownerId = match?.id;
+        }
+      }
+      if (ownerId) {
+        byProjectId.get(ownerId)?.push(session);
+      } else {
+        unassigned.push(session);
+      }
+    }
+    return { byProjectId, unassigned };
+  }
+
   matchSessions(
-    record: Pick<StoredProjectRecord, 'cwd' | 'workspace'>,
+    record: Pick<StoredProjectRecord, 'cwd' | 'workspace' | 'sessionIds'>,
     sessions: ProjectSessionSummaryInput[],
   ): ProjectSessionSummaryInput[] {
+    const explicit = new Set(record.sessionIds ?? []);
     const targetCwd = record.cwd ? this.normalizeForCompare(record.cwd) : undefined;
     const targetWorkspace = record.workspace?.trim().toLowerCase() || undefined;
-    if (!targetCwd && !targetWorkspace) return [];
+    if (explicit.size === 0 && !targetCwd && !targetWorkspace) return [];
     return sessions.filter((session) => {
+      if (explicit.has(session.sessionId)) return true;
+      if (targetWorkspace && session.workspace) {
+        if (session.workspace.trim().toLowerCase() === targetWorkspace) return true;
+      }
       if (targetCwd && session.cwd) {
         const candidate = this.normalizeForCompare(session.cwd);
         if (candidate && (candidate === targetCwd || candidate.startsWith(`${targetCwd}/`))) {
-          return true;
-        }
-      }
-      if (targetWorkspace && session.workspace) {
-        if (session.workspace.trim().toLowerCase() === targetWorkspace) {
           return true;
         }
       }
@@ -467,9 +569,8 @@ export class ProjectStore {
 
   private enrich(
     record: StoredProjectRecord,
-    sessions: ProjectSessionSummaryInput[],
+    matched: ProjectSessionSummaryInput[],
   ): ProjectRecord {
-    const matched = this.matchSessions(record, sessions);
     let activeSessionCount = 0;
     let attentionSessionCount = 0;
     let lastActivityAt = record.updatedAt;
@@ -596,6 +697,7 @@ function parseStoredProject(value: unknown): StoredProjectRecord | undefined {
   const notes = typeof obj.notes === 'string' && obj.notes.trim()
     ? sanitizeMultiline(obj.notes, MAX_NOTES_CHARS)
     : undefined;
+  const sessionIds = Array.isArray(obj.sessionIds) ? sanitizeSessionIds(obj.sessionIds) : [];
   return {
     id,
     name,
@@ -604,11 +706,26 @@ function parseStoredProject(value: unknown): StoredProjectRecord | undefined {
     pinned: Boolean(obj.pinned),
     ...(cwd ? { cwd } : {}),
     ...(workspace ? { workspace } : {}),
+    ...(sessionIds.length > 0 ? { sessionIds } : {}),
     ...(notes ? { notes } : {}),
     ...(obj.archived === true ? { archived: true } : {}),
     createdAt,
     updatedAt,
   };
+}
+
+function sanitizeSessionIds(raw: unknown[]): string[] {
+  const seen = new Set<string>();
+  const result: string[] = [];
+  for (const item of raw) {
+    if (typeof item !== 'string') continue;
+    const cleaned = item.replace(/[\u0000-\u001f\u007f]+/g, '').trim().slice(0, 256);
+    if (!cleaned || seen.has(cleaned)) continue;
+    seen.add(cleaned);
+    result.push(cleaned);
+    if (result.length >= MAX_PROJECTS) break;
+  }
+  return result;
 }
 
 function isWithinRoot(root: string, candidate: string): boolean {

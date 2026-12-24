@@ -1747,6 +1747,7 @@ struct ProjectRecord: Identifiable, Hashable, Sendable {
   var pinned: Bool
   var cwd: String?
   var workspace: String?
+  var sessionIds: [String]
   var notes: String?
   var archived: Bool
   let createdAtMs: Double
@@ -1761,14 +1762,21 @@ struct ProjectRecord: Identifiable, Hashable, Sendable {
   }
 
   /// Compact relative time matching the iOS Projects list (e.g. `刚刚`, `31 分钟`, `4 小时前`, `12月6日`).
-  func relativeTimeText(now: Date = Date(), sessions: [SessionInfo] = []) -> String {
-    let latestMs = effectiveActivityMs(sessions: sessions)
+  func relativeTimeText(
+    now: Date = Date(),
+    sessions: [SessionInfo] = [],
+    among allProjects: [ProjectRecord]? = nil
+  ) -> String {
+    let latestMs = effectiveActivityMs(sessions: sessions, among: allProjects)
     return Self.formatRelativeTime(ms: latestMs, now: now)
   }
 
-  func effectiveActivityMs(sessions: [SessionInfo]) -> Double {
+  func effectiveActivityMs(
+    sessions: [SessionInfo],
+    among allProjects: [ProjectRecord]? = nil
+  ) -> Double {
     var best = max(updatedAtMs, lastActivityAtMs ?? 0)
-    for session in matchingSessions(from: sessions) {
+    for session in matchingSessions(from: sessions, among: allProjects) {
       if let completed = session.completedAtMilliseconds, completed > best {
         best = completed
       }
@@ -1805,23 +1813,87 @@ struct ProjectRecord: Identifiable, Hashable, Sendable {
     return ""
   }
 
-  /// Matches live sessions belonging to this project by bound `cwd`, `workspace`, or directory basename.
-  func matchingSessions(from sessions: [SessionInfo]) -> [SessionInfo] {
+  /// Exclusively assigns each live session to at most one non-archived project in strict
+  /// priority order matching Host `ProjectStore.assignSessions`:
+  ///   1. Explicit `sessionIds` membership (highest priority)
+  ///   2. Exact `workspace` name match (case-insensitive)
+  ///   3. Longest / most-specific `cwd` prefix match
+  static func assignSessions(
+    projects: [ProjectRecord],
+    sessions: [SessionInfo]
+  ) -> [String: [SessionInfo]] {
+    let activeProjects = projects.filter { !$0.archived }
+    var explicitOwner: [String: String] = [:]
+    var workspaceOwner: [String: String] = [:]
+    var cwdOwners: [(id: String, normCwd: String)] = []
+
+    for project in activeProjects {
+      for sid in project.sessionIds where explicitOwner[sid] == nil {
+        explicitOwner[sid] = project.id
+      }
+      if let ws = project.workspace?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+         !ws.isEmpty, workspaceOwner[ws] == nil {
+        workspaceOwner[ws] = project.id
+      }
+      if let normCwd = normalizePath(project.cwd) {
+        cwdOwners.append((project.id, normCwd))
+      }
+    }
+    cwdOwners.sort { $0.normCwd.count > $1.normCwd.count }
+
+    var grouped: [String: [SessionInfo]] = [:]
+    for project in projects { grouped[project.id] = [] }
+
+    for session in sessions {
+      var ownerID = explicitOwner[session.sessionID]
+      if ownerID == nil,
+         let sessionWs = session.workspace?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+         !sessionWs.isEmpty {
+        ownerID = workspaceOwner[sessionWs]
+      }
+      if ownerID == nil, let candidate = normalizePath(session.cwd) {
+        ownerID = cwdOwners.first {
+          candidate == $0.normCwd || candidate.hasPrefix($0.normCwd + "/")
+        }?.id
+      }
+      if let ownerID {
+        grouped[ownerID, default: []].append(session)
+      }
+    }
+
+    for (projectID, items) in grouped {
+      grouped[projectID] = SessionInfo.prioritized(items)
+    }
+    return grouped
+  }
+
+  /// Matches live sessions belonging to this project. When `allProjects` is provided, uses the
+  /// exclusive 3-tier assignment (`sessionIds` > `workspace` > longest `cwd`) so sessions never
+  /// cross-contaminate sibling projects.
+  func matchingSessions(
+    from sessions: [SessionInfo],
+    among allProjects: [ProjectRecord]? = nil
+  ) -> [SessionInfo] {
+    if let allProjects {
+      return Self.assignSessions(projects: allProjects, sessions: sessions)[id] ?? []
+    }
+    let explicitSet = Set(sessionIds)
     let normalizedCwd = Self.normalizePath(cwd)
     let normalizedWorkspace = workspace?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
     let hasWorkspace = normalizedWorkspace.map { !$0.isEmpty } ?? false
-    guard normalizedCwd != nil || hasWorkspace else { return [] }
+    guard !explicitSet.isEmpty || normalizedCwd != nil || hasWorkspace else { return [] }
 
     return SessionInfo.prioritized(sessions.filter { session in
-      if let targetCwd = normalizedCwd, let sessionCwd = Self.normalizePath(session.cwd) {
-        if sessionCwd == targetCwd || sessionCwd.hasPrefix(targetCwd + "/") {
-          return true
-        }
-      }
+      if explicitSet.contains(session.sessionID) { return true }
       if hasWorkspace, let targetWs = normalizedWorkspace,
          let sessionWs = session.workspace?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
          !sessionWs.isEmpty, sessionWs == targetWs {
         return true
+      }
+      if let targetCwd = normalizedCwd, let sessionCwd = Self.normalizePath(session.cwd) {
+        if sessionCwd == targetCwd || sessionCwd.hasPrefix(targetCwd + "/") {
+          return true
+        }
       }
       return false
     })
@@ -1892,6 +1964,7 @@ struct ProjectRecord: Identifiable, Hashable, Sendable {
     pinned: Bool = false,
     cwd: String? = nil,
     workspace: String? = nil,
+    sessionIds: [String] = [],
     notes: String? = nil,
     archived: Bool = false,
     createdAtMs: Double = Date().timeIntervalSince1970 * 1_000,
@@ -1907,6 +1980,7 @@ struct ProjectRecord: Identifiable, Hashable, Sendable {
     self.pinned = pinned
     self.cwd = cwd
     self.workspace = workspace
+    self.sessionIds = sessionIds
     self.notes = notes
     self.archived = archived
     self.createdAtMs = createdAtMs
@@ -1927,6 +2001,11 @@ struct ProjectRecord: Identifiable, Hashable, Sendable {
     self.pinned = map["pinned"]?.boolValue ?? false
     self.cwd = map["cwd"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
     self.workspace = map["workspace"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+    if case .array(let rawIds) = map["sessionIds"] {
+      self.sessionIds = rawIds.compactMap { $0.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty }
+    } else {
+      self.sessionIds = []
+    }
     self.notes = map["notes"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
     self.archived = map["archived"]?.boolValue ?? false
     self.createdAtMs = Self.numericTimestamp(map["createdAt"]) ?? 0

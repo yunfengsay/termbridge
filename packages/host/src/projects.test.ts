@@ -197,6 +197,78 @@ test('ProjectStore matches live sessions by cwd prefix or workspace and builds b
   }
 });
 
+test('ProjectStore enforces exclusive 3-tier session assignment (sessionIds > workspace > longest cwd)', () => {
+  const fx = createFixture();
+  try {
+    const canvas3d = fx.store.upsert({
+      name: 'Canvas 3D',
+      cwd: '~/code/canvas-three-gpu',
+      workspace: 'Canvas 3D',
+    }).project;
+    const motif = fx.store.upsert({
+      name: 'Motif Design',
+      workspace: 'Motif Design',
+    }).project;
+    const cine = fx.store.upsert({
+      name: 'CineForge',
+      cwd: '~/code/CineForge',
+      sessionIds: ['herdr:w36:p5'],
+    }).project;
+    const betterMe = fx.store.upsert({
+      name: 'Better Me',
+      sessionIds: ['herdr:w36:p7'],
+    }).project;
+
+    const sessions: ProjectSessionSummaryInput[] = [
+      // Shares ~/code/canvas-three-gpu cwd, but dedicated workspace wins exclusively for Motif Design.
+      {
+        sessionId: 'herdr:w38:p1',
+        name: 'Doc Editor',
+        workspace: 'Motif Design',
+        cwd: join(fx.projectsRoot, 'canvas-three-gpu'),
+        status: 'working',
+      },
+      // Launched inside CineForge cwd, but explicitly assigned to Better Me -> Tier 1 wins!
+      {
+        sessionId: 'herdr:w36:p7',
+        name: 'Better Me',
+        workspace: 'TermBridge',
+        cwd: join(fx.projectsRoot, 'CineForge'),
+        status: 'idle',
+      },
+      // Launched in home dir, explicitly assigned to CineForge -> Tier 1 wins!
+      {
+        sessionId: 'herdr:w36:p5',
+        name: 'CineForge',
+        workspace: 'TermBridge',
+        cwd: fx.home,
+        status: 'idle',
+      },
+      // Unassigned session
+      {
+        sessionId: 'herdr:w36:pX',
+        name: 'Scratch',
+        workspace: 'TermBridge',
+        cwd: fx.home,
+        status: 'idle',
+      },
+    ];
+
+    assert.deepEqual(fx.store.get(motif.id, sessions)?.matchedSessions.map((s) => s.sessionId), ['herdr:w38:p1']);
+    assert.deepEqual(fx.store.get(canvas3d.id, sessions)?.matchedSessions.map((s) => s.sessionId), []);
+    assert.deepEqual(fx.store.get(betterMe.id, sessions)?.matchedSessions.map((s) => s.sessionId), ['herdr:w36:p7']);
+    assert.deepEqual(fx.store.get(cine.id, sessions)?.matchedSessions.map((s) => s.sessionId), ['herdr:w36:p5']);
+    assert.deepEqual(fx.store.unassignedSessions(sessions).map((s) => s.sessionId), ['herdr:w36:pX']);
+
+    // Reassigning herdr:w36:p5 to Better Me atomically removes it from CineForge.
+    fx.store.upsert({ id: betterMe.id, addSessionIds: ['herdr:w36:p5'] }, sessions);
+    assert.deepEqual(fx.store.get(betterMe.id, sessions)?.matchedSessions.map((s) => s.sessionId).sort(), ['herdr:w36:p5', 'herdr:w36:p7']);
+    assert.deepEqual(fx.store.get(cine.id, sessions)?.matchedSessions.map((s) => s.sessionId), []);
+  } finally {
+    fx.cleanup();
+  }
+});
+
 test('manage_projects Global Brain tool executes CRUD, progress labels, receipt UI, and history summary', async () => {
   const fx = createFixture();
   try {

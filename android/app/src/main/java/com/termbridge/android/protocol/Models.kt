@@ -1319,6 +1319,7 @@ data class ProjectRecord(
     val pinned: Boolean = false,
     val cwd: String? = null,
     val workspace: String? = null,
+    val sessionIds: List<String> = emptyList(),
     val notes: String? = null,
     val archived: Boolean = false,
     val createdAt: Long = 0L,

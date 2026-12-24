@@ -159,6 +159,71 @@ final class SessionListViewModel: ObservableObject {
     projects.first { $0.id == id }
   }
 
+  func sessionsByProject() -> [String: [SessionInfo]] {
+    ProjectRecord.assignSessions(projects: projects, sessions: sessions)
+  }
+
+  func sessions(for project: ProjectRecord) -> [SessionInfo] {
+    sessionsByProject()[project.id] ?? []
+  }
+
+  func assignSession(_ sessionID: String, to project: ProjectRecord) {
+    guard let client, isConnected else {
+      projectError = "未连接到 Mac 主机，无法归类会话"
+      return
+    }
+    let requestID = "proj-add-\(UUID().uuidString.prefix(10))"
+    client.sendControl([
+      "t": .string("project_upsert"),
+      "requestId": .string(requestID),
+      "id": .string(project.id),
+      "name": .string(project.name),
+      "addSessionIds": .array([.string(sessionID)]),
+    ])
+  }
+
+  func detachSession(_ sessionID: String, from project: ProjectRecord) {
+    guard let client, isConnected else {
+      projectError = "未连接到 Mac 主机，无法移除会话"
+      return
+    }
+    let requestID = "proj-rem-\(UUID().uuidString.prefix(10))"
+    client.sendControl([
+      "t": .string("project_upsert"),
+      "requestId": .string(requestID),
+      "id": .string(project.id),
+      "name": .string(project.name),
+      "removeSessionIds": .array([.string(sessionID)]),
+    ])
+  }
+
+  func updateProjectSessions(
+    _ project: ProjectRecord,
+    sessionIDs: [String],
+    completion: ((Result<ProjectRecord?, Error>) -> Void)? = nil
+  ) {
+    guard let client, isConnected else {
+      let err = NSError(
+        domain: "TermbridgeProjects", code: -1,
+        userInfo: [NSLocalizedDescriptionKey: "未连接到 Mac 主机"]
+      )
+      projectError = err.localizedDescription
+      completion?(.failure(err))
+      return
+    }
+    let requestID = "proj-sids-\(UUID().uuidString.prefix(10))"
+    if let completion {
+      projectMutationCompletions[requestID] = completion
+    }
+    client.sendControl([
+      "t": .string("project_upsert"),
+      "requestId": .string(requestID),
+      "id": .string(project.id),
+      "name": .string(project.name),
+      "sessionIds": .array(sessionIDs.map { .string($0) }),
+    ])
+  }
+
   func saveProject(
     id: String? = nil,
     name: String,

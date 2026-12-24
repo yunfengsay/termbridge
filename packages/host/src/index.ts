@@ -1344,11 +1344,19 @@ async function runGlobalExecutionFork(input: GlobalExecutionForkInput) {
           pinnedOnly: args.pinnedOnly === true,
           query: typeof args.query === 'string' ? args.query : undefined,
         });
+        const unassignedSessions = projectStore.unassignedSessions(sessions).map((s) => ({
+          sessionId: s.sessionId,
+          name: s.name,
+          status: s.status,
+          workspace: s.workspace,
+          cwd: s.cwd,
+        }));
         return {
           ok: true,
           action: 'list',
           count: projects.length,
           projects,
+          unassignedSessions,
           ...(args.includeSuggestions === true
             ? {
                 availableDirectories: projectStore.discoverDirectories(),
@@ -1387,6 +1395,8 @@ async function runGlobalExecutionFork(input: GlobalExecutionForkInput) {
           pinned: typeof args.pinned === 'boolean' ? args.pinned : undefined,
           cwd: typeof args.cwd === 'string' ? args.cwd : undefined,
           workspace: typeof args.workspace === 'string' ? args.workspace : undefined,
+          sessionIds: Array.isArray(args.sessionIds) ? args.sessionIds.filter((x): x is string => typeof x === 'string') : undefined,
+          addSessionIds: Array.isArray(args.addSessionIds) ? args.addSessionIds.filter((x): x is string => typeof x === 'string') : undefined,
           notes: typeof args.notes === 'string' ? args.notes : undefined,
           archived: typeof args.archived === 'boolean' ? args.archived : undefined,
           createDirectory: args.createDirectory === true,
@@ -1419,6 +1429,9 @@ async function runGlobalExecutionFork(input: GlobalExecutionForkInput) {
           pinned: typeof args.pinned === 'boolean' ? args.pinned : undefined,
           cwd: typeof args.cwd === 'string' ? args.cwd : undefined,
           workspace: typeof args.workspace === 'string' ? args.workspace : undefined,
+          sessionIds: Array.isArray(args.sessionIds) ? args.sessionIds.filter((x): x is string => typeof x === 'string') : undefined,
+          addSessionIds: Array.isArray(args.addSessionIds) ? args.addSessionIds.filter((x): x is string => typeof x === 'string') : undefined,
+          removeSessionIds: Array.isArray(args.removeSessionIds) ? args.removeSessionIds.filter((x): x is string => typeof x === 'string') : undefined,
           notes: typeof args.notes === 'string' ? args.notes : undefined,
           archived: typeof args.archived === 'boolean' ? args.archived : undefined,
           createDirectory: args.createDirectory === true,
@@ -2756,6 +2769,9 @@ async function handleClientControl(clientId: number, msg: ControlMessage): Promi
           pinned: msg.pinned,
           cwd: msg.cwd,
           workspace: msg.workspace,
+          sessionIds: msg.sessionIds,
+          addSessionIds: msg.addSessionIds,
+          removeSessionIds: msg.removeSessionIds,
           notes: msg.notes,
           archived: msg.archived,
           createDirectory: msg.createDirectory === true,

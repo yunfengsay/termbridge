@@ -120,4 +120,59 @@ struct ProjectRecordTests {
     let stack = AppDetailStackRouter.push(projRoute, onto: [])
     #expect(stack == [projRoute])
   }
+
+  @Test("Exclusively assigns sessions by explicit sessionIds > workspace > longest cwd")
+  func exclusiveThreeTierSessionAssignment() {
+    let canvas3d = ProjectRecord(
+      id: "proj_3d",
+      name: "Canvas 3D",
+      cwd: "~/code/canvas-three-gpu",
+      workspace: "Canvas 3D"
+    )
+    let motif = ProjectRecord(
+      id: "proj_motif",
+      name: "Motif",
+      workspace: "Motif"
+    )
+    let cine = ProjectRecord(
+      id: "proj_cine",
+      name: "CineForge",
+      cwd: "~/code/CineForge",
+      sessionIds: ["herdr:w36:p5"]
+    )
+    let betterMe = ProjectRecord(
+      id: "proj_better",
+      name: "Better Me",
+      sessionIds: ["herdr:w36:p7"]
+    )
+    let allProjects = [canvas3d, motif, cine, betterMe]
+
+    let motifDoc = SessionInfo(
+      sessionID: "herdr:w38:p1", command: "agy", cols: 120, rows: 36,
+      createdAtMilliseconds: 1000, viewers: 0, source: "herdr",
+      name: "Doc Editor", workspace: "Motif", status: "working",
+      cwd: "/Users/developer/code/canvas-three-gpu"
+    )
+    let betterSessionInCineCwd = SessionInfo(
+      sessionID: "herdr:w36:p7", command: "agy", cols: 120, rows: 36,
+      createdAtMilliseconds: 2000, viewers: 0, source: "herdr",
+      name: "Better Me", workspace: "TermBridge", status: "idle",
+      cwd: "/Users/developer/code/CineForge"
+    )
+    let cineSessionInHome = SessionInfo(
+      sessionID: "herdr:w36:p5", command: "agy", cols: 120, rows: 36,
+      createdAtMilliseconds: 3000, viewers: 0, source: "herdr",
+      name: "CineForge", workspace: "TermBridge", status: "idle",
+      cwd: "/Users/developer"
+    )
+
+    let grouped = ProjectRecord.assignSessions(
+      projects: allProjects,
+      sessions: [motifDoc, betterSessionInCineCwd, cineSessionInHome]
+    )
+    #expect(grouped["proj_motif"]?.map(\.sessionID) == ["herdr:w38:p1"])
+    #expect(grouped["proj_3d"]?.isEmpty == true)
+    #expect(grouped["proj_better"]?.map(\.sessionID) == ["herdr:w36:p7"])
+    #expect(grouped["proj_cine"]?.map(\.sessionID) == ["herdr:w36:p5"])
+  }
 }

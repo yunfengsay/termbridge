@@ -88,15 +88,20 @@ struct ProjectsPane: View {
     TerminalThemePreset.from(rawValue: terminalThemeRaw).resolve(for: colorScheme)
   }
 
+  private var assignedSessionsMap: [String: [SessionInfo]] {
+    ProjectRecord.assignSessions(projects: model.projects, sessions: model.sessions)
+  }
+
   private var filteredProjects: [ProjectRecord] {
     let query = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    let grouped = assignedSessionsMap
     let base = model.projects.filter { project in
       switch filter {
       case .all: break
       case .pinned:
         if !project.pinned { return false }
       case .active:
-        let matched = project.matchingSessions(from: model.sessions)
+        let matched = grouped[project.id] ?? []
         let hasLive = project.activeSessionCount > 0
           || project.attentionSessionCount > 0
           || matched.contains(where: \.isActiveOrAttention)
@@ -113,8 +118,8 @@ struct ProjectsPane: View {
       if lhs.pinned != rhs.pinned { return lhs.pinned }
       switch sort {
       case .recent:
-        let lhsMs = lhs.effectiveActivityMs(sessions: model.sessions)
-        let rhsMs = rhs.effectiveActivityMs(sessions: model.sessions)
+        let lhsMs = lhs.effectiveActivityMs(sessions: model.sessions, among: model.projects)
+        let rhsMs = rhs.effectiveActivityMs(sessions: model.sessions, among: model.projects)
         if lhsMs != rhsMs { return lhsMs > rhsMs }
         return lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending
       case .name:
@@ -382,13 +387,13 @@ struct ProjectsPane: View {
 
   @ViewBuilder
   private func projectRow(_ project: ProjectRecord) -> some View {
-    let matched = project.matchingSessions(from: model.sessions)
-    let hasAttention = project.attentionSessionCount > 0 || matched.contains(where: \.needsAttention)
-    let hasWorking = project.activeSessionCount > 0 || matched.contains(where: \.isWorking)
+    let matched = assignedSessionsMap[project.id] ?? []
+    let hasAttention = matched.contains(where: \.needsAttention)
+    let hasWorking = matched.contains(where: \.isWorking)
 
     ProjectRowView(
       project: project,
-      relativeTime: project.relativeTimeText(sessions: model.sessions),
+      relativeTime: project.relativeTimeText(sessions: model.sessions, among: model.projects),
       hasAttention: hasAttention,
       hasWorking: hasWorking,
       onOpen: { openProject(project) }
@@ -758,6 +763,7 @@ struct ProjectDetailView: View {
 
   @State private var showEditor = false
   @State private var showFileBrowser = false
+  @State private var showSessionPicker = false
   @State private var showDeleteConfirm = false
 
   private var theme: ResolvedTerminalTheme {
@@ -821,6 +827,11 @@ struct ProjectDetailView: View {
         ProjectFileBrowserSheet(model: model, project: project)
       }
     }
+    .sheet(isPresented: $showSessionPicker) {
+      if let project {
+        ProjectSessionPickerSheet(model: model, project: project)
+      }
+    }
     .alert("删除项目？", isPresented: $showDeleteConfirm) {
       Button("删除", role: .destructive) {
         if let project {
@@ -836,7 +847,7 @@ struct ProjectDetailView: View {
 
   @ViewBuilder
   private func detailBody(for project: ProjectRecord) -> some View {
-    let matchedSessions = project.matchingSessions(from: model.sessions)
+    let matchedSessions = model.sessions(for: project)
     let availableAgents = ["shell"] + model.agents.filter { $0 != "shell" }
     let reviewSessionID: String? = matchedSessions.first?.sessionID ?? (project.cwd != nil ? "project:\(project.id)" : nil)
 
@@ -882,6 +893,12 @@ struct ProjectDetailView: View {
               } label: {
                 actionChipLabel("浏览文件", systemImage: "folder", prominent: false)
               }
+            }
+
+            Button {
+              showSessionPicker = true
+            } label: {
+              actionChipLabel("调整会话", systemImage: "checklist", prominent: false)
             }
           }
           .padding(.horizontal, 16)
@@ -940,13 +957,23 @@ struct ProjectDetailView: View {
               session: session,
               ringBackground: rowBg,
               onEnter: { openSession(session) },
-              onKill: { killSession(session) }
+              onKill: { killSession(session) },
+              projects: model.projects,
+              onMoveToProject: { target in
+                model.assignSession(session.sessionID, to: target)
+              }
             )
             .listRowInsets(EdgeInsets(top: 0, leading: 0, bottom: 0, trailing: 0))
             .listRowBackground(rowBg)
             .listRowSeparatorTint(theme.appDivider)
             .alignmentGuide(.listRowSeparatorLeading) { _ in 54 }
             .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+              if project.sessionIds.contains(session.sessionID) {
+                Button("移出项目", systemImage: "folder.badge.minus") {
+                  model.detachSession(session.sessionID, from: project)
+                }
+                .tint(.orange)
+              }
               if !session.isHerdr {
                 Button("终止", systemImage: "trash", role: .destructive) {
                   killSession(session)
@@ -1016,6 +1043,101 @@ struct ProjectDetailView: View {
       Capsule()
         .strokeBorder(prominent ? Color.clear : theme.appDivider, lineWidth: 0.5)
     )
+  }
+}
+
+// MARK: - Project Session Assignment Picker Sheet
+
+private struct ProjectSessionPickerSheet: View {
+  @Environment(\.dismiss) private var dismiss
+  @ObservedObject var model: SessionListViewModel
+  let project: ProjectRecord
+
+  @State private var selectedIDs: Set<String>
+  @State private var isSaving = false
+
+  init(model: SessionListViewModel, project: ProjectRecord) {
+    self.model = model
+    self.project = project
+    let currentMatched = Set(model.sessions(for: project).map(\.sessionID))
+    _selectedIDs = State(initialValue: currentMatched.union(project.sessionIds))
+  }
+
+  private var ownerNameBySessionID: [String: String] {
+    var result: [String: String] = [:]
+    let grouped = model.sessionsByProject()
+    for proj in model.projects {
+      for s in grouped[proj.id] ?? [] {
+        result[s.sessionID] = proj.name
+      }
+    }
+    return result
+  }
+
+  var body: some View {
+    NavigationStack {
+      List(model.sessions) { session in
+        let isSelected = selectedIDs.contains(session.sessionID)
+        let currentOwner = ownerNameBySessionID[session.sessionID]
+        Button {
+          if isSelected {
+            selectedIDs.remove(session.sessionID)
+          } else {
+            selectedIDs.insert(session.sessionID)
+          }
+        } label: {
+          HStack(spacing: 12) {
+            Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+              .font(.system(size: 19))
+              .foregroundStyle(isSelected ? Color.accentColor : Color.secondary)
+
+            VStack(alignment: .leading, spacing: 2) {
+              Text(session.primaryTitle)
+                .font(.system(size: 15, weight: .medium))
+                .foregroundStyle(.primary)
+                .lineLimit(1)
+              HStack(spacing: 6) {
+                if let ws = session.workspace, !ws.isEmpty {
+                  Text(ws)
+                }
+                if let path = session.compactPath {
+                  Text(path)
+                }
+                if let owner = currentOwner, owner != project.name {
+                  Text("当前: \(owner)")
+                    .foregroundStyle(.orange)
+                }
+              }
+              .font(.system(size: 11.5))
+              .foregroundStyle(.secondary)
+              .lineLimit(1)
+            }
+            Spacer()
+          }
+          .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+      }
+      .listStyle(.plain)
+      .navigationTitle("调整关联会话")
+      .navigationBarTitleDisplayMode(.inline)
+      .toolbar {
+        ToolbarItem(placement: .cancellationAction) {
+          Button("取消") { dismiss() }
+        }
+        ToolbarItem(placement: .confirmationAction) {
+          Button(isSaving ? "保存中…" : "完成") {
+            isSaving = true
+            model.updateProjectSessions(project, sessionIDs: Array(selectedIDs)) { _ in
+              isSaving = false
+              dismiss()
+            }
+          }
+          .fontWeight(.semibold)
+          .disabled(isSaving)
+        }
+      }
+    }
   }
 }
 
