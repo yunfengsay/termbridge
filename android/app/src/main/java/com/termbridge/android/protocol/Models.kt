@@ -1309,6 +1309,8 @@ object ProjectProtocol {
     const val UPSERT = "project_upsert"
     const val DELETE = "project_delete"
     const val MUTATE_RESULT = "project_mutate_result"
+    const val IOS_OTA_CHECK = "ios_ota_check"
+    const val IOS_OTA_STATUS = "ios_ota_status"
 }
 
 data class ProjectRecord(

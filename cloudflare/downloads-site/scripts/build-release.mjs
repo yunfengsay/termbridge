@@ -328,8 +328,8 @@ try {
   const checksumTargets = [cli, android, macos, ...(macos.deltas ?? []), ...(windows.file ? [windows] : [])];
   await writeFile(join(staging, 'downloads/checksums.txt'), checksumTargets.map(a => `${a.sha256}  ${a.file}`).join('\n') + '\n');
   await renderSite(staging, manifest);
-  // Functions run only for downloads; the landing page and static assets stay static.
-  await writeFile(join(staging, '_routes.json'), JSON.stringify({ version: 1, include: ['/download/*'], exclude: [] }));
+  // Functions run for downloads and signed private iOS OTA links; the landing page stays static.
+  await writeFile(join(staging, '_routes.json'), JSON.stringify({ version: 1, include: ['/download/*', '/ota/*'], exclude: [] }));
   await rm(dist, { recursive: true, force: true });
   await cp(staging, dist, { recursive: true });
   console.log(JSON.stringify({

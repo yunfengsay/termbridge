@@ -190,7 +190,14 @@ struct SessionListView: View {
       Button("Cancel", role: .cancel) {}
     } message: { Text("Choose an agent preset on \(model.activeProfile.displayName)") }
     .sheet(isPresented: $showSettings, onDismiss: { editingProfile = nil }) {
-      ConnectionSettingsView(canCancel: SettingsStore.isConfigured, settings: editingProfile) {
+      ConnectionSettingsView(
+        canCancel: SettingsStore.isConfigured,
+        settings: editingProfile,
+        otaUpdate: model.otaUpdate,
+        isCheckingOta: model.isCheckingOtaUpdate,
+        otaStatusText: model.otaStatusText,
+        onCheckOta: { model.checkOtaUpdate(manual: true) }
+      ) {
         detailStack = []
         model.settingsDidChange()
         NotificationCoordinator.shared.requestAuthorization()

@@ -2040,4 +2040,53 @@ extension ControlMessage {
     guard let map = fields[key]?.mapValue else { return nil }
     return ProjectRecord(map: map)
   }
+
+  func iosOtaUpdate() -> IOSOtaUpdateInfo? {
+    guard bool("available") == true,
+          let itmsUrl = string("itmsUrl"), itmsUrl.hasPrefix("itms-services://"),
+          let version = string("version"), !version.isEmpty,
+          let build = string("build"), !build.isEmpty
+    else { return nil }
+    return IOSOtaUpdateInfo(
+      bundleID: string("bundleId") ?? "com.termbridge.ios",
+      title: string("title") ?? "Termbridge",
+      version: version,
+      build: build,
+      sizeBytes: int("size") ?? 0,
+      notes: string("notes"),
+      uploadedAtMs: fields["uploadedAt"]?.doubleValue ?? 0,
+      expiresAtMs: fields["expiresAt"]?.doubleValue ?? 0,
+      itmsURLString: itmsUrl,
+      installURLString: string("installUrl")
+    )
+  }
+}
+
+struct IOSOtaUpdateInfo: Equatable, Hashable, Sendable {
+  let bundleID: String
+  let title: String
+  let version: String
+  let build: String
+  let sizeBytes: Int
+  let notes: String?
+  let uploadedAtMs: Double
+  let expiresAtMs: Double
+  let itmsURLString: String
+  let installURLString: String?
+
+  var itmsURL: URL? { URL(string: itmsURLString) }
+  var installURL: URL? { installURLString.flatMap(URL.init(string:)) }
+
+  var sizeLabel: String? {
+    guard sizeBytes > 0 else { return nil }
+    let mb = Double(sizeBytes) / (1024.0 * 1024.0)
+    return String(format: "%.1f MB", mb)
+  }
+
+  func isNewer(thanBuild currentBuild: String) -> Bool {
+    guard let target = Int(build), let current = Int(currentBuild) else {
+      return build != currentBuild
+    }
+    return target > current
+  }
 }

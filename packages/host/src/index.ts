@@ -2817,6 +2817,56 @@ async function handleClientControl(clientId: number, msg: ControlMessage): Promi
       }
       break;
     }
+    case 'ios_ota_check': {
+      const otaFile = process.env.TB_IOS_OTA_FILE || join(os.homedir(), '.termbridge', 'ios-ota.json');
+      const bundleId = msg.bundleId?.trim() || 'com.termbridge.ios';
+      let record: Record<string, unknown> | undefined;
+      try {
+        if (existsSync(otaFile)) {
+          const parsed = JSON.parse(readFileSync(otaFile, 'utf8')) as {
+            apps?: Record<string, Record<string, unknown>>;
+            termbridge?: Record<string, unknown>;
+          };
+          const candidate = parsed.apps?.[bundleId]
+            || (bundleId === 'com.termbridge.ios' ? parsed.termbridge : undefined);
+          if (
+            candidate
+            && typeof candidate.itmsUrl === 'string'
+            && candidate.itmsUrl.startsWith('itms-services://')
+            && typeof candidate.expiresAt === 'number'
+            && candidate.expiresAt > Date.now()
+          ) {
+            record = candidate;
+          }
+        }
+      } catch {
+        record = undefined;
+      }
+      if (record) {
+        sendToClient(clientId, encodeControl({
+          t: 'ios_ota_status',
+          ...(msg.requestId ? { requestId: msg.requestId } : {}),
+          available: true,
+          bundleId: typeof record.bundleId === 'string' ? record.bundleId : bundleId,
+          title: typeof record.title === 'string' ? record.title.slice(0, 120) : 'Termbridge',
+          version: typeof record.version === 'string' ? record.version.slice(0, 32) : undefined,
+          build: typeof record.build === 'string' ? record.build.slice(0, 32) : undefined,
+          size: typeof record.size === 'number' && Number.isFinite(record.size) ? Math.max(0, Math.floor(record.size)) : undefined,
+          notes: typeof record.notes === 'string' && record.notes.trim() ? record.notes.trim().slice(0, 500) : undefined,
+          uploadedAt: typeof record.uploadedAt === 'number' && Number.isFinite(record.uploadedAt) ? Math.floor(record.uploadedAt) : undefined,
+          expiresAt: typeof record.expiresAt === 'number' && Number.isFinite(record.expiresAt) ? Math.floor(record.expiresAt) : undefined,
+          itmsUrl: String(record.itmsUrl).slice(0, 2_048),
+          installUrl: typeof record.installUrl === 'string' ? record.installUrl.slice(0, 2_048) : undefined,
+        }));
+      } else {
+        sendToClient(clientId, encodeControl({
+          t: 'ios_ota_status',
+          ...(msg.requestId ? { requestId: msg.requestId } : {}),
+          available: false,
+        }));
+      }
+      break;
+    }
     case 'session_search_corpus': {
       const MAX_ENTRIES = 80;
       const MAX_CHARS_PER_SESSION = 12_000;

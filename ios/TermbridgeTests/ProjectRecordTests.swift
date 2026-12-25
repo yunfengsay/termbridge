@@ -175,4 +175,27 @@ struct ProjectRecordTests {
     #expect(grouped["proj_better"]?.map(\.sessionID) == ["herdr:w36:p7"])
     #expect(grouped["proj_cine"]?.map(\.sessionID) == ["herdr:w36:p5"])
   }
+
+  @Test("Decodes ios_ota_status update payload and compares numeric build numbers")
+  func decodesIosOtaUpdatePayload() throws {
+    let message = ControlMessage(fields: [
+      "t": .string("ios_ota_status"),
+      "available": .bool(true),
+      "bundleId": .string("com.termbridge.ios"),
+      "title": .string("Termbridge"),
+      "version": .string("0.1.0"),
+      "build": .string("20"),
+      "size": .int(5_600_000),
+      "notes": .string("支持外网 5G 一键 OTA"),
+      "itmsUrl": .string("itms-services://?action=download-manifest&url=https%3A%2F%2Fexample.com%2Fota%2Fmanifest"),
+      "installUrl": .string("https://example.com/ota/install?p=abc&s=def"),
+    ])
+    let update = try #require(message.iosOtaUpdate())
+    #expect(update.version == "0.1.0")
+    #expect(update.build == "20")
+    #expect(update.isNewer(thanBuild: "19") == true)
+    #expect(update.isNewer(thanBuild: "20") == false)
+    #expect(update.itmsURL?.scheme == "itms-services")
+    #expect(update.sizeLabel == "5.3 MB")
+  }
 }

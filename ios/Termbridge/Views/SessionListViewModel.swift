@@ -25,6 +25,9 @@ final class SessionListViewModel: ObservableObject {
   @Published private(set) var availableProjectWorkspaces: [String] = []
   @Published private(set) var hasLoadedProjects = false
   @Published var projectError: String?
+  @Published private(set) var otaUpdate: IOSOtaUpdateInfo?
+  @Published private(set) var isCheckingOtaUpdate = false
+  @Published private(set) var otaStatusText: String?
   @Published private(set) var agents: [String] = []
   @Published private(set) var hosts: [HostInfo] = []
   @Published private(set) var connectionState: ConnectionState = .disconnected
@@ -362,6 +365,23 @@ final class SessionListViewModel: ObservableObject {
     settingsDidChange()
   }
 
+  func checkOtaUpdate(manual: Bool = true) {
+    guard let client, isConnected else {
+      if manual { otaStatusText = "未连接到 Mac 主机" }
+      return
+    }
+    if manual {
+      isCheckingOtaUpdate = true
+      otaStatusText = nil
+    }
+    let bundleID = Bundle.main.bundleIdentifier ?? "com.termbridge.ios"
+    client.sendControl([
+      "t": .string("ios_ota_check"),
+      "requestId": .string("ota-\(UUID().uuidString.prefix(8))"),
+      "bundleId": .string(bundleID),
+    ])
+  }
+
   func kill(_ session: SessionInfo) {
     guard !session.isHerdr else { return }
     client?.sendControl(["t": .string("kill"), "sessionId": .string(session.sessionID)])
@@ -461,6 +481,7 @@ extension SessionListViewModel: TermbridgeClientListener {
         "requestId": .string("proj-init-\(UUID().uuidString.prefix(8))"),
         "includeSuggestions": .bool(true),
       ])
+      checkOtaUpdate(manual: false)
     }
   }
 
@@ -513,6 +534,21 @@ extension SessionListViewModel: TermbridgeClientListener {
         #endif
         schedulePoll()
       case "agents_result": agents = Array(Set(message.strings("names"))).sorted()
+      case "ios_ota_status":
+        let wasManual = isCheckingOtaUpdate
+        isCheckingOtaUpdate = false
+        let update = message.iosOtaUpdate()
+        otaUpdate = update
+        if wasManual {
+          if let update {
+            let currentBuild = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "0"
+            otaStatusText = update.isNewer(thanBuild: currentBuild)
+              ? "发现新版 v\(update.version) (Build \(update.build))"
+              : "当前已是最新 OTA 版本 (Build \(update.build))"
+          } else {
+            otaStatusText = "Mac 端暂无可用的外网 OTA 安装包"
+          }
+        }
       case "projects_list_result":
         hasLoadedProjects = true
         if let err = message.string("error"), !err.isEmpty {

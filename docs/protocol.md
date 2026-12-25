@@ -522,6 +522,7 @@ Projects are an optional organization layer persisted on the Host (`~/.termbridg
 - `project_upsert { requestId, id?, name, icon?, color?, pinned?, cwd?, workspace?, sessionIds?, addSessionIds?, removeSessionIds?, notes?, archived?, createDirectory? }` creates (`id` omitted) or updates (`id` present) a project. Assigning a session ID automatically moves it out of any other project's `sessionIds`. `createDirectory: true` only creates a missing directory inside `TB_BRAIN_FILES_ROOT` and rejects traversal or private paths.
 - `project_delete { requestId, id }` removes only the project metadata record; it never deletes files on disk or stops running sessions.
 - `project_mutate_result { requestId, ok, action, project?, deletedId?, error? }` acknowledges the mutation.
+- `ios_ota_check { requestId?, bundleId? }` / `ios_ota_status { requestId?, available, bundleId?, title?, version?, build?, size?, notes?, uploadedAt?, expiresAt?, itmsUrl?, installUrl? }` lets an iOS client check for an unexpired Host-recorded Ad-Hoc OTA build (`~/.termbridge/ios-ota.json`) and open its signed `itms-services://` manifest over 5G without requiring LAN access.
 
 ## Windows computer peer tools
 

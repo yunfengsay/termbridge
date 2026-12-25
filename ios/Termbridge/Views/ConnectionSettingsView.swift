@@ -27,9 +27,21 @@ struct ConnectionSettingsView: View {
   @State private var probeTask: Task<Void, Never>?
 
   let canCancel: Bool
+  var otaUpdate: IOSOtaUpdateInfo? = nil
+  var isCheckingOta: Bool = false
+  var otaStatusText: String? = nil
+  var onCheckOta: (() -> Void)? = nil
   let onSave: () -> Void
 
-  init(canCancel: Bool, settings: ConnectionSettings? = nil, onSave: @escaping () -> Void) {
+  init(
+    canCancel: Bool,
+    settings: ConnectionSettings? = nil,
+    otaUpdate: IOSOtaUpdateInfo? = nil,
+    isCheckingOta: Bool = false,
+    otaStatusText: String? = nil,
+    onCheckOta: (() -> Void)? = nil,
+    onSave: @escaping () -> Void
+  ) {
     let settings = settings ?? SettingsStore.load()
     _profileID = State(
       initialValue: settings.profileID == ConnectionSettings.defaults.profileID
@@ -46,6 +58,10 @@ struct ConnectionSettingsView: View {
     _fingerprint = State(initialValue: settings.tlsFingerprint)
     _profiles = State(initialValue: SettingsStore.profiles())
     self.canCancel = canCancel
+    self.otaUpdate = otaUpdate
+    self.isCheckingOta = isCheckingOta
+    self.otaStatusText = otaStatusText
+    self.onCheckOta = onCheckOta
     self.onSave = onSave
   }
 
@@ -104,6 +120,72 @@ struct ConnectionSettingsView: View {
         }
         .listRowBackground(theme.appSurface)
         .onAppear { liveActivity.refreshAuthorizationStatus() }
+
+        Section {
+          HStack {
+            Text("当前版本")
+            Spacer()
+            Text(currentAppVersionLabel)
+              .foregroundStyle(.secondary)
+              .monospacedDigit()
+          }
+          if let otaUpdate {
+            VStack(alignment: .leading, spacing: 6) {
+              HStack {
+                Text("OTA v\(otaUpdate.version) (Build \(otaUpdate.build))")
+                  .font(.subheadline.weight(.medium))
+                Spacer()
+                if let sizeLabel = otaUpdate.sizeLabel {
+                  Text(sizeLabel)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .monospacedDigit()
+                }
+              }
+              if let notes = otaUpdate.notes, !notes.isEmpty {
+                Text(notes)
+                  .font(.footnote)
+                  .foregroundStyle(.secondary)
+              }
+              Button {
+                if let itms = otaUpdate.itmsURL {
+                  UIApplication.shared.open(itms)
+                } else if let web = otaUpdate.installURL {
+                  UIApplication.shared.open(web)
+                }
+              } label: {
+                Label(
+                  otaUpdate.isNewer(thanBuild: currentBuildNumber) ? "立即安装新版（外网 OTA）" : "重新安装此 OTA 版本",
+                  systemImage: "arrow.down.circle.fill"
+                )
+                .frame(maxWidth: .infinity)
+              }
+              .buttonStyle(.borderedProminent)
+              .padding(.top, 2)
+            }
+            .padding(.vertical, 2)
+          }
+          if let onCheckOta {
+            Button {
+              onCheckOta()
+            } label: {
+              HStack {
+                Label(isCheckingOta ? "正在检查…" : "检查外网 OTA 更新", systemImage: "arrow.clockwise")
+                Spacer()
+                if isCheckingOta {
+                  ProgressView()
+                }
+              }
+            }
+            .disabled(isCheckingOta)
+          }
+          if let otaStatusText {
+            Text(otaStatusText)
+              .font(.footnote)
+              .foregroundStyle(.secondary)
+          }
+        } header: { Text("应用更新") }
+        .listRowBackground(theme.appSurface)
 
         Section {
           Picker("对话引擎", selection: $globalBackend) {
@@ -287,6 +369,15 @@ struct ConnectionSettingsView: View {
     }
     .preferredColorScheme(TerminalThemePreset.from(rawValue: terminalTheme).preferredColorScheme)
     .tint(TerminalThemePreset.from(rawValue: terminalTheme) == .auto ? Color(uiColor: .systemBlue) : TerminalThemePreset.from(rawValue: terminalTheme).accentColor)
+  }
+
+  private var currentBuildNumber: String {
+    Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "0"
+  }
+
+  private var currentAppVersionLabel: String {
+    let ver = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.1.0"
+    return "v\(ver) (Build \(currentBuildNumber))"
   }
 
   private var editingProfile: ConnectionSettings? {

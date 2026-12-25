@@ -7015,6 +7015,27 @@ var ControlMessageSchema = z.discriminatedUnion("t", [
     deletedId: z.string().max(64).optional(),
     error: z.string().max(1e3).optional()
   }),
+  // ---- private Ad-Hoc iOS OTA update discovery (client <-> host) ----
+  z.object({
+    t: z.literal("ios_ota_check"),
+    requestId: z.string().min(1).max(128).optional(),
+    bundleId: z.string().min(1).max(128).optional()
+  }),
+  z.object({
+    t: z.literal("ios_ota_status"),
+    requestId: z.string().min(1).max(128).optional(),
+    available: z.boolean(),
+    bundleId: z.string().max(128).optional(),
+    title: z.string().max(120).optional(),
+    version: z.string().max(32).optional(),
+    build: z.string().max(32).optional(),
+    size: z.number().int().nonnegative().optional(),
+    notes: z.string().max(500).optional(),
+    uploadedAt: z.number().int().nonnegative().optional(),
+    expiresAt: z.number().int().nonnegative().optional(),
+    itmsUrl: z.string().max(2048).optional(),
+    installUrl: z.string().max(2048).optional()
+  }),
   // Semantic composer send. PTY input remains the transport for terminal
   // bytes; this bounded control event lets Global remember exactly which
   // attached Agent the user messaged without trying to reconstruct keystrokes.
