@@ -32,6 +32,7 @@ TTL_SECONDS="${TB_OTA_TTL_SECONDS:-604800}"
 SKIP_XCODEGEN=0
 DRY_RUN="${DRY_RUN:-0}"
 KEEP_ARTIFACTS="${KEEP_ARTIFACTS:-0}"
+EXTRA_BUILD_SETTINGS=()
 
 usage() {
   cat <<'EOF'
@@ -45,6 +46,7 @@ Options:
   --title <name>                Override display title (auto-detected from built app)
   --version <x.y.z>             Override MARKETING_VERSION
   --build <n>                   Override CURRENT_PROJECT_VERSION (default: auto-increment)
+  --build-setting <KEY=VAL>     Extra xcodebuild archive override (repeatable)
   --notes <text>                Optional release notes shown on install page / in-app updater
   --ttl <seconds>               Link validity window in seconds (default: 604800 = 7 days)
   --skip-xcodegen               Skip xcodegen generate even if project.yml exists
@@ -63,6 +65,7 @@ while [[ $# -gt 0 ]]; do
     --title) TITLE_OVERRIDE="$2"; shift 2 ;;
     --version) MARKETING_VERSION="$2"; shift 2 ;;
     --build) BUILD_NUMBER="$2"; shift 2 ;;
+    --build-setting) EXTRA_BUILD_SETTINGS+=("$2"); shift 2 ;;
     --notes) NOTES="$2"; shift 2 ;;
     --ttl) TTL_SECONDS="$2"; shift 2 ;;
     --skip-xcodegen) SKIP_XCODEGEN=1; shift ;;
@@ -173,6 +176,14 @@ fi
 
 ARCHIVE_OVERRIDES=(DEVELOPMENT_TEAM="${APPLE_TEAM_ID}" CODE_SIGN_STYLE=Automatic CURRENT_PROJECT_VERSION="${BUILD_NUMBER}")
 [[ -n "${MARKETING_VERSION}" ]] && ARCHIVE_OVERRIDES+=(MARKETING_VERSION="${MARKETING_VERSION}")
+if [[ ${#EXTRA_BUILD_SETTINGS[@]} -gt 0 ]]; then
+  ARCHIVE_OVERRIDES+=("${EXTRA_BUILD_SETTINGS[@]}")
+fi
+
+DERIVED_DATA_ARGS=()
+if [[ "${USE_SHARED_DERIVED_DATA:-0}" != "1" ]]; then
+  DERIVED_DATA_ARGS=(-derivedDataPath "${WORK_DIR}/DerivedData")
+fi
 
 echo "==> Archiving Release build..."
 env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u all_proxy \
@@ -181,6 +192,7 @@ env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u al
   -scheme "${SCHEME}" \
   -configuration Release \
   -destination 'generic/platform=iOS' \
+  "${DERIVED_DATA_ARGS[@]}" \
   -archivePath "${ARCHIVE_PATH}" \
   "${ARCHIVE_OVERRIDES[@]}" \
   "${AUTH_ARGS[@]}" \

@@ -25,6 +25,8 @@ struct ConnectionSettingsView: View {
   @State private var checking = false
   @State private var pendingTrust: ConnectionSettings?
   @State private var probeTask: Task<Void, Never>?
+  @State private var otaTriggeredBundleID: String?
+  @State private var otaInstallFeedback: String?
 
   let canCancel: Bool
   var otaUpdate: IOSOtaUpdateInfo? = nil
@@ -151,20 +153,25 @@ struct ConnectionSettingsView: View {
                   .foregroundStyle(.secondary)
               }
               Button {
-                if let itms = otaUpdate.itmsURL {
-                  UIApplication.shared.open(itms)
-                } else if let web = otaUpdate.installURL {
-                  UIApplication.shared.open(web)
-                }
+                triggerOtaInstall(otaUpdate)
               } label: {
                 Label(
-                  otaUpdate.isNewer(thanBuild: currentBuildNumber) ? "立即安装新版（外网 OTA）" : "重新安装此 OTA 版本",
-                  systemImage: "arrow.down.circle.fill"
+                  otaTriggeredBundleID == otaUpdate.bundleID
+                    ? "已提交系统安装（返回桌面查看进度）"
+                    : (otaUpdate.isNewer(thanBuild: currentBuildNumber) ? "立即安装新版（外网 OTA）" : "重新安装此 OTA 版本"),
+                  systemImage: otaTriggeredBundleID == otaUpdate.bundleID
+                    ? "checkmark.circle.fill"
+                    : "arrow.down.circle.fill"
                 )
                 .frame(maxWidth: .infinity)
               }
               .buttonStyle(.borderedProminent)
               .padding(.top, 2)
+              if let otaInstallFeedback, otaTriggeredBundleID == otaUpdate.bundleID {
+                Text(otaInstallFeedback)
+                  .font(.caption)
+                  .foregroundStyle(.secondary)
+              }
             }
             .padding(.vertical, 2)
           }
@@ -216,17 +223,18 @@ struct ConnectionSettingsView: View {
                   }
                 }
                 Spacer(minLength: 8)
-                Button("安装") {
-                  if let itms = app.itmsURL {
-                    UIApplication.shared.open(itms)
-                  } else if let web = app.installURL {
-                    UIApplication.shared.open(web)
-                  }
+                Button(otaTriggeredBundleID == app.bundleID ? "已触发" : "安装") {
+                  triggerOtaInstall(app)
                 }
                 .buttonStyle(.borderedProminent)
                 .controlSize(.small)
               }
               .padding(.vertical, 2)
+            }
+            if let otaInstallFeedback, otaTriggeredBundleID != currentBundleID {
+              Text(otaInstallFeedback)
+                .font(.caption)
+                .foregroundStyle(.secondary)
             }
           } header: { Text("我的测试 App（外网 OTA）") }
           .listRowBackground(theme.appSurface)
@@ -422,6 +430,28 @@ struct ConnectionSettingsView: View {
 
   private var otherOtaApps: [IOSOtaUpdateInfo] {
     otaApps.filter { $0.bundleID != currentBundleID }
+  }
+
+  private func triggerOtaInstall(_ app: IOSOtaUpdateInfo) {
+    otaTriggeredBundleID = app.bundleID
+    otaInstallFeedback = "正在拉起 iOS 系统安装「\(app.title)」…"
+    if let itms = app.itmsURL {
+      UIApplication.shared.open(itms, options: [:]) { accepted in
+        DispatchQueue.main.async {
+          if accepted {
+            otaInstallFeedback = "已提交系统后台下载「\(app.title)」，请确认弹窗后返回桌面查看图标进度。"
+          } else if let web = app.installURL {
+            otaInstallFeedback = "系统未直接接管，已打开 Safari 安装页。"
+            UIApplication.shared.open(web)
+          } else {
+            otaInstallFeedback = "无法拉起系统安装，请重新检查外网 OTA。"
+          }
+        }
+      }
+    } else if let web = app.installURL {
+      otaInstallFeedback = "已打开 Safari 安装页。"
+      UIApplication.shared.open(web)
+    }
   }
 
   private var currentBuildNumber: String {
