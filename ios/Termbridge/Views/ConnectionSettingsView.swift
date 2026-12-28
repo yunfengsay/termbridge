@@ -28,6 +28,7 @@ struct ConnectionSettingsView: View {
 
   let canCancel: Bool
   var otaUpdate: IOSOtaUpdateInfo? = nil
+  var otaApps: [IOSOtaUpdateInfo] = []
   var isCheckingOta: Bool = false
   var otaStatusText: String? = nil
   var onCheckOta: (() -> Void)? = nil
@@ -37,6 +38,7 @@ struct ConnectionSettingsView: View {
     canCancel: Bool,
     settings: ConnectionSettings? = nil,
     otaUpdate: IOSOtaUpdateInfo? = nil,
+    otaApps: [IOSOtaUpdateInfo] = [],
     isCheckingOta: Bool = false,
     otaStatusText: String? = nil,
     onCheckOta: (() -> Void)? = nil,
@@ -59,6 +61,7 @@ struct ConnectionSettingsView: View {
     _profiles = State(initialValue: SettingsStore.profiles())
     self.canCancel = canCancel
     self.otaUpdate = otaUpdate
+    self.otaApps = otaApps
     self.isCheckingOta = isCheckingOta
     self.otaStatusText = otaStatusText
     self.onCheckOta = onCheckOta
@@ -186,6 +189,48 @@ struct ConnectionSettingsView: View {
           }
         } header: { Text("应用更新") }
         .listRowBackground(theme.appSurface)
+
+        if !otherOtaApps.isEmpty {
+          Section {
+            ForEach(otherOtaApps) { app in
+              HStack(alignment: .center, spacing: 12) {
+                VStack(alignment: .leading, spacing: 3) {
+                  Text(app.title)
+                    .font(.subheadline.weight(.semibold))
+                    .lineLimit(1)
+                  HStack(spacing: 6) {
+                    Text("v\(app.version) (\(app.build))")
+                    if let size = app.sizeLabel { Text("· \(size)") }
+                    let age = app.relativeUploadedText()
+                    if !age.isEmpty { Text("· \(age)") }
+                  }
+                  .font(.caption)
+                  .monospacedDigit()
+                  .foregroundStyle(.secondary)
+                  .lineLimit(1)
+                  if let notes = app.notes, !notes.isEmpty {
+                    Text(notes)
+                      .font(.caption)
+                      .foregroundStyle(.secondary)
+                      .lineLimit(2)
+                  }
+                }
+                Spacer(minLength: 8)
+                Button("安装") {
+                  if let itms = app.itmsURL {
+                    UIApplication.shared.open(itms)
+                  } else if let web = app.installURL {
+                    UIApplication.shared.open(web)
+                  }
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+              }
+              .padding(.vertical, 2)
+            }
+          } header: { Text("我的测试 App（外网 OTA）") }
+          .listRowBackground(theme.appSurface)
+        }
 
         Section {
           Picker("对话引擎", selection: $globalBackend) {
@@ -369,6 +414,14 @@ struct ConnectionSettingsView: View {
     }
     .preferredColorScheme(TerminalThemePreset.from(rawValue: terminalTheme).preferredColorScheme)
     .tint(TerminalThemePreset.from(rawValue: terminalTheme) == .auto ? Color(uiColor: .systemBlue) : TerminalThemePreset.from(rawValue: terminalTheme).accentColor)
+  }
+
+  private var currentBundleID: String {
+    Bundle.main.bundleIdentifier ?? "com.termbridge.ios"
+  }
+
+  private var otherOtaApps: [IOSOtaUpdateInfo] {
+    otaApps.filter { $0.bundleID != currentBundleID }
   }
 
   private var currentBuildNumber: String {

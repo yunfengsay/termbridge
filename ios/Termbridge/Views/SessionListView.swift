@@ -194,6 +194,7 @@ struct SessionListView: View {
         canCancel: SettingsStore.isConfigured,
         settings: editingProfile,
         otaUpdate: model.otaUpdate,
+        otaApps: model.otaApps,
         isCheckingOta: model.isCheckingOtaUpdate,
         otaStatusText: model.otaStatusText,
         onCheckOta: { model.checkOtaUpdate(manual: true) }

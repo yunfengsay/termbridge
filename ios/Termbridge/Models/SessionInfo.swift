@@ -2042,27 +2042,22 @@ extension ControlMessage {
   }
 
   func iosOtaUpdate() -> IOSOtaUpdateInfo? {
-    guard bool("available") == true,
-          let itmsUrl = string("itmsUrl"), itmsUrl.hasPrefix("itms-services://"),
-          let version = string("version"), !version.isEmpty,
-          let build = string("build"), !build.isEmpty
-    else { return nil }
-    return IOSOtaUpdateInfo(
-      bundleID: string("bundleId") ?? "com.termbridge.ios",
-      title: string("title") ?? "Termbridge",
-      version: version,
-      build: build,
-      sizeBytes: int("size") ?? 0,
-      notes: string("notes"),
-      uploadedAtMs: fields["uploadedAt"]?.doubleValue ?? 0,
-      expiresAtMs: fields["expiresAt"]?.doubleValue ?? 0,
-      itmsURLString: itmsUrl,
-      installURLString: string("installUrl")
-    )
+    guard bool("available") == true else { return nil }
+    return IOSOtaUpdateInfo(map: fields)
+  }
+
+  func iosOtaApps() -> [IOSOtaUpdateInfo] {
+    guard case .array(let items) = fields["apps"] else {
+      return iosOtaUpdate().map { [$0] } ?? []
+    }
+    return items.compactMap { item in
+      guard let map = item.mapValue else { return nil }
+      return IOSOtaUpdateInfo(map: map)
+    }
   }
 }
 
-struct IOSOtaUpdateInfo: Equatable, Hashable, Sendable {
+struct IOSOtaUpdateInfo: Identifiable, Equatable, Hashable, Sendable {
   let bundleID: String
   let title: String
   let version: String
@@ -2074,6 +2069,7 @@ struct IOSOtaUpdateInfo: Equatable, Hashable, Sendable {
   let itmsURLString: String
   let installURLString: String?
 
+  var id: String { bundleID }
   var itmsURL: URL? { URL(string: itmsURLString) }
   var installURL: URL? { installURLString.flatMap(URL.init(string:)) }
 
@@ -2083,10 +2079,55 @@ struct IOSOtaUpdateInfo: Equatable, Hashable, Sendable {
     return String(format: "%.1f MB", mb)
   }
 
+  func relativeUploadedText(now: Date = Date()) -> String {
+    ProjectRecord.formatRelativeTime(ms: uploadedAtMs, now: now)
+  }
+
   func isNewer(thanBuild currentBuild: String) -> Bool {
     guard let target = Int(build), let current = Int(currentBuild) else {
       return build != currentBuild
     }
     return target > current
+  }
+
+  init(
+    bundleID: String,
+    title: String,
+    version: String,
+    build: String,
+    sizeBytes: Int = 0,
+    notes: String? = nil,
+    uploadedAtMs: Double = 0,
+    expiresAtMs: Double = 0,
+    itmsURLString: String,
+    installURLString: String? = nil
+  ) {
+    self.bundleID = bundleID
+    self.title = title
+    self.version = version
+    self.build = build
+    self.sizeBytes = sizeBytes
+    self.notes = notes
+    self.uploadedAtMs = uploadedAtMs
+    self.expiresAtMs = expiresAtMs
+    self.itmsURLString = itmsURLString
+    self.installURLString = installURLString
+  }
+
+  init?(map: [String: MessagePackValue]) {
+    guard let itmsUrl = map["itmsUrl"]?.stringValue, itmsUrl.hasPrefix("itms-services://"),
+          let version = map["version"]?.stringValue, !version.isEmpty,
+          let build = map["build"]?.stringValue, !build.isEmpty
+    else { return nil }
+    self.bundleID = map["bundleId"]?.stringValue ?? "com.termbridge.ios"
+    self.title = map["title"]?.stringValue ?? self.bundleID
+    self.version = version
+    self.build = build
+    self.sizeBytes = map["size"]?.intValue ?? 0
+    self.notes = map["notes"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+    self.uploadedAtMs = map["uploadedAt"]?.doubleValue ?? 0
+    self.expiresAtMs = map["expiresAt"]?.doubleValue ?? 0
+    self.itmsURLString = itmsUrl
+    self.installURLString = map["installUrl"]?.stringValue
   }
 }

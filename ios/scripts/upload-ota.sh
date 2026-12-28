@@ -171,11 +171,12 @@ if [[ -n "${ASC_KEY_ID:-}" && -n "${ASC_ISSUER_ID:-}" ]]; then
   fi
 fi
 
-ARCHIVE_OVERRIDES=(DEVELOPMENT_TEAM="${APPLE_TEAM_ID}" CURRENT_PROJECT_VERSION="${BUILD_NUMBER}")
+ARCHIVE_OVERRIDES=(DEVELOPMENT_TEAM="${APPLE_TEAM_ID}" CODE_SIGN_STYLE=Automatic CURRENT_PROJECT_VERSION="${BUILD_NUMBER}")
 [[ -n "${MARKETING_VERSION}" ]] && ARCHIVE_OVERRIDES+=(MARKETING_VERSION="${MARKETING_VERSION}")
 
 echo "==> Archiving Release build..."
-xcodebuild \
+env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u all_proxy \
+  xcodebuild \
   "${CONTAINER_ARGS[@]}" \
   -scheme "${SCHEME}" \
   -configuration Release \
@@ -190,7 +191,8 @@ xcodebuild \
   }
 
 echo "==> Exporting Ad-Hoc signed IPA..."
-xcodebuild -exportArchive \
+env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY -u all_proxy \
+  xcodebuild -exportArchive \
   -archivePath "${ARCHIVE_PATH}" \
   -exportOptionsPlist "${EXPORT_PLIST}" \
   -exportPath "${EXPORT_DIR}" \

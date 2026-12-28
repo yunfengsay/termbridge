@@ -197,5 +197,38 @@ struct ProjectRecordTests {
     #expect(update.isNewer(thanBuild: "20") == false)
     #expect(update.itmsURL?.scheme == "itms-services")
     #expect(update.sizeLabel == "5.3 MB")
+
+    let multiMessage = ControlMessage(fields: [
+      "t": .string("ios_ota_status"),
+      "available": .bool(true),
+      "bundleId": .string("com.termbridge.ios"),
+      "title": .string("Termbridge"),
+      "version": .string("0.1.0"),
+      "build": .string("21"),
+      "itmsUrl": .string("itms-services://?action=download-manifest&url=https%3A%2F%2Fexample.com%2Fota%2Ftb"),
+      "apps": .array([
+        .map([
+          "bundleId": .string("com.termbridge.ios"),
+          "title": .string("Termbridge"),
+          "version": .string("0.1.0"),
+          "build": .string("21"),
+          "size": .int(2_860_160),
+          "itmsUrl": .string("itms-services://?action=download-manifest&url=https%3A%2F%2Fexample.com%2Fota%2Ftb"),
+        ]),
+        .map([
+          "bundleId": .string("com.bytespost.canvas.ios"),
+          "title": .string("Motif"),
+          "version": .string("0.2.62"),
+          "build": .string("447"),
+          "size": .int(42_000_000),
+          "notes": .string("Canvas iOS OTA"),
+          "itmsUrl": .string("itms-services://?action=download-manifest&url=https%3A%2F%2Fexample.com%2Fota%2Fcanvas"),
+        ]),
+      ]),
+    ])
+    let apps = multiMessage.iosOtaApps()
+    #expect(apps.map(\.bundleID) == ["com.termbridge.ios", "com.bytespost.canvas.ios"])
+    #expect(apps.last?.title == "Motif")
+    #expect(apps.last?.notes == "Canvas iOS OTA")
   }
 }

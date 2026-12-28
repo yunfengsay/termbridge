@@ -26,6 +26,7 @@ final class SessionListViewModel: ObservableObject {
   @Published private(set) var hasLoadedProjects = false
   @Published var projectError: String?
   @Published private(set) var otaUpdate: IOSOtaUpdateInfo?
+  @Published private(set) var otaApps: [IOSOtaUpdateInfo] = []
   @Published private(set) var isCheckingOtaUpdate = false
   @Published private(set) var otaStatusText: String?
   @Published private(set) var agents: [String] = []
@@ -538,13 +539,21 @@ extension SessionListViewModel: TermbridgeClientListener {
         let wasManual = isCheckingOtaUpdate
         isCheckingOtaUpdate = false
         let update = message.iosOtaUpdate()
+        let apps = message.iosOtaApps()
         otaUpdate = update
+        otaApps = apps
         if wasManual {
           if let update {
             let currentBuild = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "0"
-            otaStatusText = update.isNewer(thanBuild: currentBuild)
-              ? "发现新版 v\(update.version) (Build \(update.build))"
-              : "当前已是最新 OTA 版本 (Build \(update.build))"
+            if update.isNewer(thanBuild: currentBuild) {
+              otaStatusText = "发现新版 v\(update.version) (Build \(update.build))"
+            } else if apps.count > 1 {
+              otaStatusText = "当前已是最新，另有 \(apps.count - 1) 个自研测试 App 可安装"
+            } else {
+              otaStatusText = "当前已是最新 OTA 版本 (Build \(update.build))"
+            }
+          } else if !apps.isEmpty {
+            otaStatusText = "已同步 \(apps.count) 个自研测试 App"
           } else {
             otaStatusText = "Mac 端暂无可用的外网 OTA 安装包"
           }
