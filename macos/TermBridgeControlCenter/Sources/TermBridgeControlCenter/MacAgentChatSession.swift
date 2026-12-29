@@ -17,6 +17,7 @@ final class MacAgentChatSession: ObservableObject, @preconcurrency TermbridgeCli
     @Published private(set) var status = "正在连接…"
     @Published private(set) var unavailable: String?
     @Published private(set) var connected = false
+    @Published private(set) var isTranscriptEmpty = false
     @Published private(set) var capabilities = AgentChatCapabilities(map: nil)
     @Published var composer: AgentChatComposerState {
         didSet { Self.composers[cacheKey] = composer }
@@ -144,7 +145,7 @@ final class MacAgentChatSession: ObservableObject, @preconcurrency TermbridgeCli
         uploadGenerations.removeAll()
         onConnectionLost?()
         listedAsSupported = false; receivedSnapshot = false; validatingNotification = false
-        awaitingSnapshot = false
+        awaitingSnapshot = false; isTranscriptEmpty = false
         if surfaceIsReady { onSurface?(["op": "clear"]) }
     }
 
@@ -451,7 +452,14 @@ final class MacAgentChatSession: ObservableObject, @preconcurrency TermbridgeCli
             // encoding inside that window stops at `preparing`, and a
             // snapshot-only grant would leave it there for good.
             if canAttach && !couldUpload { onUploadsAllowed?() }
-            switch message.string("status") {
+            let rawStatus = message.string("status")
+            let messageCount = message.fields["messages"]?.arrayValue?.count ?? 0
+            if message.type == AgentChatProtocol.snapshot {
+                isTranscriptEmpty = (rawStatus == "empty" && messageCount == 0)
+            } else if messageCount > 0 || (rawStatus != nil && rawStatus != "empty") {
+                isTranscriptEmpty = false
+            }
+            switch rawStatus {
             case "working": status = "Agent 正在处理"
             case "empty": status = "这个会话还没有内容"
             case "loading": status = "正在读取对话…"

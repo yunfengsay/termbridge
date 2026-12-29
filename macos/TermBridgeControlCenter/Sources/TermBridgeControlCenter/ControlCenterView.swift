@@ -508,13 +508,83 @@ private struct ControlCenterGlobalChatPage: View {
     }
 }
 
+private struct ControlCenterProjectSection: Identifiable {
+    let id: String
+    let title: String
+    let project: ProjectRecord?
+    let agents: [AgentRecord]
+    var attentionCount: Int { agents.filter(\.needsAttention).count }
+    var workingCount: Int { agents.filter(\.isWorking).count }
+}
+
 private struct ControlCenterSessionsPage: View {
     @ObservedObject var model: ControlCenterModel
     let onClosePopover: (() -> Void)?
     @State private var activeOnly = false
+    @AppStorage("controlCenter.groupByProject") private var groupByProject = true
+    @AppStorage("controlCenter.collapsedProjects") private var collapsedProjectsRaw = ""
+    @State private var showNewProjectPopover = false
+    @State private var newProjectDraft = MacProjectDraft()
 
     private var visibleAgents: [AgentRecord] {
         activeOnly ? model.agents.filter { $0.needsAttention || $0.isWorking } : model.agents
+    }
+
+    private var activeProjects: [ProjectRecord] {
+        model.projects.filter { !$0.archived }
+    }
+
+    private var showsGroupedLayout: Bool {
+        groupByProject && !activeProjects.isEmpty
+    }
+
+    private var assignment: MacProjectAssignmentResult {
+        ProjectRecord.assignAgents(projects: activeProjects, agents: visibleAgents)
+    }
+
+    private var fullAssignment: MacProjectAssignmentResult {
+        ProjectRecord.assignAgents(projects: activeProjects, agents: model.agents)
+    }
+
+    private var groupedSections: [ControlCenterProjectSection] {
+        let map = assignment
+        let ordered = ProjectRecord.sortedForDisplay(activeProjects, assigned: map.byProjectID)
+        var sections: [ControlCenterProjectSection] = []
+        for project in ordered {
+            let members = AgentRecord.prioritized(map.byProjectID[project.id] ?? [])
+            if members.isEmpty && activeOnly { continue }
+            sections.append(ControlCenterProjectSection(
+                id: project.id,
+                title: project.name,
+                project: project,
+                agents: members
+            ))
+        }
+        let unassigned = AgentRecord.prioritized(map.unassigned)
+        if !unassigned.isEmpty {
+            sections.append(ControlCenterProjectSection(
+                id: "__unassigned__",
+                title: SessionDirectory.unassignedProjectGroupTitle,
+                project: nil,
+                agents: unassigned
+            ))
+        }
+        return sections
+    }
+
+    private var collapsedSectionIDs: Set<String> {
+        Set(collapsedProjectsRaw.split(separator: ",").map(String.init))
+    }
+
+    private func isCollapsed(_ sectionID: String) -> Bool {
+        collapsedSectionIDs.contains(sectionID)
+    }
+
+    private func toggleCollapsed(_ sectionID: String) {
+        var ids = collapsedSectionIDs
+        if ids.contains(sectionID) { ids.remove(sectionID) }
+        else { ids.insert(sectionID) }
+        collapsedProjectsRaw = ids.sorted().joined(separator: ",")
     }
 
     private var activeCount: Int {
@@ -535,6 +605,17 @@ private struct ControlCenterSessionsPage: View {
                 .frame(height: 0.5)
                 .padding(.horizontal, 14)
             content
+            if model.activeProfileID == nil && model.quotaState.hasAnyData {
+                Rectangle()
+                    .fill(Color.primary.opacity(colorScheme == .dark ? 0.08 : 0.06))
+                    .frame(height: 0.5)
+                    .padding(.horizontal, 14)
+                MacQuotaStripView(
+                    state: model.quotaState,
+                    onRefresh: { model.refreshQuotaNow() },
+                    horizontalPadding: 16
+                )
+            }
         }
     }
 
@@ -571,6 +652,55 @@ private struct ControlCenterSessionsPage: View {
                     .frame(width: 28)
                 }
             )
+            if !activeProjects.isEmpty {
+                Button {
+                    withAnimation(.easeOut(duration: 0.14)) {
+                        groupByProject.toggle()
+                    }
+                } label: {
+                    Image(systemName: groupByProject ? "rectangle.3.group" : "list.bullet")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(groupByProject ? Color.accentColor : Color.primary.opacity(0.68))
+                        .frame(width: 26, height: 26)
+                        .background(
+                            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                .fill(groupByProject ? Color.accentColor.opacity(colorScheme == .dark ? 0.20 : 0.12) : Color.clear)
+                        )
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help(groupByProject ? "切换为平铺列表" : "按项目分组显示")
+                .accessibilityLabel(groupByProject ? "切换为平铺列表" : "按项目分组显示")
+            }
+            Button {
+                model.loadProjectSuggestions()
+                newProjectDraft = MacProjectDraft()
+                showNewProjectPopover = true
+            } label: {
+                Image(systemName: "folder.badge.plus")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(showNewProjectPopover ? Color.accentColor : Color.primary.opacity(0.68))
+                    .frame(width: 26, height: 26)
+                    .background(
+                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                            .fill(showNewProjectPopover ? Color.accentColor.opacity(colorScheme == .dark ? 0.20 : 0.12) : Color.clear)
+                    )
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help("新建分组")
+            .accessibilityLabel("新建分组")
+            .popover(isPresented: $showNewProjectPopover, arrowEdge: .bottom) {
+                MacProjectEditorPopover(
+                    draft: newProjectDraft,
+                    isLocalHost: model.activeProfileID == nil,
+                    availableAgents: model.agents,
+                    availableDirectories: model.availableProjectDirectories,
+                    availableWorkspaces: model.availableProjectWorkspaces,
+                    onSave: { model.saveProject($0) },
+                    onDismiss: { showNewProjectPopover = false }
+                )
+            }
             Button {
                 activeOnly.toggle()
             } label: {
@@ -637,14 +767,87 @@ private struct ControlCenterSessionsPage: View {
         case .ready:
             ScrollView {
                 LazyVStack(spacing: 1) {
-                    ForEach(Array(visibleAgents.enumerated()), id: \.element.id) { index, agent in
-                        AgentRow(agent: agent, open: { model.open(agent) }, copy: { model.copySessionId(agent) })
-                        if index + 1 < visibleAgents.count {
-                            Rectangle()
-                                .fill(Color.primary.opacity(colorScheme == .dark ? 0.06 : 0.045))
-                                .frame(height: 0.5)
-                                .padding(.leading, 34)
-                                .padding(.trailing, 16)
+                    if showsGroupedLayout {
+                        let owners = fullAssignment.ownerBySessionID
+                        ForEach(Array(groupedSections.enumerated()), id: \.element.id) { sectionIdx, section in
+                            let collapsed = isCollapsed(section.id)
+                            ProjectGroupSectionHeader(
+                                section: section,
+                                isCollapsed: collapsed,
+                                model: model,
+                                onToggle: {
+                                    withAnimation(.easeOut(duration: 0.15)) {
+                                        toggleCollapsed(section.id)
+                                    }
+                                },
+                                onNewSession: { cwd in
+                                    model.prepareNewSession(initialDirectory: cwd)
+                                    model.openAppWindow("new-session")
+                                    onClosePopover?()
+                                }
+                            )
+                            .padding(.top, sectionIdx == 0 ? 2 : 8)
+
+                            if !collapsed {
+                                ForEach(Array(section.agents.enumerated()), id: \.element.id) { index, agent in
+                                    AgentRow(
+                                        agent: agent,
+                                        indented: true,
+                                        projects: activeProjects,
+                                        currentProjectID: owners[agent.sessionId],
+                                        open: { model.open(agent) },
+                                        copy: { model.copySessionId(agent) },
+                                        onMoveToProject: { model.moveSession(agent.sessionId, toProjectID: $0) },
+                                        onCreateProjectWithSession: {
+                                            model.loadProjectSuggestions()
+                                            newProjectDraft = MacProjectDraft(
+                                                name: agent.workspace ?? agent.displayName,
+                                                cwd: agent.compactPath ?? "",
+                                                workspace: agent.workspace ?? "",
+                                                sessionIds: [agent.sessionId]
+                                            )
+                                            showNewProjectPopover = true
+                                        }
+                                    )
+                                    if index + 1 < section.agents.count {
+                                        Rectangle()
+                                            .fill(Color.primary.opacity(colorScheme == .dark ? 0.055 : 0.04))
+                                            .frame(height: 0.5)
+                                            .padding(.leading, 42)
+                                            .padding(.trailing, 16)
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        let owners = fullAssignment.ownerBySessionID
+                        ForEach(Array(visibleAgents.enumerated()), id: \.element.id) { index, agent in
+                            AgentRow(
+                                agent: agent,
+                                indented: false,
+                                projects: activeProjects,
+                                currentProjectID: owners[agent.sessionId],
+                                open: { model.open(agent) },
+                                copy: { model.copySessionId(agent) },
+                                onMoveToProject: { model.moveSession(agent.sessionId, toProjectID: $0) },
+                                onCreateProjectWithSession: {
+                                    model.loadProjectSuggestions()
+                                    newProjectDraft = MacProjectDraft(
+                                        name: agent.workspace ?? agent.displayName,
+                                        cwd: agent.compactPath ?? "",
+                                        workspace: agent.workspace ?? "",
+                                        sessionIds: [agent.sessionId]
+                                    )
+                                    showNewProjectPopover = true
+                                }
+                            )
+                            if index + 1 < visibleAgents.count {
+                                Rectangle()
+                                    .fill(Color.primary.opacity(colorScheme == .dark ? 0.06 : 0.045))
+                                    .frame(height: 0.5)
+                                    .padding(.leading, 34)
+                                    .padding(.trailing, 16)
+                            }
                         }
                     }
                 }
@@ -793,10 +996,174 @@ private struct HostTabCapsule: View {
     }
 }
 
+/// Borderless, typographic macOS section header for one project group in the Control Center list.
+/// Hover reveals quick `+` (new session in project cwd) and `⋯` (anchored edit/pin/delete popover).
+private struct ProjectGroupSectionHeader: View {
+    let section: ControlCenterProjectSection
+    let isCollapsed: Bool
+    let model: ControlCenterModel
+    let onToggle: () -> Void
+    let onNewSession: (String?) -> Void
+
+    @State private var isHovered = false
+    @State private var showEditPopover = false
+    @Environment(\.colorScheme) private var colorScheme
+
+    private var iconName: String {
+        if let project = section.project {
+            return ProjectRecord.sfSymbolName(for: project.icon)
+        }
+        return "tray"
+    }
+
+    private var iconColor: Color {
+        if let project = section.project {
+            return MacProjectAccentPalette.color(for: project.color, scheme: colorScheme)
+        }
+        return Color.secondary.opacity(0.75)
+    }
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Button(action: onToggle) {
+                HStack(spacing: 6) {
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 8.5, weight: .semibold))
+                        .foregroundStyle(.secondary.opacity(0.65))
+                        .rotationEffect(.degrees(isCollapsed ? 0 : 90))
+                        .frame(width: 10)
+                    Image(systemName: iconName)
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(iconColor)
+                        .frame(width: 14)
+                    Text(section.title)
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(.primary.opacity(0.80))
+                        .lineLimit(1)
+                    if isCollapsed || section.agents.isEmpty {
+                        Text("\(section.agents.count)")
+                            .font(.system(size: 10.5, weight: .regular, design: .monospaced))
+                            .monospacedDigit()
+                            .foregroundStyle(.secondary.opacity(0.60))
+                    }
+                    Spacer(minLength: 4)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            ZStack(alignment: .trailing) {
+                HStack(spacing: 5) {
+                    if section.attentionCount > 0 {
+                        HStack(spacing: 3) {
+                            Circle()
+                                .fill(colorScheme == .dark ? Color(red: 1.0, green: 0.45, blue: 0.42) : .red)
+                                .frame(width: 5, height: 5)
+                            Text("\(section.attentionCount)")
+                                .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                                .monospacedDigit()
+                                .foregroundStyle(colorScheme == .dark ? Color(red: 1.0, green: 0.50, blue: 0.46) : .red)
+                        }
+                    } else if section.workingCount > 0 {
+                        HStack(spacing: 3) {
+                            Circle()
+                                .fill(colorScheme == .dark ? Color(red: 0.42, green: 0.74, blue: 1.0) : .blue)
+                                .frame(width: 5, height: 5)
+                            Text("\(section.workingCount)")
+                                .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                                .monospacedDigit()
+                                .foregroundStyle(colorScheme == .dark ? Color(red: 0.48, green: 0.78, blue: 1.0) : Color.accentColor)
+                        }
+                    }
+                }
+                .opacity(isHovered && section.project != nil ? 0 : 1)
+
+                if let project = section.project {
+                    HStack(spacing: 2) {
+                        Button {
+                            onNewSession(project.cwd)
+                        } label: {
+                            Image(systemName: "plus")
+                                .font(.system(size: 10.5, weight: .medium))
+                                .foregroundStyle(.secondary)
+                                .frame(width: 20, height: 20)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .help("在「\(project.name)」新建对话")
+
+                        Button {
+                            model.loadProjectSuggestions()
+                            showEditPopover = true
+                        } label: {
+                            Image(systemName: "slider.horizontal.3")
+                                .font(.system(size: 10.5, weight: .medium))
+                                .foregroundStyle(.secondary)
+                                .frame(width: 20, height: 20)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .help("编辑「\(project.name)」分组")
+                        .popover(isPresented: $showEditPopover, arrowEdge: .bottom) {
+                            MacProjectEditorPopover(
+                                draft: MacProjectDraft(project: project),
+                                isLocalHost: model.activeProfileID == nil,
+                                availableAgents: model.agents,
+                                availableDirectories: model.availableProjectDirectories,
+                                availableWorkspaces: model.availableProjectWorkspaces,
+                                onSave: { model.saveProject($0) },
+                                onDelete: { model.deleteProject(id: $0) },
+                                onDismiss: { showEditPopover = false }
+                            )
+                        }
+                    }
+                    .opacity(isHovered || showEditPopover ? 0.92 : 0)
+                    .allowsHitTesting(isHovered || showEditPopover)
+                }
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 5)
+        .background(
+            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                .fill(Color.primary.opacity(isHovered ? (colorScheme == .dark ? 0.055 : 0.032) : 0))
+                .padding(.horizontal, 6)
+        )
+        .onHover { hovering in
+            withAnimation(.easeOut(duration: 0.12)) {
+                isHovered = hovering
+            }
+        }
+        .contextMenu {
+            if let project = section.project {
+                Button("编辑分组…") {
+                    model.loadProjectSuggestions()
+                    showEditPopover = true
+                }
+                Button(project.pinned ? "取消置顶" : "置顶分组") {
+                    model.toggleProjectPinned(project)
+                }
+                Button("在此分组新建对话") {
+                    onNewSession(project.cwd)
+                }
+                Divider()
+                Button("删除分组", role: .destructive) {
+                    model.deleteProject(id: project.id)
+                }
+            }
+        }
+    }
+}
+
 private struct AgentRow: View {
     let agent: AgentRecord
+    let indented: Bool
+    let projects: [ProjectRecord]
+    let currentProjectID: String?
     let open: () -> Void
     let copy: () -> Void
+    let onMoveToProject: (String?) -> Void
+    let onCreateProjectWithSession: () -> Void
     @State private var isHovered = false
     @Environment(\.colorScheme) private var colorScheme
 
@@ -929,7 +1296,8 @@ private struct AgentRow: View {
         }
         .buttonStyle(.plain)
         .help("打开会话")
-        .padding(.horizontal, 10)
+        .padding(.leading, indented ? 18 : 10)
+        .padding(.trailing, 10)
         .padding(.vertical, 8.5)
         .background(
             RoundedRectangle(cornerRadius: 10, style: .continuous)
@@ -940,6 +1308,31 @@ private struct AgentRow: View {
             withAnimation(.easeOut(duration: 0.12)) {
                 isHovered = hovering
             }
+        }
+        .contextMenu {
+            Button("打开会话", action: open)
+            Menu("移动到分组") {
+                ForEach(projects) { project in
+                    Button {
+                        onMoveToProject(project.id)
+                    } label: {
+                        HStack {
+                            Image(systemName: currentProjectID == project.id ? "checkmark" : ProjectRecord.sfSymbolName(for: project.icon))
+                            Text(project.name)
+                        }
+                    }
+                }
+                if currentProjectID != nil {
+                    Divider()
+                    Button("移出分组") {
+                        onMoveToProject(nil)
+                    }
+                }
+                Divider()
+                Button("新建分组并加入…", action: onCreateProjectWithSession)
+            }
+            Divider()
+            Button("复制会话 ID", action: copy)
         }
     }
 

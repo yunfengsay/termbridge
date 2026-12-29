@@ -114,6 +114,8 @@ export interface GlobalContextTask {
 export interface AgentContextIndexOptions {
   /** Debounce interval in ms for non-blocking async atomic persistence. 0 (default) writes synchronously. */
   debounceMs?: number;
+  /** Periodic disk heartbeat in ms so local macOS freshness checks stay live even when status is unchanged. */
+  heartbeatMs?: number;
 }
 
 const SEMANTIC_GROUPS = [
@@ -130,7 +132,9 @@ const RECENCY_REFERENCE = /刚刚|刚才|刚完成|最近|上一个|那个|这�
 export class AgentContextIndex {
   private snapshot: AgentContextSnapshot;
   private readonly debounceMs: number;
+  private readonly heartbeatMs: number;
   private lastWrittenSignature?: string;
+  private lastWrittenAt = 0;
   private pendingWrite = false;
   private timer?: ReturnType<typeof setTimeout>;
   private writeChain: Promise<void> = Promise.resolve();
@@ -141,8 +145,12 @@ export class AgentContextIndex {
     options: AgentContextIndexOptions = {},
   ) {
     this.debounceMs = Math.max(0, Math.floor(options.debounceMs ?? 0));
+    this.heartbeatMs = Math.max(0, Math.floor(options.heartbeatMs ?? 60_000));
     this.snapshot = this.read();
-    this.lastWrittenSignature = existsSync(this.path) ? snapshotSignature(this.snapshot) : undefined;
+    if (existsSync(this.path)) {
+      this.lastWrittenSignature = snapshotSignature(this.snapshot);
+      this.lastWrittenAt = this.snapshot.generatedAt;
+    }
   }
 
   observe(observations: AgentContextObservation[], now = Date.now()): AgentContextSnapshot {
@@ -474,8 +482,12 @@ export class AgentContextIndex {
 
   private scheduleWrite(force = false): void {
     const signature = snapshotSignature(this.snapshot);
-    if (!force && signature === this.lastWrittenSignature) return;
+    const heartbeatDue = this.heartbeatMs > 0
+      && this.snapshot.generatedAt > 0
+      && (this.snapshot.generatedAt - this.lastWrittenAt) >= this.heartbeatMs;
+    if (!force && signature === this.lastWrittenSignature && !heartbeatDue) return;
     this.lastWrittenSignature = signature;
+    this.lastWrittenAt = this.snapshot.generatedAt || Date.now();
     if (this.debounceMs <= 0) {
       this.writeSync();
       return;

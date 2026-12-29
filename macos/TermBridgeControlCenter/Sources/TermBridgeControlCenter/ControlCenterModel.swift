@@ -37,6 +37,11 @@ final class ControlCenterModel: ObservableObject, @preconcurrency TermbridgeClie
     }
 
     @Published private(set) var agents: [AgentRecord] = []
+    @Published private(set) var projects: [ProjectRecord] = []
+    @Published private(set) var availableProjectDirectories: [String] = []
+    @Published private(set) var availableProjectWorkspaces: [String] = []
+    @Published var projectMutationError: String?
+    @Published private(set) var quotaState = MacQuotaState()
     @Published private(set) var generatedAt: Date?
     @Published private(set) var state: LoadState = .loading
     @Published private(set) var phoneHubStatus = "Checking Phone / Watch Hub"
@@ -97,10 +102,13 @@ final class ControlCenterModel: ObservableObject, @preconcurrency TermbridgeClie
     private var lastPhoneProbeAt = Date.distantPast
     private lazy var localHostIDCache: String? = try? TerminalLaunch.localHostId()
     private let contextURL: URL
+    private let localProjectStore: MacLocalProjectStore
+    private let localQuotaStore: MacQuotaStore
     private let loadLocalAgents: (@Sendable () throws -> [AgentRecord])?
     private let contextSnapshotCache = ContextSnapshotCache()
     private var localRefresh: Task<Void, Never>?
     private var liveLocalAgents: [AgentRecord] = []
+    private var liveLocalProjects: [ProjectRecord] = []
     private var localSearchContents: [String: String] = [:]
     private var localHerdrSearchContents: [String: String] = [:]
     private var remoteSearchContents: [UUID: [String: String]] = [:]
@@ -127,6 +135,8 @@ final class ControlCenterModel: ObservableObject, @preconcurrency TermbridgeClie
 
     init(contextURL: URL = ProcessInfo.processInfo.environment["TB_CONTEXT_STATE"].map { URL(fileURLWithPath: $0) }
         ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".termbridge/context.json"),
+         projectsURL: URL? = nil,
+         quotaStore: MacQuotaStore? = nil,
          profiles initialProfiles: [ConnectionSettings]? = nil, startServices: Bool = true,
          connectionStore: MacConnectionStore = MacConnectionStore(), cliSettingsURL: URL? = nil, notifications: MacNotificationCoordinator? = nil,
          loadConnections: (@Sendable () throws -> [ConnectionSettings])? = nil,
@@ -135,6 +145,8 @@ final class ControlCenterModel: ObservableObject, @preconcurrency TermbridgeClie
         self.notifications = notifications ?? .shared
         self.peer = MacPeerService(file: startServices ? MacPeerService.defaultFile : nil)
         self.contextURL = contextURL
+        self.localProjectStore = projectsURL.map { MacLocalProjectStore(fileURL: $0) } ?? MacLocalProjectStore()
+        self.localQuotaStore = quotaStore ?? MacQuotaStore(recordHistory: startServices)
         self.localHostIDProvider = localHostIDProvider ?? { try? TerminalLaunch.localHostId() }
         if let loadLocalAgents { self.loadLocalAgents = loadLocalAgents }
         else if startServices { self.loadLocalAgents = { @Sendable in try HerdrTerminalIdentity.currentAgents() } }
@@ -495,7 +507,10 @@ final class ControlCenterModel: ObservableObject, @preconcurrency TermbridgeClie
         refreshNotificationMonitoring()
         if let loadLocalAgents { refreshLocalAgents(using: loadLocalAgents) }
         if let profile = activeProfile {
-            if let remote, remoteReady { remote.sendControl(["t": .string("session_list")]) }
+            if let remote, remoteReady {
+                remote.sendControl(["t": .string("session_list")])
+                remote.sendControl(["t": .string("projects_list")])
+            }
             else if remote == nil && Date() >= retryAt { connect(profile) }
             return
         }
@@ -505,10 +520,18 @@ final class ControlCenterModel: ObservableObject, @preconcurrency TermbridgeClie
             localSearchContents = loaded.searchContents
             let nextAgents = AgentRecord.prioritized(snapshot.records)
             agents = nextAgents
+            let nextProjects = localProjectStore.loadIfChanged(agents: nextAgents)
+            liveLocalProjects = nextProjects
+            projects = nextProjects
+            if servicesEnabled {
+                let nextQuota = localQuotaStore.refresh()
+                if quotaState != nextQuota { quotaState = nextQuota }
+            }
             generatedAt = Date(timeIntervalSince1970: snapshot.generatedAt / 1_000)
             state = .ready
         } catch {
             agents = []
+            projects = []
             localSearchContents = [:]
             generatedAt = nil
             state = .error("Host context is unavailable")
@@ -519,25 +542,46 @@ final class ControlCenterModel: ObservableObject, @preconcurrency TermbridgeClie
         }
     }
 
+    func refreshQuotaNow() {
+        let store = localQuotaStore
+        Task { [weak self] in
+            let next = await Task.detached(priority: .userInitiated) {
+                store.refresh(force: true)
+            }.value
+            guard let self else { return }
+            if self.quotaState != next { self.quotaState = next }
+        }
+    }
+
     private func refreshLocalAgents(using loader: @escaping @Sendable () throws -> [AgentRecord]) {
         guard localRefresh == nil else { return }
         let contextURL = contextURL
         let cache = contextSnapshotCache
+        let projectStore = localProjectStore
+        let quotaStore = localQuotaStore
+        let shouldPollQuota = servicesEnabled
         localRefresh = Task { [weak self] in
             guard !Task.isCancelled else { return }
-            let (result, loaded) = await Task.detached(priority: .utility) { () -> (Result<[AgentRecord], Error>, ContextSnapshotCache.Loaded?) in
-                // Keep both Herdr snapshot & multi-MB context.json parsing off @MainActor.
-                (Result { try loader() }, cache.loadIfChanged(from: contextURL))
+            let (result, loaded, nextQuota) = await Task.detached(priority: .utility) { () -> (Result<[AgentRecord], Error>, ContextSnapshotCache.Loaded?, MacQuotaState?) in
+                // Keep Herdr snapshot, multi-MB context.json parsing, and quota tail reads off @MainActor.
+                let q = shouldPollQuota ? quotaStore.refresh() : nil
+                return (Result { try loader() }, cache.loadIfChanged(from: contextURL), q)
             }.value
             guard !Task.isCancelled, let self else { return }
             self.localRefresh = nil
+            if let nextQuota, self.quotaState != nextQuota {
+                self.quotaState = nextQuota
+            }
             let snapshot = loaded?.snapshot
             // Only recent Host-owned PTYs may supplement the live Herdr list.
             // Cached Herdr rows can never make a missing pane selectable, but fresh Host
             // context metadata (preview, cwd, statusChangedAt, OSC progress/title) enriches
             // panes confirmed present in the live Herdr snapshot.
+            // Host refreshes context.json on every status change and at least every 60s
+            // heartbeat while alive; allow 180s headroom so steady-state working panes
+            // never lose previews or protocol-promoted statuses between heartbeats.
             let age = snapshot.map { Date().timeIntervalSince1970 - $0.generatedAt / 1000 } ?? .infinity
-            let isFreshContext = age >= -5 && age <= 30
+            let isFreshContext = age >= -5 && age <= 180
             if let loaded {
                 self.localSearchContents = loaded.searchContents
             }
@@ -552,8 +596,11 @@ final class ControlCenterModel: ObservableObject, @preconcurrency TermbridgeClie
                     cachedHerdrByID[record.sessionId].map { record.enriched(with: $0) } ?? record
                 }
                 self.liveLocalAgents = AgentRecord.prioritized(enrichedLive + ptys)
+                let nextLocalProjects = projectStore.loadIfChanged(agents: self.liveLocalAgents)
+                self.liveLocalProjects = nextLocalProjects
                 if self.activeProfileID == nil {
                     self.agents = self.liveLocalAgents
+                    if self.projects != nextLocalProjects { self.projects = nextLocalProjects }
                     self.generatedAt = Date(); self.state = .ready
                 }
                 self.fleetEvents.ingestSnapshot(
@@ -568,8 +615,11 @@ final class ControlCenterModel: ObservableObject, @preconcurrency TermbridgeClie
                 if self.servicesEnabled && self.notificationsEnabled { self.publishTransitions(self.liveLocalAgents, profile: nil) }
             case .failure(let error):
                 self.liveLocalAgents = AgentRecord.prioritized(ptys)
+                let nextLocalProjects = projectStore.loadIfChanged(agents: self.liveLocalAgents)
+                self.liveLocalProjects = nextLocalProjects
                 if self.activeProfileID == nil {
                     self.agents = self.liveLocalAgents
+                    if self.projects != nextLocalProjects { self.projects = nextLocalProjects }
                     if !self.liveLocalAgents.isEmpty {
                         self.generatedAt = Date(); self.state = .ready
                     } else {
@@ -634,7 +684,7 @@ final class ControlCenterModel: ObservableObject, @preconcurrency TermbridgeClie
         } catch { showNotificationError("无法读取当前 Host 的连接信息，请先选择已配置的 Host，或在设置中开启本机服务。") }
     }
 
-    func prepareNewSession() {
+    func prepareNewSession(initialDirectory: String? = nil) {
         guard sessionCreator?.phase != .creating else { return }
         sessionCreator?.cancel(); sessionCreator = nil; sessionCreationError = nil
         do {
@@ -648,6 +698,9 @@ final class ControlCenterModel: ObservableObject, @preconcurrency TermbridgeClie
                 destination = local
             }
             let creator = MacSessionCreation(profile: destination, sourceName: sourceName)
+            if let dir = initialDirectory?.trimmingCharacters(in: .whitespacesAndNewlines), !dir.isEmpty {
+                creator.directory = dir
+            }
             // Capture the destination now; changing tabs cannot redirect the result.
             creator.onCreated = { [weak self, weak creator] record in
                 guard let self, let session = creator?.takeCreatedSession() else { return }
@@ -817,6 +870,10 @@ final class ControlCenterModel: ObservableObject, @preconcurrency TermbridgeClie
         activeProfileID = id
         if servicesEnabled { UserDefaults.standard.set(id?.uuidString ?? "local", forKey: "activeMacConnection") }
         agents = []; generatedAt = nil; state = .loading
+        projects = id == nil ? liveLocalProjects : []
+        availableProjectDirectories = []
+        availableProjectWorkspaces = []
+        projectMutationError = nil
         phoneHubOnline = false; phoneHubStatus = id == nil ? "Checking Phone / Watch Hub" : "正在连接"
         retryAt = .distantPast; remoteConsecutiveFailures = 0; lastPhoneProbeAt = .distantPast
         refresh()
@@ -991,6 +1048,10 @@ final class ControlCenterModel: ObservableObject, @preconcurrency TermbridgeClie
         guard client === remote else { return }
         remoteReady = true
         client.sendControl(["t": .string("session_list")])
+        client.sendControl([
+            "t": .string("projects_list"),
+            "includeSuggestions": .bool(true),
+        ])
     }
 
     func client(_ client: TermbridgeClient, changedState value: ConnectionState) {
@@ -1083,6 +1144,25 @@ final class ControlCenterModel: ObservableObject, @preconcurrency TermbridgeClie
             } else {
                 phoneHubStatus = "已连接 · \(sourceName)"
             }
+        case "projects_list_result":
+            let nextProjects = message.projects()
+            let assignment = ProjectRecord.assignAgents(projects: nextProjects, agents: agents)
+            projects = ProjectRecord.sortedForDisplay(nextProjects, assigned: assignment.byProjectID)
+            if case .array(let dirs) = message.fields["availableDirectories"] {
+                availableProjectDirectories = dirs.compactMap(\.stringValue)
+            }
+            if case .array(let wss) = message.fields["availableWorkspaces"] {
+                availableProjectWorkspaces = wss.compactMap(\.stringValue)
+            }
+        case "project_mutate_result":
+            if message.bool("ok") == false {
+                projectMutationError = message.string("error") ?? "保存分组失败。"
+            } else {
+                projectMutationError = nil
+                if let remote, remoteReady {
+                    remote.sendControl(["t": .string("projects_list"), "includeSuggestions": .bool(true)])
+                }
+            }
         case "session_search_corpus_result":
             guard let profileID = activeProfileID else { return }
             if let reqID = message.string("requestId"),
@@ -1127,6 +1207,164 @@ final class ControlCenterModel: ObservableObject, @preconcurrency TermbridgeClie
         }
     }
     func client(_ client: TermbridgeClient, receivedPTYOutput data: Data, sid: Int) {}
+
+    // MARK: - Projects (Desktop Grouping)
+
+    func loadProjectSuggestions() {
+        availableProjectWorkspaces = MacLocalProjectStore.discoverWorkspaces(from: agents)
+        if activeProfileID == nil {
+            let store = localProjectStore
+            Task.detached(priority: .utility) {
+                let dirs = store.discoverDirectories()
+                await MainActor.run { [weak self] in
+                    guard let self, self.activeProfileID == nil else { return }
+                    self.availableProjectDirectories = dirs
+                }
+            }
+        } else if let remote, remoteReady {
+            remote.sendControl([
+                "t": .string("projects_list"),
+                "includeSuggestions": .bool(true),
+            ])
+        }
+    }
+
+    @discardableResult
+    func saveProject(_ draft: MacProjectDraft) -> String? {
+        projectMutationError = nil
+        let trimmedName = draft.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedName.isEmpty else { return "分组名称不能为空。" }
+
+        if activeProfileID == nil {
+            do {
+                _ = try localProjectStore.upsert(draft, agents: agents)
+                let refreshed = localProjectStore.loadIfChanged(agents: agents)
+                liveLocalProjects = refreshed
+                projects = refreshed
+                return nil
+            } catch {
+                let msg = error.localizedDescription
+                projectMutationError = msg
+                return msg
+            }
+        }
+
+        guard let remote, remoteReady else {
+            return "当前远端 Host 未连接，无法保存分组。"
+        }
+        // Detach explicitly claimed sessions from sibling projects on remote Host so
+        // 3-tier exclusive ownership moves cleanly without stale duplicates.
+        let claimed = Set(draft.sessionIds)
+        if !claimed.isEmpty {
+            for sibling in projects where sibling.id != draft.id {
+                let overlap = sibling.sessionIds.filter { claimed.contains($0) }
+                if !overlap.isEmpty {
+                    remote.sendControl([
+                        "t": .string("project_upsert"),
+                        "requestId": .string("mac-proj-detach-\(UUID().uuidString)"),
+                        "id": .string(sibling.id),
+                        "name": .string(sibling.name),
+                        "removeSessionIds": .array(overlap.map { .string($0) }),
+                    ])
+                }
+            }
+        }
+        var payload: [String: MessagePackValue] = [
+            "t": .string("project_upsert"),
+            "requestId": .string("mac-proj-\(UUID().uuidString)"),
+            "name": .string(trimmedName),
+            "icon": .string(draft.icon),
+            "color": .string(draft.color),
+            "pinned": .bool(draft.pinned),
+            "cwd": .string(draft.cwd.trimmingCharacters(in: .whitespacesAndNewlines)),
+            "workspace": .string(draft.workspace.trimmingCharacters(in: .whitespacesAndNewlines)),
+            "sessionIds": .array(draft.sessionIds.map { .string($0) }),
+            "notes": .string(draft.notes.trimmingCharacters(in: .whitespacesAndNewlines)),
+        ]
+        if let id = draft.id, !id.isEmpty {
+            payload["id"] = .string(id)
+        }
+        guard remote.sendControl(payload) else {
+            return "发送保存请求失败，请检查网络连接。"
+        }
+        return nil
+    }
+
+    func moveSession(_ sessionID: String, toProjectID targetProjectID: String?) {
+        projectMutationError = nil
+        if activeProfileID == nil {
+            do {
+                let refreshed = try localProjectStore.moveSession(sessionID, toProjectID: targetProjectID, agents: agents)
+                liveLocalProjects = refreshed
+                projects = refreshed
+            } catch {
+                projectMutationError = error.localizedDescription
+            }
+            return
+        }
+
+        guard let remote, remoteReady else { return }
+        for sibling in projects where sibling.id != targetProjectID && sibling.sessionIds.contains(sessionID) {
+            remote.sendControl([
+                "t": .string("project_upsert"),
+                "requestId": .string("mac-proj-rm-\(UUID().uuidString)"),
+                "id": .string(sibling.id),
+                "name": .string(sibling.name),
+                "removeSessionIds": .array([.string(sessionID)]),
+            ])
+        }
+        if let targetProjectID, let target = projects.first(where: { $0.id == targetProjectID }) {
+            remote.sendControl([
+                "t": .string("project_upsert"),
+                "requestId": .string("mac-proj-add-\(UUID().uuidString)"),
+                "id": .string(target.id),
+                "name": .string(target.name),
+                "addSessionIds": .array([.string(sessionID)]),
+            ])
+        }
+    }
+
+    func toggleProjectPinned(_ project: ProjectRecord) {
+        projectMutationError = nil
+        if activeProfileID == nil {
+            do {
+                let refreshed = try localProjectStore.togglePinned(id: project.id, agents: agents)
+                liveLocalProjects = refreshed
+                projects = refreshed
+            } catch {
+                projectMutationError = error.localizedDescription
+            }
+            return
+        }
+        guard let remote, remoteReady else { return }
+        remote.sendControl([
+            "t": .string("project_upsert"),
+            "requestId": .string("mac-proj-pin-\(UUID().uuidString)"),
+            "id": .string(project.id),
+            "name": .string(project.name),
+            "pinned": .bool(!project.pinned),
+        ])
+    }
+
+    func deleteProject(id: String) {
+        projectMutationError = nil
+        if activeProfileID == nil {
+            do {
+                let refreshed = try localProjectStore.delete(id: id, agents: agents)
+                liveLocalProjects = refreshed
+                projects = refreshed
+            } catch {
+                projectMutationError = error.localizedDescription
+            }
+            return
+        }
+        guard let remote, remoteReady else { return }
+        remote.sendControl([
+            "t": .string("project_delete"),
+            "requestId": .string("mac-proj-del-\(UUID().uuidString)"),
+            "id": .string(id),
+        ])
+    }
 
     func disconnectTerminals() {
         localRefresh?.cancel(); localRefresh = nil

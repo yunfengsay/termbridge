@@ -255,6 +255,15 @@ describe('AgentContextIndex', () => {
       const after = statSync(path);
       assert.equal(after.ino, before.ino, 'volatile spinner ticks must not trigger atomic temp-file rewrite');
       assert.equal(after.mtimeMs, before.mtimeMs);
+
+      // Once the heartbeat interval elapses, a quiet rewrite refreshes generatedAt for local freshness checks.
+      index.observe([{
+        sessionId: 'herdr:w1:p1', source: 'herdr', workspace: 'termbridge', command: 'codex',
+        agent: 'codex', status: 'working', revision: 121, preview: 'Working (65s • esc to interrupt)',
+        context: 'output 121',
+      }], 65_000);
+      const persisted = JSON.parse(readFileSync(path, 'utf8')) as { generatedAt: number };
+      assert.equal(persisted.generatedAt, 65_000);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

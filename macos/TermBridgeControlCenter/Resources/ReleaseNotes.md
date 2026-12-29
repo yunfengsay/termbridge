@@ -1,3 +1,19 @@
+## TermBridge 0.3.74
+
+- **macOS 桌面端全面支持项目分组（菜单栏列表 + 分栏导航侧栏）**：
+  - 新增 `MacProjectStore` 与就地锚定分组编辑器，本机直读/编辑 `~/.termbridge/projects.json`，远端 Host 通过 `projects_list` / `project_upsert` / `project_delete` 协议实时同步，遵循 `sessionIds > workspace > 最长 cwd` 三级独占归组规则。
+  - 菜单栏列表与导航侧栏均支持项目分组折叠/展开、分组与平铺视图切换、新建/编辑/置顶分组及右键「移动到分组」。
+- **新增 Gemini（`agy`）与 Codex 实时剩余额度与本地用量记录**：
+  - 后台增量读取本机 `~/.termbridge/agy-quota.json`（Gemini 5h / 周剩余额度与重置倒计时）与 `~/.codex/sessions/.../rollout-*.jsonl` 尾部 `token_count` / `rate_limits`（Codex 5h / 周剩余额度、近 7 天输出/总计 Token 与缓存命中率），并按去重规则自动落盘记录至 `~/.termbridge/quota-history.jsonl`（`0600` 权限，不含任何密钥）。
+  - 菜单栏列表底部与导航侧栏底部新增单行自适应等宽数字额度条，点击就地弹出进度条、重置倒计时与历史变化记录。
+- **协议级 `agy` 运行态精准感知（Hooks 协议优先）**：
+  - 内置 Host 新增 `AgyHookStateStore` 并自动安装 `~/.termbridge/hooks/agy-lifecycle.py` 生命周期 Hook，精准感知 `agy` 会话（含多子 Agent Swarm）的真实 `working` / `blocked(question)` / `idle` 状态，配合 `context.json` 60 秒心跳与桌面端高优状态提升，不再仅靠屏幕文本猜测。
+- **修复 Codex 图形对话打开空白并新增右下角对话⇄终端快速切换**：
+  - Host `CodexSessionIndex` 支持将 Codex 终端 OSC 截断标题（`...`）与 `session_index.jsonl`（`…`）做 `>=12` 字符无歧义前缀 + `cwd` 双重校验匹配，解决长标题 Codex 会话无法绑定 rollout 记录而显示「这个会话还没有内容」的问题。
+  - 图形对话右下角新增 `改动` 与 `终端`（`⇧⌘T`）胶囊按钮（空记录时同步提供「在终端中查看」），终端底栏右下角对称新增 `对话`（`⇧⌘D`）胶囊按钮。
+- **消除分栏导航右侧详情切换抖动与闪烁**：
+  - `agy` 等非 Codex/Claude 会话直接进入终端视图，避免先闪白屏对话页等待拒绝后再回跳；`<180ms` 本机快速切换与接入阶段抑制空白占位页与等待遮罩闪烁，并修复 `attachmentArea` Auto Layout 高度冲突警告。
+
 ## TermBridge 0.3.73
 
 - **同局域网自动直连优先（macOS / iOS / Host）**：

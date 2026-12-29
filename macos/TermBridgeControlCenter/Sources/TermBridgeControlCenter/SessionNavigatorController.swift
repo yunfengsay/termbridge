@@ -20,6 +20,12 @@ final class SessionNavigatorState: ObservableObject {
     }
 
     @Published fileprivate(set) var groups: [SessionDirectory.Group] = []
+    @Published fileprivate(set) var projects: [ProjectRecord] = []
+    @Published fileprivate(set) var agents: [AgentRecord] = []
+    @Published fileprivate(set) var ownerBySessionID: [String: String] = [:]
+    @Published fileprivate(set) var availableDirectories: [String] = []
+    @Published fileprivate(set) var availableWorkspaces: [String] = []
+    @Published fileprivate(set) var quotaState = MacQuotaState()
     @Published fileprivate(set) var hosts: [Host] = []
     @Published fileprivate(set) var activeHostID = "local"
     @Published fileprivate(set) var listState: ControlCenterModel.LoadState = .loading
@@ -32,10 +38,17 @@ final class SessionNavigatorState: ObservableObject {
     var choose: (SessionDirectory.Row) -> Void = { _ in }
     var chooseHost: (String) -> Void = { _ in }
     var refresh: () -> Void = {}
-    var prepareNewSession: () -> Void = {}
+    var prepareNewSession: (String?) -> Void = { _ in }
     var openQuickSearch: () -> Void = {}
     var clearHostIDAndRediscover: () -> Void = {}
+    var loadProjectSuggestions: () -> Void = {}
+    var saveProject: (MacProjectDraft) -> String? = { _ in nil }
+    var moveSessionToProject: (String, String?) -> Void = { _, _ in }
+    var toggleProjectPinned: (ProjectRecord) -> Void = { _ in }
+    var deleteProject: (String) -> Void = { _ in }
+    var refreshQuota: () -> Void = {}
 
+    var isLocalHost: Bool { activeHostID == "local" }
     var rows: [SessionDirectory.Row] { groups.flatMap(\.rows) }
     func row(_ id: String) -> SessionDirectory.Row? { rows.first { $0.id == id } }
 }
@@ -58,6 +71,7 @@ final class SessionNavigatorController: NSWindowController, NSWindowDelegate, NS
     private(set) var liveSessions: [TerminalSessionController] = []
     private(set) var visibleSession: TerminalSessionController?
     private var target: Target?
+    private var openingPlaceholderTask: Task<Void, Never>?
     private var activeProfileID: UUID?
     /// A click opens a session to type in; arrow keys keep moving through the list.
     private var focusIntent = true
@@ -152,15 +166,35 @@ final class SessionNavigatorController: NSWindowController, NSWindowDelegate, NS
             model?.selectProfile(host.profileID)
         }
         state.refresh = { [weak model] in model?.refresh() }
-        state.prepareNewSession = { [weak model] in model?.prepareNewSession() }
+        state.prepareNewSession = { [weak model] cwd in model?.prepareNewSession(initialDirectory: cwd) }
         state.openQuickSearch = { [weak model] in model?.toggleQuickSearch() }
         state.clearHostIDAndRediscover = { [weak model] in _ = try? model?.clearActiveHostIDAndRediscover() }
+        state.loadProjectSuggestions = { [weak model] in model?.loadProjectSuggestions() }
+        state.saveProject = { [weak model] draft in model?.saveProject(draft) }
+        state.moveSessionToProject = { [weak model] sid, pid in model?.moveSession(sid, toProjectID: pid) }
+        state.toggleProjectPinned = { [weak model] project in model?.toggleProjectPinned(project) }
+        state.deleteProject = { [weak model] id in model?.deleteProject(id: id) }
+        state.refreshQuota = { [weak model] in model?.refreshQuotaNow() }
+        model.$quotaState.sink { [weak self] quota in
+            if self?.state.quotaState != quota { self?.state.quotaState = quota }
+        }.store(in: &observations)
         // `@Published` delivers the new value before the property changes, so
         // each sink uses the value it is given rather than reading the model.
         // The list refreshes every few seconds; unchanged values publish nothing.
-        model.$agents.sink { [weak self] agents in
-            let groups = SessionDirectory.groups(agents)
-            if self?.state.groups != groups { self?.state.groups = groups }
+        Publishers.CombineLatest(model.$agents, model.$projects).sink { [weak self] agents, projects in
+            guard let self else { return }
+            let groups = SessionDirectory.groups(agents, projects: projects)
+            if self.state.groups != groups { self.state.groups = groups }
+            if self.state.projects != projects { self.state.projects = projects }
+            if self.state.agents != agents { self.state.agents = agents }
+            let owners = ProjectRecord.assignAgents(projects: projects, agents: agents).ownerBySessionID
+            if self.state.ownerBySessionID != owners { self.state.ownerBySessionID = owners }
+        }.store(in: &observations)
+        model.$availableProjectDirectories.sink { [weak self] dirs in
+            if self?.state.availableDirectories != dirs { self?.state.availableDirectories = dirs }
+        }.store(in: &observations)
+        model.$availableProjectWorkspaces.sink { [weak self] wss in
+            if self?.state.availableWorkspaces != wss { self?.state.availableWorkspaces = wss }
         }.store(in: &observations)
         model.$profiles.sink { [weak self] profiles in
             let hosts = [SessionNavigatorState.Host(id: "local", profileID: nil, title: "本机")] + profiles.map {
@@ -171,6 +205,7 @@ final class SessionNavigatorController: NSWindowController, NSWindowDelegate, NS
         model.$activeProfileID.sink { [weak self] id in
             guard let self else { return }
             if self.activeProfileID != id {
+                self.openingPlaceholderTask?.cancel(); self.openingPlaceholderTask = nil
                 self.detail.show(nil)
                 self.visibleSession = nil
                 self.target = nil
@@ -190,6 +225,9 @@ final class SessionNavigatorController: NSWindowController, NSWindowDelegate, NS
     }
 
     func present() {
+        if window?.isVisible == true && window?.isKeyWindow == true && NSApp.isActive {
+            return
+        }
         showWindow(nil)
         NSApp.activate(ignoringOtherApps: true)
         window?.makeKeyAndOrderFront(nil)
@@ -205,6 +243,7 @@ final class SessionNavigatorController: NSWindowController, NSWindowDelegate, NS
             remove(session)
             return false
         }
+        openingPlaceholderTask?.cancel(); openingPlaceholderTask = nil
         target = Target(session.agent, key: key, profileID: session.connection?.id, focus: focusIntent)
         syncSelection()
         session.openFromNotification(route)
@@ -214,13 +253,29 @@ final class SessionNavigatorController: NSWindowController, NSWindowDelegate, NS
     }
 
     /// Selects a session that is still being prepared; `insert` shows it. The
-    /// session on screen until now stays connected, just out of sight.
+    /// session on screen until now stays connected, and remains calmly visible
+    /// during fast (<180ms) local session preparation so switching rows never
+    /// flashes a blank placeholder frame.
     func expect(key: String, profileID: UUID?, agent: AgentRecord) {
+        openingPlaceholderTask?.cancel(); openingPlaceholderTask = nil
         let next = Target(agent, key: key, profileID: profileID, focus: focusIntent)
         target = next
         syncSelection()
-        if visibleSession != nil { detail.show(nil); visibleSession = nil }
-        state.placeholder = .opening(next.title)
+        if visibleSession == nil {
+            state.placeholder = .opening(next.title)
+        } else {
+            let expectedKey = next.key
+            let expectedTitle = next.title
+            openingPlaceholderTask = Task { [weak self] in
+                do { try await Task.sleep(nanoseconds: 180_000_000) } catch { return }
+                guard let self, !Task.isCancelled, self.target?.key == expectedKey else { return }
+                if self.visibleSession != nil {
+                    self.detail.show(nil)
+                    self.visibleSession = nil
+                }
+                self.state.placeholder = .opening(expectedTitle)
+            }
+        }
         updateTitle()
         present()
     }
@@ -230,6 +285,7 @@ final class SessionNavigatorController: NSWindowController, NSWindowDelegate, NS
     func insert(_ session: TerminalSessionController) {
         let key = Self.key(session)
         guard target?.key == key else { session.close(); return }
+        openingPlaceholderTask?.cancel(); openingPlaceholderTask = nil
         for stale in liveSessions where Self.key(stale) == key && stale !== session { remove(stale) }
         adoptClosures(session)
         display(session)
@@ -237,12 +293,15 @@ final class SessionNavigatorController: NSWindowController, NSWindowDelegate, NS
 
     func fail(key: String, message: String) {
         guard target?.key == key else { return }
+        openingPlaceholderTask?.cancel(); openingPlaceholderTask = nil
+        if visibleSession != nil { detail.show(nil); visibleSession = nil }
         state.placeholder = .failed(message)
     }
 
     /// Takes over sessions from standalone windows, listed back to front, so the
     /// front-most one is left on screen. Past the live limit the oldest close.
     func adopt(_ sessions: [TerminalSessionController]) {
+        openingPlaceholderTask?.cancel(); openingPlaceholderTask = nil
         var front: TerminalSessionController?
         for session in sessions {
             if liveSessions.contains(where: { Self.key($0) == Self.key(session) }) { session.close(); continue }
@@ -259,6 +318,7 @@ final class SessionNavigatorController: NSWindowController, NSWindowDelegate, NS
     /// Hands the session on screen to a standalone window and closes the rest,
     /// together with this window.
     func releaseVisible() -> TerminalSessionController? {
+        openingPlaceholderTask?.cancel(); openingPlaceholderTask = nil
         let kept = visibleSession
         if let kept {
             detail.show(nil)
@@ -379,6 +439,7 @@ final class SessionNavigatorController: NSWindowController, NSWindowDelegate, NS
     }
 
     private func closeAll() {
+        openingPlaceholderTask?.cancel(); openingPlaceholderTask = nil
         detail.show(nil)
         liveSessions.forEach { $0.close() }
         liveSessions = []
@@ -448,11 +509,18 @@ final class SessionNavigatorDetailController: NSViewController {
     override func loadView() { view = NSView() }
 
     func show(_ next: TerminalSessionController?) {
+        if session === next {
+            placeholder?.isHidden = next != nil
+            return
+        }
         // A session handed on to a standalone window is no longer ours to remove.
         if let current = session, current.view.superview === view { current.view.removeFromSuperview() }
         session = next
         placeholder?.isHidden = next != nil
         guard let next else { return }
+        if view.bounds.width > 64 && view.bounds.height > 64 {
+            next.view.frame = view.bounds
+        }
         next.view.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(next.view)
         pin(next.view)
@@ -474,12 +542,20 @@ struct SessionNavigatorSidebar: View {
     @ObservedObject var state: SessionNavigatorState
     @Environment(\.openWindow) private var openWindow
     @State private var activeOnly = false
+    @State private var showNewProjectPopover = false
+    @State private var newProjectDraft = MacProjectDraft()
 
     private var displayedGroups: [SessionDirectory.Group] {
         guard activeOnly else { return state.groups }
         return state.groups.compactMap { group in
             let rows = group.rows.filter { $0.agent.needsAttention || $0.agent.isWorking }
-            return rows.isEmpty ? nil : SessionDirectory.Group(id: group.id, title: group.title, rows: rows)
+            return rows.isEmpty ? nil : SessionDirectory.Group(
+                id: group.id,
+                title: group.title,
+                rows: rows,
+                project: group.project,
+                isUnassignedProjectGroup: group.isUnassignedProjectGroup
+            )
         }
     }
 
@@ -504,26 +580,81 @@ struct SessionNavigatorSidebar: View {
                 ForEach(displayedGroups) { group in
                     Section {
                         ForEach(group.rows) { row in
-                            SessionNavigatorRow(row: row).tag(row.id)
+                            SessionNavigatorRow(
+                                row: row,
+                                state: state,
+                                onCreateProjectForSession: { agent in
+                                    state.loadProjectSuggestions()
+                                    newProjectDraft = MacProjectDraft(
+                                        name: agent.workspace ?? agent.displayName,
+                                        cwd: agent.compactPath ?? "",
+                                        workspace: agent.workspace ?? "",
+                                        sessionIds: [agent.sessionId]
+                                    )
+                                    showNewProjectPopover = true
+                                }
+                            ).tag(row.id)
                         }
                     } header: {
-                        SessionNavigatorGroupHeader(group: group)
+                        SessionNavigatorGroupHeader(
+                            group: group,
+                            state: state,
+                            onNewSessionInProject: { cwd in
+                                state.prepareNewSession(cwd)
+                                openWindow(id: "new-session")
+                                NSApp.activate(ignoringOtherApps: true)
+                            }
+                        )
                     }
                 }
             }
             .listStyle(.sidebar)
             .overlay { listOverlay }
-            HStack(spacing: 10) {
+            if state.isLocalHost && state.quotaState.hasAnyData {
+                Rectangle()
+                    .fill(Color.primary.opacity(0.06))
+                    .frame(height: 0.5)
+                MacQuotaStripView(
+                    state: state.quotaState,
+                    onRefresh: state.refreshQuota,
+                    horizontalPadding: 12
+                )
+            }
+            HStack(spacing: 8) {
                 Button {
-                    state.prepareNewSession()
+                    state.prepareNewSession(nil)
                     openWindow(id: "new-session")
                     NSApp.activate(ignoringOtherApps: true)
                 } label: {
                     Label("新建对话", systemImage: "plus")
+                        .font(.system(size: 12.5, weight: .medium))
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
                 }
                 .buttonStyle(.borderless)
                 .help("在当前 Host 新建 Agent 会话（⌘N）")
-                Spacer()
+                Spacer(minLength: 4)
+                Button {
+                    state.loadProjectSuggestions()
+                    newProjectDraft = MacProjectDraft()
+                    showNewProjectPopover = true
+                } label: {
+                    Image(systemName: "folder.badge.plus")
+                }
+                .buttonStyle(.borderless)
+                .help("新建分组")
+                .accessibilityLabel("新建分组")
+                .popover(isPresented: $showNewProjectPopover, arrowEdge: .top) {
+                    MacProjectEditorPopover(
+                        draft: newProjectDraft,
+                        isLocalHost: state.isLocalHost,
+                        availableAgents: state.agents,
+                        availableDirectories: state.availableDirectories,
+                        availableWorkspaces: state.availableWorkspaces,
+                        onSave: { state.saveProject($0) },
+                        onDismiss: { showNewProjectPopover = false }
+                    )
+                }
                 Button(action: state.openQuickSearch) {
                     Image(systemName: "magnifyingglass")
                 }
@@ -531,18 +662,19 @@ struct SessionNavigatorSidebar: View {
                 .help("快捷搜索对话（⇧⌘P）")
                 .accessibilityLabel("快捷搜索对话")
                 Button { activeOnly.toggle() } label: {
-                    ZStack(alignment: .topTrailing) {
-                        Image(systemName: activeOnly ? "eye.fill" : "eye")
-                            .foregroundStyle(activeOnly ? Color.accentColor : Color.primary)
-                        if !activeOnly && activeCount > 0 {
-                            Circle()
-                                .fill(attentionCount > 0 ? Color.red : Color.blue)
-                                .frame(width: 5, height: 5)
-                                .offset(x: 2, y: -2)
-                        }
-                    }
+                    Image(systemName: activeOnly ? "eye.fill" : "eye")
                 }
                 .buttonStyle(.borderless)
+                .tint(activeOnly ? .accentColor : nil)
+                .overlay(alignment: .topTrailing) {
+                    if !activeOnly && activeCount > 0 {
+                        Circle()
+                            .fill(attentionCount > 0 ? Color.red : Color.blue)
+                            .frame(width: 5, height: 5)
+                            .offset(x: 1, y: -1)
+                            .allowsHitTesting(false)
+                    }
+                }
                 .help(activeOnly ? "显示全部会话" : "仅看工作中或待处理会话")
                 .accessibilityLabel(activeOnly ? "显示全部会话" : "仅看活跃会话")
                 MacTerminalThemeMenuButton()
@@ -551,7 +683,7 @@ struct SessionNavigatorSidebar: View {
                     .help("刷新会话列表")
                     .accessibilityLabel("刷新会话列表")
             }
-            .padding(.horizontal, 14).padding(.vertical, 9)
+            .padding(.horizontal, 12).padding(.vertical, 9)
         }
     }
 
@@ -588,10 +720,30 @@ struct SessionNavigatorSidebar: View {
 
 private struct SessionNavigatorGroupHeader: View {
     let group: SessionDirectory.Group
+    let state: SessionNavigatorState
+    let onNewSessionInProject: (String?) -> Void
+    @State private var showEditPopover = false
+    @Environment(\.colorScheme) private var colorScheme
+
+    private var iconName: String {
+        if let project = group.project {
+            return ProjectRecord.sfSymbolName(for: project.icon)
+        }
+        if group.isUnassignedProjectGroup { return "tray" }
+        return group.id.isEmpty ? "terminal" : "folder"
+    }
+
+    private var iconTint: Color {
+        if let project = group.project {
+            return MacProjectAccentPalette.color(for: project.color, scheme: colorScheme)
+        }
+        return .secondary
+    }
 
     var body: some View {
         HStack(spacing: 5) {
-            Image(systemName: group.id.isEmpty ? "terminal" : "folder")
+            Image(systemName: iconName)
+                .foregroundStyle(iconTint)
             Text(group.title).lineLimit(1).truncationMode(.middle)
             Spacer(minLength: 4)
             if group.attention > 0 {
@@ -605,12 +757,47 @@ private struct SessionNavigatorGroupHeader: View {
                 Circle().fill(Color.blue).frame(width: 6, height: 6).help("\(group.working) 个会话工作中")
             }
         }
+        .padding(.trailing, 8)
         .help(group.title)
+        .contextMenu {
+            if let project = group.project {
+                Button("编辑分组…") {
+                    state.loadProjectSuggestions()
+                    showEditPopover = true
+                }
+                Button(project.pinned ? "取消置顶" : "置顶分组") {
+                    state.toggleProjectPinned(project)
+                }
+                Button("在此分组新建对话") {
+                    onNewSessionInProject(project.cwd)
+                }
+                Divider()
+                Button("删除分组", role: .destructive) {
+                    state.deleteProject(project.id)
+                }
+            }
+        }
+        .popover(isPresented: $showEditPopover, arrowEdge: .trailing) {
+            if let project = group.project {
+                MacProjectEditorPopover(
+                    draft: MacProjectDraft(project: project),
+                    isLocalHost: state.isLocalHost,
+                    availableAgents: state.agents,
+                    availableDirectories: state.availableDirectories,
+                    availableWorkspaces: state.availableWorkspaces,
+                    onSave: { state.saveProject($0) },
+                    onDelete: { state.deleteProject($0) },
+                    onDismiss: { showEditPopover = false }
+                )
+            }
+        }
     }
 }
 
 private struct SessionNavigatorRow: View {
     let row: SessionDirectory.Row
+    let state: SessionNavigatorState
+    let onCreateProjectForSession: (AgentRecord) -> Void
     @Environment(\.controlActiveState) private var activeState
 
     var body: some View {
@@ -637,6 +824,31 @@ private struct SessionNavigatorRow: View {
         .padding(.vertical, 2)
         .help(row.secondaryLine)
         .accessibilityElement(children: .combine)
+        .contextMenu {
+            Menu("移动到分组") {
+                let currentOwner = state.ownerBySessionID[row.agent.sessionId]
+                ForEach(state.projects.filter { !$0.archived }) { project in
+                    Button {
+                        state.moveSessionToProject(row.agent.sessionId, project.id)
+                    } label: {
+                        HStack {
+                            Image(systemName: currentOwner == project.id ? "checkmark" : ProjectRecord.sfSymbolName(for: project.icon))
+                            Text(project.name)
+                        }
+                    }
+                }
+                if currentOwner != nil {
+                    Divider()
+                    Button("移出分组") {
+                        state.moveSessionToProject(row.agent.sessionId, nil)
+                    }
+                }
+                Divider()
+                Button("新建分组并加入…") {
+                    onCreateProjectForSession(row.agent)
+                }
+            }
+        }
     }
 
     private var statusColor: Color {

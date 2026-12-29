@@ -30,6 +30,45 @@ const GENERIC_TITLES = new Set(['codex', 'claude', 'agy', 'shell', 'zsh', 'bash'
 const HEADER_READ_BYTES = 64 * 1024;
 const CODEX_SCAN_DEPTH = 3;
 const CODEX_SCAN_DIRS = 8;
+const MIN_TRUNCATED_PREFIX_CODEPOINTS = 12;
+
+function stripTrailingEllipsis(value: string): { prefix: string; truncated: boolean } {
+  if (value.endsWith('...')) {
+    return { prefix: value.slice(0, -3), truncated: true };
+  }
+  if (value.endsWith('…')) {
+    return { prefix: value.slice(0, -1), truncated: true };
+  }
+  return { prefix: value, truncated: false };
+}
+
+function hasSufficientTruncatedPrefix(prefix: string): boolean {
+  let count = 0;
+  for (const _ of prefix.trim()) {
+    count += 1;
+    if (count >= MIN_TRUNCATED_PREFIX_CODEPOINTS) return true;
+  }
+  return false;
+}
+
+/**
+ * True when a pane's OSC terminal title candidate and a `session_index.jsonl`
+ * `thread_name` refer to the same prompt, accounting for Codex truncating OSC
+ * titles at ~45 codepoints + `...` while `session_index.jsonl` truncates at
+ * ~60 codepoints + `…`.
+ */
+export function codexThreadNamesMatch(paneCandidate: string, indexedName: string): boolean {
+  if (paneCandidate === indexedName) return true;
+  const pane = stripTrailingEllipsis(paneCandidate);
+  const indexed = stripTrailingEllipsis(indexedName);
+  if (pane.truncated && hasSufficientTruncatedPrefix(pane.prefix) && indexed.prefix.startsWith(pane.prefix)) {
+    return true;
+  }
+  if (indexed.truncated && hasSufficientTruncatedPrefix(indexed.prefix) && pane.prefix.startsWith(indexed.prefix)) {
+    return true;
+  }
+  return false;
+}
 
 interface CachedIndex {
   stamp: string;
@@ -119,13 +158,14 @@ export class CodexSessionIndex {
     const candidates = extractCodexThreadNameCandidates(terminalTitle);
     if (candidates.length === 0) return false;
     const recorded = await this.threadNameFor(sessionId);
-    return Boolean(recorded && !candidates.includes(recorded));
+    return Boolean(recorded && !candidates.some((candidate) => codexThreadNamesMatch(candidate, recorded)));
   }
 
   /**
    * Resolve a Codex pane to a session id strictly when `session_index.jsonl`
    * and the rollout file's own `session_meta` header yield a single unique,
-   * `cwd`-verified match for the pane's exact `thread_name`.
+   * `cwd`-verified match for the pane's `thread_name` (including OSC-truncated
+   * `...` titles with >=12 codepoints of unambiguous prefix).
    */
   async resolveUniqueByTitle(input: {
     terminalTitle?: string;
@@ -138,8 +178,19 @@ export class CodexSessionIndex {
     const targetCwd = input.cwd ? await normalizeDirPath(input.cwd) : undefined;
 
     for (const paneThreadName of titleCandidates) {
-      const candidates = (index.byName.get(paneThreadName) ?? [])
+      const exactCandidates = (index.byName.get(paneThreadName) ?? [])
         .filter((id) => !input.excludeIds?.has(id));
+      let candidates = exactCandidates;
+      if (candidates.length === 0) {
+        const prefixMatches: string[] = [];
+        for (const [id, recordedName] of index.byId) {
+          if (input.excludeIds?.has(id)) continue;
+          if (codexThreadNamesMatch(paneThreadName, recordedName)) {
+            prefixMatches.push(id);
+          }
+        }
+        candidates = prefixMatches;
+      }
       if (candidates.length === 0) continue;
 
       const verified: string[] = [];

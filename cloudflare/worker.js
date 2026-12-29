@@ -7034,7 +7034,19 @@ var ControlMessageSchema = z.discriminatedUnion("t", [
     uploadedAt: z.number().int().nonnegative().optional(),
     expiresAt: z.number().int().nonnegative().optional(),
     itmsUrl: z.string().max(2048).optional(),
-    installUrl: z.string().max(2048).optional()
+    installUrl: z.string().max(2048).optional(),
+    apps: z.array(z.object({
+      bundleId: z.string().min(1).max(128),
+      title: z.string().min(1).max(120),
+      version: z.string().min(1).max(32),
+      build: z.string().min(1).max(32),
+      size: z.number().int().nonnegative().optional(),
+      notes: z.string().max(500).optional(),
+      uploadedAt: z.number().int().nonnegative().optional(),
+      expiresAt: z.number().int().nonnegative().optional(),
+      itmsUrl: z.string().min(1).max(2048),
+      installUrl: z.string().max(2048).optional()
+    })).max(40).optional()
   }),
   // Semantic composer send. PTY input remains the transport for terminal
   // bytes; this bounded control event lets Global remember exactly which

@@ -13,6 +13,7 @@ import {
 } from './mobileTranscript.js';
 import { resolveLocalAgentTranscriptLinks, type TranscriptLink } from './agentTranscriptLinks.js';
 import { CodexSessionIndex } from './codexSessionIndex.js';
+import type { AgyHookLifecycleState, AgyHookStateStore, AgyHookStatusKind } from './agyHookState.js';
 
 // Protocol 22 (Herdr 0.9.3) was checked against `herdr api schema`: snapshot,
 // workspace.create, tab.create, tab.rename, pane.rename, pane.read,
@@ -145,6 +146,10 @@ export interface HerdrSession {
   completionSeq?: number;
   scrollMaxOffset?: number;
   liveWorking?: boolean;
+  hookStatus?: AgyHookLifecycleState;
+  hookStatusKind?: AgyHookStatusKind;
+  hookStatusTitle?: string;
+  hookStatusUpdatedAt?: number;
   lastScreenCheckAt?: number;
   lastInputAt?: number;
   viewers: HerdrViewer[];
@@ -385,9 +390,87 @@ export function herdrSessionId(paneId: string): string {
   return `herdr:${paneId}`;
 }
 
-/** Return live-corrected session status so Herdr quiet-pause flickers never show active panes as done. */
-export function effectiveHerdrStatus(session: Pick<HerdrSession, 'status' | 'liveWorking'>): string {
-  return session.status !== 'working' && session.liveWorking ? 'working' : session.status;
+const HERDR_BLOCKER_STATUSES = new Set(['blocked', 'waiting_approval', 'waiting', 'approval']);
+const HOOK_DONE_WINDOW_MS = 120_000;
+
+function isAgyAgentName(agent: string | undefined): boolean {
+  const normalized = agent?.trim().toLowerCase();
+  return normalized === 'agy' || normalized === 'antigravity' || normalized === 'antigravity-cli';
+}
+
+/**
+ * Attach live, PID-verified Agy lifecycle hook states onto Herdr sessions.
+ * Exact `conversationId` matching avoids subagent crosstalk on shared panes.
+ */
+export function applyAgyHookStates(
+  sessions: Iterable<HerdrSession>,
+  store: Pick<AgyHookStateStore, 'load' | 'resolve'>,
+): void {
+  const records = store.load();
+  for (const session of sessions) {
+    if (!isAgyAgentName(session.agent)) {
+      session.hookStatus = undefined;
+      session.hookStatusKind = undefined;
+      session.hookStatusTitle = undefined;
+      session.hookStatusUpdatedAt = undefined;
+      continue;
+    }
+    const match = store.resolve(
+      { conversationId: session.agentSessionId, paneId: session.paneId },
+      records,
+    );
+    if (match) {
+      session.hookStatus = match.state;
+      session.hookStatusKind = match.statusKind;
+      session.hookStatusTitle = match.statusTitle;
+      session.hookStatusUpdatedAt = match.updatedAt;
+    } else {
+      session.hookStatus = undefined;
+      session.hookStatusKind = undefined;
+      session.hookStatusTitle = undefined;
+      session.hookStatusUpdatedAt = undefined;
+    }
+  }
+}
+
+/**
+ * Return protocol-first session status for a Herdr pane:
+ *  1. Interactive blockers from Herdr (`blocked` / `waiting_approval`) always win.
+ *  2. Verified Agy lifecycle hook state (`working` / `blocked` / `error` / `done` / `idle`)
+ *     provides authoritative turn & background-task tracking when Herdr lacks OSC 7501.
+ *  3. Screen-level `liveWorking` protects against Herdr quiet-pause flickers.
+ */
+export function effectiveHerdrStatus(
+  session: Pick<HerdrSession, 'status' | 'liveWorking' | 'hookStatus' | 'hookStatusUpdatedAt'>,
+  now = Date.now(),
+): string {
+  const raw = (session.status || 'unknown').toLowerCase();
+  if (HERDR_BLOCKER_STATUSES.has(raw)) return session.status;
+
+  if (session.hookStatus) {
+    switch (session.hookStatus) {
+      case 'blocked':
+        return 'blocked';
+      case 'working':
+        return 'working';
+      case 'error':
+        return 'error';
+      case 'done': {
+        if (raw === 'working' || raw === 'done') return 'done';
+        if (
+          session.hookStatusUpdatedAt !== undefined
+          && now - session.hookStatusUpdatedAt <= HOOK_DONE_WINDOW_MS
+        ) {
+          return 'done';
+        }
+        return session.status;
+      }
+      case 'idle':
+        return raw === 'working' ? 'idle' : session.status;
+    }
+  }
+
+  return raw !== 'working' && session.liveWorking ? 'working' : session.status;
 }
 
 const CLAUDE_TOOL_LINE = /^(?:Update|Read|Write|Edit|Bash|Glob|Grep|Search|Task|TodoWrite|WebFetch|WebSearch|EnterPlanMode|ExitPlanMode|Used|Ran|Agent|Searched|Explored|Edited|Called|Waiting|Running|Thought|Checked|Listed|Killed)\b/i;
@@ -412,11 +495,11 @@ const ESC_CHROME_LINE = /^(?:esc to (?:cancel|interrupt)\b|.*[·•(]\s*esc to (
 export function detectPaneWorkingStatus(text: string): boolean {
   const lines = text.split(/\r?\n/).map(cleanPreviewLine).filter(Boolean);
   if (lines.length === 0) return false;
-  // Check the bottom 8 non-empty lines for unmistakable TUI cancel/working chrome
-  // (Codex renders `• Working (6m 30s • esc to interrupt)` 5-6 lines above bottom
-  // when Tip + prompt + model + warning rows sit beneath it).
-  const tail8 = lines.slice(-8);
-  if (tail8.some((line) => ESC_CHROME_LINE.test(line) || CODEX_WORKING_LINE.test(line))) {
+  // Check the bottom 10 non-empty lines for unmistakable TUI cancel/working chrome
+  // (Codex renders `• Working (6m 30s • esc to interrupt)` 5-6 lines above bottom,
+  // and Agy 1.6+ adds a statusLine + task bar below the composer).
+  const tail10 = lines.slice(-10);
+  if (tail10.some((line) => ESC_CHROME_LINE.test(line) || CODEX_WORKING_LINE.test(line))) {
     return true;
   }
   // Inspect only lines ABOVE the composer prompt (`>`, `›`, `❯`), so long-lived
@@ -436,7 +519,7 @@ export function detectPaneWorkingStatus(text: string): boolean {
       break;
     }
   }
-  const aboveComposer = lines.slice(Math.max(0, composerIndex - 20), composerIndex);
+  const aboveComposer = lines.slice(Math.max(0, composerIndex - 24), composerIndex);
   return aboveComposer.some((line) =>
     BRAILLE_SPINNER_LINE.test(line)
     || CODEX_WORKING_LINE.test(line)
@@ -1472,12 +1555,14 @@ export class HerdrBridge {
   }
 
   private activityFingerprint(session: HerdrSession): string {
-    return `${session.revision}:${session.stateChangeSeq ?? ''}:${session.completionSeq ?? ''}:${session.scrollMaxOffset ?? ''}:${session.status}`;
+    return `${session.revision}:${session.stateChangeSeq ?? ''}:${session.completionSeq ?? ''}:${session.scrollMaxOffset ?? ''}:${session.status}:${session.hookStatus ?? ''}`;
   }
 
   private shouldReuseCachedScreen(session: HerdrSession, cachedFingerprint: string | undefined, fingerprint: string): boolean {
     if (cachedFingerprint !== fingerprint) return false;
-    if (session.status === 'working' || session.liveWorking) return false;
+    if (session.status === 'working' || session.liveWorking || session.hookStatus === 'working' || session.hookStatus === 'blocked') {
+      return false;
+    }
     if (session.viewers.length > 0) return false;
     const now = Date.now();
     if (session.lastInputAt && now - session.lastInputAt < 15_000) return false;

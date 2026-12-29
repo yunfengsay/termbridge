@@ -47,12 +47,28 @@ enum SessionWindowMode: String, CaseIterable, Identifiable {
 /// never moves under the pointer; the status is shown on the row instead.
 enum SessionDirectory {
     struct Group: Identifiable, Equatable {
-        /// The workspace label, or "" for sessions without one.
+        /// The project ID, workspace label, or "" for unassigned / no-workspace sessions.
         let id: String
         let title: String
         let rows: [Row]
+        let project: ProjectRecord?
+        let isUnassignedProjectGroup: Bool
         var attention: Int { rows.filter { $0.agent.needsAttention }.count }
         var working: Int { rows.filter { $0.agent.isWorking }.count }
+
+        init(
+            id: String,
+            title: String,
+            rows: [Row],
+            project: ProjectRecord? = nil,
+            isUnassignedProjectGroup: Bool = false
+        ) {
+            self.id = id
+            self.title = title
+            self.rows = rows
+            self.project = project
+            self.isUnassignedProjectGroup = isUnassignedProjectGroup
+        }
     }
 
     struct Row: Identifiable, Equatable {
@@ -79,16 +95,45 @@ enum SessionDirectory {
     }
 
     static let otherGroupTitle = "其他会话"
+    static let unassignedProjectGroupTitle = "未分组"
 
-    static func groups(_ agents: [AgentRecord]) -> [Group] {
-        Dictionary(grouping: agents) { clean($0.workspace) ?? "" }
+    /// Groups sessions by configured Projects (exclusive 3-tier `sessionIds > workspace > cwd`)
+    /// when non-archived projects exist, falling back to Herdr workspace grouping otherwise.
+    static func groups(
+        _ agents: [AgentRecord],
+        projects: [ProjectRecord] = [],
+        includeEmptyProjects: Bool = false
+    ) -> [Group] {
+        let activeProjects = projects.filter { !$0.archived }
+        if !activeProjects.isEmpty {
+            let assignment = ProjectRecord.assignAgents(projects: activeProjects, agents: agents)
+            let orderedProjects = ProjectRecord.sortedForDisplay(activeProjects, assigned: assignment.byProjectID)
+            var result: [Group] = []
+            for project in orderedProjects {
+                let members = (assignment.byProjectID[project.id] ?? [])
+                    .sorted { $0.sessionId.localizedStandardCompare($1.sessionId) == .orderedAscending }
+                if members.isEmpty && !includeEmptyProjects { continue }
+                let rows = makeRows(members, groupLabel: project.name)
+                result.append(Group(id: "project:\(project.id)", title: project.name, rows: rows, project: project))
+            }
+            if !assignment.unassigned.isEmpty {
+                let orderedUnassigned = assignment.unassigned
+                    .sorted { $0.sessionId.localizedStandardCompare($1.sessionId) == .orderedAscending }
+                result.append(Group(
+                    id: "project:__unassigned__",
+                    title: unassignedProjectGroupTitle,
+                    rows: makeRows(orderedUnassigned, groupLabel: nil),
+                    project: nil,
+                    isUnassignedProjectGroup: true
+                ))
+            }
+            return result
+        }
+
+        return Dictionary(grouping: agents) { clean($0.workspace) ?? "" }
             .map { workspace, members -> Group in
                 let ordered = members.sorted { $0.sessionId.localizedStandardCompare($1.sessionId) == .orderedAscending }
-                let titles = ordered.map { baseTitle($0, workspace: workspace.isEmpty ? nil : workspace) }
-                let rows = zip(ordered, titles).map { agent, title in
-                    // Two Claudes in one directory are told apart by their pane.
-                    Row(agent: agent, title: titles.filter { $0 == title }.count > 1 ? "\(title) · \(shortID(agent))" : title)
-                }
+                let rows = makeRows(ordered, groupLabel: workspace.isEmpty ? nil : workspace)
                 return Group(id: workspace, title: workspace.isEmpty ? otherGroupTitle : workspace, rows: rows)
             }
             .sorted { left, right in
@@ -99,6 +144,14 @@ enum SessionDirectory {
                 case .orderedSame: return left.id < right.id
                 }
             }
+    }
+
+    private static func makeRows(_ ordered: [AgentRecord], groupLabel: String?) -> [Row] {
+        let titles = ordered.map { baseTitle($0, workspace: groupLabel) }
+        return zip(ordered, titles).map { agent, title in
+            // Two Claudes in one directory are told apart by their pane.
+            Row(agent: agent, title: titles.filter { $0 == title }.count > 1 ? "\(title) · \(shortID(agent))" : title)
+        }
     }
 
     /// The row's name for one session, outside any list.

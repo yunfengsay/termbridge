@@ -3,7 +3,12 @@ import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
-import { CodexSessionIndex, extractCodexThreadName, extractCodexThreadNameCandidates } from './codexSessionIndex.js';
+import {
+  CodexSessionIndex,
+  codexThreadNamesMatch,
+  extractCodexThreadName,
+  extractCodexThreadNameCandidates,
+} from './codexSessionIndex.js';
 
 const UUID_GLASS = '01a268e2-cccd-7f91-8704-b9be3793563e';
 const UUID_CLEANUP = '01a1feec-413f-79b2-8b4b-f1bb95372ebd';
@@ -105,6 +110,73 @@ describe('CodexSessionIndex', () => {
       assert.equal(await index.contradictsPaneTitle(UUID_GLASS, '清理磁盘 | canvas-three-gpu'), true);
       assert.equal(await index.contradictsPaneTitle(UUID_CLEANUP, '清理磁盘 | canvas-three-gpu'), false);
       assert.equal(await index.contradictsPaneTitle('01a26900-0000-7000-8000-000000000000', '清理磁盘 | canvas-three-gpu'), false);
+    } finally {
+      await rm(home, { recursive: true, force: true });
+    }
+  });
+
+  it('resolves OSC-truncated long Codex titles (...) against session_index (…)', async () => {
+    const home = await mkdtemp(join(tmpdir(), 'tb-codex-trunc-'));
+    const UUID_REDESIGN = '01a2a6db-19a5-7a20-9cec-0dfcb9729fe3';
+    const UUID_AMBIG_A = '01a2a6dc-1111-7a20-9cec-0dfcb9729fe3';
+    const UUID_AMBIG_B = '01a2a6dd-2222-7a20-9cec-0dfcb9729fe3';
+    try {
+      const indieRepo = join(home, 'code', 'indie-portfolio');
+      await mkdir(indieRepo, { recursive: true });
+      await writeRollout(home, '2026/12/23', UUID_REDESIGN, indieRepo);
+      await writeRollout(home, '2026/12/23', UUID_AMBIG_A, indieRepo);
+      await writeRollout(home, '2026/12/23', UUID_AMBIG_B, indieRepo);
+
+      await writeFile(join(home, '.codex', 'session_index.jsonl'), [
+        JSON.stringify({
+          id: UUID_REDESIGN,
+          thread_name: '请立刻阅读 /Users/yunfeng/code/indie-portfolio/REDESIGN-BRIEF.md…',
+          updated_at: '2026-12-24T07:03:26Z',
+        }),
+        JSON.stringify({
+          id: UUID_AMBIG_A,
+          thread_name: '请审查当前目录的全部前端路由与性能指标报告第一版…',
+          updated_at: '2026-12-24T08:00:00Z',
+        }),
+        JSON.stringify({
+          id: UUID_AMBIG_B,
+          thread_name: '请审查当前目录的全部前端路由与性能指标报告第二版…',
+          updated_at: '2026-12-24T09:00:00Z',
+        }),
+      ].join('\n') + '\n');
+
+      assert.equal(
+        codexThreadNamesMatch(
+          '请立刻阅读 /Users/yunfeng/code/indie-portfolio/RED...',
+          '请立刻阅读 /Users/yunfeng/code/indie-portfolio/REDESIGN-BRIEF.md…',
+        ),
+        true,
+      );
+      assert.equal(codexThreadNamesMatch('请立刻...', '请立刻阅读 /Users/yunfeng/code/indie-portfolio/REDESIGN-BRIEF.md…'), false);
+
+      const index = new CodexSessionIndex(home);
+      assert.equal(
+        await index.resolveUniqueByTitle({
+          terminalTitle: '请立刻阅读 /Users/yunfeng/code/indie-portfolio/RED... | indie-portfolio',
+          cwd: indieRepo,
+        }),
+        UUID_REDESIGN,
+      );
+      assert.equal(
+        await index.contradictsPaneTitle(
+          UUID_REDESIGN,
+          '请立刻阅读 /Users/yunfeng/code/indie-portfolio/RED... | indie-portfolio',
+        ),
+        false,
+      );
+      // Ambiguous truncated prefix matching two rollouts in the same cwd must still return undefined.
+      assert.equal(
+        await index.resolveUniqueByTitle({
+          terminalTitle: '请审查当前目录的全部前端路由与性能指标... | indie-portfolio',
+          cwd: indieRepo,
+        }),
+        undefined,
+      );
     } finally {
       await rm(home, { recursive: true, force: true });
     }

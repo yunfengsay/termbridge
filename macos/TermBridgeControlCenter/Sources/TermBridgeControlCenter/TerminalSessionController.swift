@@ -38,11 +38,13 @@ final class TerminalSessionController: NSObject, @preconcurrency LocalProcessTer
     private var attachmentUpdateScheduled = false
     private let status = NSTextField(labelWithString: "")
     private let reconnect = NSButton(title: "重连", target: nil, action: nil)
+    private let chatButton = NSButton(title: "对话", target: nil, action: nil)
     let connectionStatus = TerminalStatusView(frame: .zero)
     private let statusDot = NSView()
     private var connectionTimeout: Task<Void, Never>?
+    private var waitingRevealTask: Task<Void, Never>?
     /// Theme-aware translucent terminal surface (follows user preset & macOS Liquid Glass).
-    let terminalContainer = NSView()
+    let terminalContainer = NSView(frame: NSRect(x: 0, y: 0, width: 960, height: 640))
     private let terminalBackdrop = MacTerminalGlassBackdropView(frame: .zero)
     private lazy var terminalViewport = TerminalViewportHostView(terminal: terminal)
     private let footerBackdrop = NSVisualEffectView()
@@ -60,7 +62,7 @@ final class TerminalSessionController: NSObject, @preconcurrency LocalProcessTer
     private(set) var showingChat = false
     private var pendingNativeCommand: String?
     /// Everything this session shows. Its container pins it to its own edges.
-    let view = NSView()
+    let view = NSView(frame: NSRect(x: 0, y: 0, width: 960, height: 640))
     /// Called when the session switches between terminal and conversation, so
     /// the container can match its chrome to the surface.
     var onSurfaceChange: (() -> Void)?
@@ -137,6 +139,9 @@ final class TerminalSessionController: NSObject, @preconcurrency LocalProcessTer
         terminalBackdrop.translatesAutoresizingMaskIntoConstraints = false
         reconnect.target = self
         reconnect.action = #selector(reconnectClient)
+        chatButton.target = self
+        chatButton.action = #selector(switchToChatMode)
+        chatButton.setAccessibilityIdentifier("terminal-switch-chat")
         let themeButton = NSButton(title: "", target: self, action: #selector(showThemeMenu(_:)))
         let paste = NSButton(title: "粘贴", target: self, action: #selector(pasteInput))
         let attach = NSButton(title: "图片", target: self, action: #selector(addImages))
@@ -152,7 +157,8 @@ final class TerminalSessionController: NSObject, @preconcurrency LocalProcessTer
         for (button, symbol, hint) in [(changes, "plusminus.circle", "查看这次对话改动的仓库与文件 · ⇧⌘G"),
                                         (attach, "paperclip", "添加图片"),
                                         (paste, "doc.on.clipboard", "粘贴文字或图片 · ⌘V"),
-                                        (reconnect, "arrow.clockwise", "重新连接此终端")] {
+                                        (reconnect, "arrow.clockwise", "重新连接此终端"),
+                                        (chatButton, "bubble.left.and.bubble.right", "切换到对话视图 · ⇧⌘D")] {
             button.image = NSImage(systemSymbolName: symbol, accessibilityDescription: hint)?
                 .withSymbolConfiguration(symbolConfig)
             button.imagePosition = .imageLeading
@@ -164,6 +170,14 @@ final class TerminalSessionController: NSObject, @preconcurrency LocalProcessTer
             button.setAccessibilityLabel(hint)
         }
         reconnect.isHidden = true
+        chatButton.wantsLayer = true
+        chatButton.layer?.cornerRadius = 6
+        chatButton.translatesAutoresizingMaskIntoConstraints = false
+        NSLayoutConstraint.activate([
+            chatButton.heightAnchor.constraint(equalToConstant: 22),
+            chatButton.widthAnchor.constraint(greaterThanOrEqualToConstant: 54),
+        ])
+        chatButton.isHidden = true
         status.font = .systemFont(ofSize: 11.5, weight: .medium)
         status.textColor = .secondaryLabelColor
         status.lineBreakMode = .byTruncatingTail
@@ -174,7 +188,7 @@ final class TerminalSessionController: NSObject, @preconcurrency LocalProcessTer
         statusDot.isHidden = true
         let spacer = NSView()
         spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
-        let footer = NSStackView(views: [statusDot, status, spacer, themeButton, changes, attach, paste, reconnect])
+        let footer = NSStackView(views: [statusDot, status, spacer, themeButton, changes, attach, paste, reconnect, chatButton])
         footer.spacing = 12
         footer.translatesAutoresizingMaskIntoConstraints = false
         footerBackdrop.blendingMode = .withinWindow
@@ -202,7 +216,10 @@ final class TerminalSessionController: NSObject, @preconcurrency LocalProcessTer
             chatSession = session; chatView = view
             view.onNativeCommands = { [weak self] query in self?.openNativeCommands(query) }
             view.onOpenWebURL = { [weak self] url in self?.openWebURL(url) }
-            showingChat = preference.startsInChat(sessionID: agent.sessionId, source: agent.source)
+            view.onSwitchToTerminal = { [weak self] in self?.selectChat(false) }
+            view.onOpenChanges = { [weak self] in self?.openChanges() }
+            showingChat = preference.startsInChat(sessionID: agent.sessionId, source: agent.source, agent: agent.agent)
+            chatButton.isHidden = !agent.supportsStructuredChat
             view.translatesAutoresizingMaskIntoConstraints = false
             self.view.addSubview(view)
             NSLayoutConstraint.activate([
@@ -234,6 +251,8 @@ final class TerminalSessionController: NSObject, @preconcurrency LocalProcessTer
         attachmentBarView = attachmentBar
         attachmentBar.translatesAutoresizingMaskIntoConstraints = false
         let attachmentArea = NSView()
+        attachmentArea.wantsLayer = true
+        attachmentArea.layer?.masksToBounds = true
         attachmentArea.translatesAutoresizingMaskIntoConstraints = false
         content.addSubview(attachmentArea)
         attachmentArea.addSubview(attachmentSeparator)
@@ -241,6 +260,10 @@ final class TerminalSessionController: NSObject, @preconcurrency LocalProcessTer
         attachmentComposer.translatesAutoresizingMaskIntoConstraints = false
         attachmentArea.addSubview(attachmentComposer)
         let attachmentHeight = attachmentArea.heightAnchor.constraint(equalToConstant: 0)
+        let attachmentBarHeight = attachmentBar.heightAnchor.constraint(equalToConstant: 76)
+        attachmentBarHeight.priority = .defaultHigh
+        let attachmentComposerBottom = attachmentComposer.bottomAnchor.constraint(equalTo: attachmentArea.bottomAnchor)
+        attachmentComposerBottom.priority = .defaultHigh
         attachmentArea.isHidden = true
         attachments.onChange = { [weak self, weak attachmentArea, weak attachmentHeight] in
             guard let self else { return }
@@ -262,11 +285,11 @@ final class TerminalSessionController: NSObject, @preconcurrency LocalProcessTer
             attachmentBar.topAnchor.constraint(equalTo: attachmentArea.topAnchor),
             attachmentBar.leadingAnchor.constraint(equalTo: attachmentArea.leadingAnchor),
             attachmentBar.trailingAnchor.constraint(equalTo: attachmentArea.trailingAnchor),
-            attachmentBar.heightAnchor.constraint(equalToConstant: 76),
+            attachmentBarHeight,
             attachmentComposer.topAnchor.constraint(equalTo: attachmentBar.bottomAnchor),
             attachmentComposer.leadingAnchor.constraint(equalTo: attachmentArea.leadingAnchor),
             attachmentComposer.trailingAnchor.constraint(equalTo: attachmentArea.trailingAnchor),
-            attachmentComposer.bottomAnchor.constraint(equalTo: attachmentArea.bottomAnchor),
+            attachmentComposerBottom,
             terminalViewport.topAnchor.constraint(equalTo: content.topAnchor, constant: 8),
             terminalViewport.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 12),
             terminalViewport.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -12),
@@ -375,6 +398,10 @@ final class TerminalSessionController: NSObject, @preconcurrency LocalProcessTer
         footerBackdrop.material = theme.isDark ? .hudWindow : .underWindowBackground
         footerTintView.layer?.backgroundColor = theme.footerTint.cgColor
         attachmentSeparator.layer?.backgroundColor = theme.dividerColor.cgColor
+        chatButton.layer?.backgroundColor = (theme.isDark
+            ? NSColor.white.withAlphaComponent(0.09)
+            : NSColor.black.withAlphaComponent(0.055)).cgColor
+        chatButton.contentTintColor = theme.foregroundColor.withAlphaComponent(0.84)
         onSurfaceChange?()
     }
 
@@ -442,6 +469,7 @@ final class TerminalSessionController: NSObject, @preconcurrency LocalProcessTer
     /// Ends this viewer: its scroll monitor and every connection. The Host keeps
     /// the session itself running.
     func close() {
+        waitingRevealTask?.cancel(); waitingRevealTask = nil
         if let scrollMonitor { NSEvent.removeMonitor(scrollMonitor); self.scrollMonitor = nil }
         if let themeObserver { NotificationCenter.default.removeObserver(themeObserver); self.themeObserver = nil }
         appearanceObservation?.invalidate(); appearanceObservation = nil
@@ -524,7 +552,12 @@ final class TerminalSessionController: NSObject, @preconcurrency LocalProcessTer
         if chatSession?.composer.draft == query { chatSession?.composer.draft = "" }
     }
 
+    @objc private func switchToChatMode() {
+        selectChat(true)
+    }
+
     private func chatUnavailable(_ reason: String) {
+        chatButton.isHidden = true
         guard showingChat else { return }
         showNotice(reason)
         // A rejected notification target is a fact about the session, not about
@@ -690,6 +723,7 @@ final class TerminalSessionController: NSObject, @preconcurrency LocalProcessTer
     }
 
     func disconnect() {
+        waitingRevealTask?.cancel(); waitingRevealTask = nil
         connectionTimeout?.cancel(); connectionTimeout = nil
         attachments.connectionLost()
         client?.disconnect(); client = nil; sid = nil; connecting = false
@@ -805,7 +839,18 @@ final class TerminalSessionController: NSObject, @preconcurrency LocalProcessTer
         statusDot.layer?.backgroundColor = hidden ? nil : color.cgColor
     }
     private func showWaiting(_ title: String, detail: String) {
-        connectionStatus.show(title: title, detail: detail, waiting: true)
+        waitingRevealTask?.cancel(); waitingRevealTask = nil
+        if connection == nil {
+            // Local Herdr/TB attaches in ~35-80ms; avoid flashing a centered
+            // waiting overlay on fast local session switches unless startup stalls.
+            waitingRevealTask = Task { [weak self] in
+                do { try await Task.sleep(nanoseconds: 180_000_000) } catch { return }
+                guard let self, !Task.isCancelled else { return }
+                self.connectionStatus.show(title: title, detail: detail, waiting: true)
+            }
+        } else {
+            connectionStatus.show(title: title, detail: detail, waiting: true)
+        }
         connectionTimeout?.cancel()
         connectionTimeout = Task { [weak self] in
             do { try await Task.sleep(nanoseconds: 15_000_000_000) } catch { return }
@@ -814,6 +859,7 @@ final class TerminalSessionController: NSObject, @preconcurrency LocalProcessTer
         }
     }
     private func didReceiveScreen() {
+        waitingRevealTask?.cancel(); waitingRevealTask = nil
         connectionTimeout?.cancel(); connectionTimeout = nil
         connectionStatus.isHidden = true
         reconnect.isEnabled = false
@@ -832,6 +878,7 @@ final class TerminalSessionController: NSObject, @preconcurrency LocalProcessTer
         }
     }
     private func remoteDisconnected(_ message: String, title: String = "终端连接中断") {
+        waitingRevealTask?.cancel(); waitingRevealTask = nil
         pendingNativeCommand = nil
         disconnect(); setStatus(title, color: .systemOrange); reconnect.isEnabled = true; reconnect.isHidden = false
         connectionStatus.show(title: title, detail: message, waiting: false)

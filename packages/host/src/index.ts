@@ -102,11 +102,13 @@ import { buildPrefill } from './clientContext.js';
 import {
   HerdrBridge,
   HerdrCreateUnavailableError,
+  applyAgyHookStates,
   effectiveHerdrStatus,
   pasteAndSubmit,
   shouldUseNativeHerdrOnCreate,
   type HerdrSession,
 } from './herdr.js';
+import { AgyHookStateStore, installAgyLifecycleHook } from './agyHookState.js';
 import {
   RexBridge,
   effectiveRexStatus,
@@ -752,9 +754,21 @@ function flushHostBrainState(): void {
   try { agentContexts.flushSync(); } catch { /* ignore */ }
   try { completionSupervisor?.flushSync(); } catch { /* ignore */ }
 }
-process.once('exit', () => { flushHostBrainState(); mgr.dispose(); });
+const agyHookStates = new AgyHookStateStore();
+if (process.env.TB_DISABLE_AGY_HOOK_INSTALL !== '1') {
+  try {
+    const hookInstall = installAgyLifecycleHook();
+    if (hookInstall.installed && hookInstall.changed) {
+      console.log(`[host] Installed Antigravity CLI lifecycle hook at ${hookInstall.hooksJsonPath}`);
+    }
+  } catch (error) {
+    console.warn('[host] Failed to install Antigravity CLI lifecycle hook:', (error as Error).message);
+  }
+}
+agyHookStates.watch(() => schedulePtyStatusRefresh());
+process.once('exit', () => { agyHookStates.close(); flushHostBrainState(); mgr.dispose(); });
 for (const [signal, code] of [['SIGTERM', 143], ['SIGINT', 130]] as const) {
-  process.once(signal, () => { try { flushHostBrainState(); mgr.dispose(); } finally { process.exit(code); } });
+  process.once(signal, () => { try { agyHookStates.close(); flushHostBrainState(); mgr.dispose(); } finally { process.exit(code); } });
 }
 brain.failInterruptedTasks(new Set(mgr.sessions.keys()));
 
@@ -958,6 +972,7 @@ function refreshAgentContexts(): Promise<void> {
       lastRexRefreshError = undefined;
     }
     const herdrSessions = [...herdr.sessions.values()];
+    applyAgyHookStates(herdrSessions, agyHookStates);
     const rexSessions = [...rex.sessions.values()];
     const [details, rexDetails] = await Promise.all([
       Promise.all(herdrSessions.map(async (session) => ({
@@ -993,7 +1008,9 @@ function refreshAgentContexts(): Promise<void> {
       }),
       ...herdrSessions.map((session, index) => {
         const effectiveStatus = effectiveHerdrStatus(session);
-        const effectiveCompletedAt = effectiveStatus === 'working' ? undefined : session.completedAt;
+        const effectiveCompletedAt = effectiveStatus === 'working'
+          ? undefined
+          : (session.completedAt ?? (effectiveStatus === 'done' ? session.hookStatusUpdatedAt : undefined));
         const effectiveRevision = session.stateChangeSeq ?? session.revision;
         return {
           sessionId: session.id,
@@ -1004,6 +1021,9 @@ function refreshAgentContexts(): Promise<void> {
           agent: session.agent,
           command: session.command,
           status: effectiveStatus,
+          ...(session.hookStatusKind ? { statusKind: session.hookStatusKind } : {}),
+          ...(session.hookStatusTitle ? { statusTitle: session.hookStatusTitle } : {}),
+          ...(session.hookStatus ? { statusApp: 'agy' } : {}),
           cwd: session.cwd,
           createdAt: session.createdAt,
           completedAt: effectiveCompletedAt,
@@ -2696,6 +2716,9 @@ async function handleClientControl(clientId: number, msg: ControlMessage): Promi
           paneId: s.paneId,
           agent: s.agent,
           status: effectiveStatus,
+          ...(s.hookStatusKind ? { statusKind: s.hookStatusKind } : {}),
+          ...(s.hookStatusTitle ? { statusTitle: s.hookStatusTitle } : {}),
+          ...(s.hookStatus ? { statusApp: 'agy' } : {}),
           ...(s.cwd ? { cwd: s.cwd } : {}),
           completedAt: effectiveStatus === 'working' ? undefined : (indexed?.completedAt ?? s.completedAt),
           preview: indexed?.preview,
@@ -2819,52 +2842,113 @@ async function handleClientControl(clientId: number, msg: ControlMessage): Promi
     }
     case 'ios_ota_check': {
       const otaFile = process.env.TB_IOS_OTA_FILE || join(os.homedir(), '.termbridge', 'ios-ota.json');
-      const bundleId = msg.bundleId?.trim() || 'com.termbridge.ios';
-      let record: Record<string, unknown> | undefined;
+      const requestedBundleId = msg.bundleId?.trim() || 'com.termbridge.ios';
+      const nowMs = Date.now();
+      type OtaAppEntry = {
+        bundleId: string;
+        title: string;
+        version: string;
+        build: string;
+        size?: number;
+        notes?: string;
+        uploadedAt?: number;
+        expiresAt?: number;
+        itmsUrl: string;
+        installUrl?: string;
+      };
+      const normalizeEntry = (fallbackBundleId: string, raw: unknown): OtaAppEntry | undefined => {
+        if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+        const candidate = raw as Record<string, unknown>;
+        if (
+          typeof candidate.itmsUrl !== 'string'
+          || !candidate.itmsUrl.startsWith('itms-services://')
+          || typeof candidate.expiresAt !== 'number'
+          || !Number.isFinite(candidate.expiresAt)
+          || candidate.expiresAt <= nowMs
+        ) {
+          return undefined;
+        }
+        const bid = typeof candidate.bundleId === 'string' && candidate.bundleId.trim()
+          ? candidate.bundleId.trim().slice(0, 128)
+          : fallbackBundleId.slice(0, 128);
+        const version = typeof candidate.version === 'string' && candidate.version.trim()
+          ? candidate.version.trim().slice(0, 32)
+          : '';
+        const build = typeof candidate.build === 'string' && candidate.build.trim()
+          ? candidate.build.trim().slice(0, 32)
+          : '';
+        if (!bid || !version || !build) return undefined;
+        const title = typeof candidate.title === 'string' && candidate.title.trim()
+          ? candidate.title.trim().slice(0, 120)
+          : bid;
+        return {
+          bundleId: bid,
+          title,
+          version,
+          build,
+          ...(typeof candidate.size === 'number' && Number.isFinite(candidate.size)
+            ? { size: Math.max(0, Math.floor(candidate.size)) }
+            : {}),
+          ...(typeof candidate.notes === 'string' && candidate.notes.trim()
+            ? { notes: candidate.notes.trim().slice(0, 500) }
+            : {}),
+          ...(typeof candidate.uploadedAt === 'number' && Number.isFinite(candidate.uploadedAt)
+            ? { uploadedAt: Math.floor(candidate.uploadedAt) }
+            : {}),
+          expiresAt: Math.floor(candidate.expiresAt),
+          itmsUrl: candidate.itmsUrl.slice(0, 2_048),
+          ...(typeof candidate.installUrl === 'string' && candidate.installUrl.startsWith('https://')
+            ? { installUrl: candidate.installUrl.slice(0, 2_048) }
+            : {}),
+        };
+      };
+
+      const byBundle = new Map<string, OtaAppEntry>();
       try {
         if (existsSync(otaFile)) {
           const parsed = JSON.parse(readFileSync(otaFile, 'utf8')) as {
-            apps?: Record<string, Record<string, unknown>>;
-            termbridge?: Record<string, unknown>;
+            apps?: Record<string, unknown>;
+            termbridge?: unknown;
           };
-          const candidate = parsed.apps?.[bundleId]
-            || (bundleId === 'com.termbridge.ios' ? parsed.termbridge : undefined);
-          if (
-            candidate
-            && typeof candidate.itmsUrl === 'string'
-            && candidate.itmsUrl.startsWith('itms-services://')
-            && typeof candidate.expiresAt === 'number'
-            && candidate.expiresAt > Date.now()
-          ) {
-            record = candidate;
+          if (parsed.apps && typeof parsed.apps === 'object') {
+            for (const [key, value] of Object.entries(parsed.apps)) {
+              const entry = normalizeEntry(key, value);
+              if (entry) byBundle.set(entry.bundleId, entry);
+            }
+          }
+          if (!byBundle.has('com.termbridge.ios') && parsed.termbridge) {
+            const legacy = normalizeEntry('com.termbridge.ios', parsed.termbridge);
+            if (legacy) byBundle.set(legacy.bundleId, legacy);
           }
         }
       } catch {
-        record = undefined;
+        byBundle.clear();
       }
-      if (record) {
-        sendToClient(clientId, encodeControl({
-          t: 'ios_ota_status',
-          ...(msg.requestId ? { requestId: msg.requestId } : {}),
-          available: true,
-          bundleId: typeof record.bundleId === 'string' ? record.bundleId : bundleId,
-          title: typeof record.title === 'string' ? record.title.slice(0, 120) : 'Termbridge',
-          version: typeof record.version === 'string' ? record.version.slice(0, 32) : undefined,
-          build: typeof record.build === 'string' ? record.build.slice(0, 32) : undefined,
-          size: typeof record.size === 'number' && Number.isFinite(record.size) ? Math.max(0, Math.floor(record.size)) : undefined,
-          notes: typeof record.notes === 'string' && record.notes.trim() ? record.notes.trim().slice(0, 500) : undefined,
-          uploadedAt: typeof record.uploadedAt === 'number' && Number.isFinite(record.uploadedAt) ? Math.floor(record.uploadedAt) : undefined,
-          expiresAt: typeof record.expiresAt === 'number' && Number.isFinite(record.expiresAt) ? Math.floor(record.expiresAt) : undefined,
-          itmsUrl: String(record.itmsUrl).slice(0, 2_048),
-          installUrl: typeof record.installUrl === 'string' ? record.installUrl.slice(0, 2_048) : undefined,
-        }));
-      } else {
-        sendToClient(clientId, encodeControl({
-          t: 'ios_ota_status',
-          ...(msg.requestId ? { requestId: msg.requestId } : {}),
-          available: false,
-        }));
-      }
+
+      const apps = [...byBundle.values()]
+        .sort((lhs, rhs) => (rhs.uploadedAt ?? 0) - (lhs.uploadedAt ?? 0) || lhs.title.localeCompare(rhs.title))
+        .slice(0, 40);
+      const primary = byBundle.get(requestedBundleId);
+      sendToClient(clientId, encodeControl({
+        t: 'ios_ota_status',
+        ...(msg.requestId ? { requestId: msg.requestId } : {}),
+        available: Boolean(primary),
+        ...(primary
+          ? {
+              bundleId: primary.bundleId,
+              title: primary.title,
+              version: primary.version,
+              build: primary.build,
+              ...(primary.size !== undefined ? { size: primary.size } : {}),
+              ...(primary.notes ? { notes: primary.notes } : {}),
+              ...(primary.uploadedAt !== undefined ? { uploadedAt: primary.uploadedAt } : {}),
+              ...(primary.expiresAt !== undefined ? { expiresAt: primary.expiresAt } : {}),
+              itmsUrl: primary.itmsUrl,
+              ...(primary.installUrl ? { installUrl: primary.installUrl } : {}),
+            }
+          : {}),
+        ...(apps.length > 0 ? { apps } : {}),
+      }));
       break;
     }
     case 'session_search_corpus': {

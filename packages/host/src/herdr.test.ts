@@ -74,6 +74,7 @@ describe('compatible terminal scroll lifecycle', () => {
   });
 });
 import {
+  applyAgyHookStates,
   decodeTerminalInput,
   detectPaneWorkingStatus,
   effectiveHerdrStatus,
@@ -86,6 +87,7 @@ import {
   shouldUseNativeHerdrOnCreate,
   TERMBRIDGE_HERDR_WORKSPACE,
   TerminalInputDecoder,
+  type HerdrSession,
 } from './herdr.js';
 
 describe('HerdrBridge', () => {
@@ -759,6 +761,42 @@ ctx ████··········· 28.0% · -- tok/s · gemini-weekly 78% (5
     assert.equal(effectiveHerdrStatus({ status: 'done', liveWorking: false }), 'done');
     assert.equal(effectiveHerdrStatus({ status: 'idle', liveWorking: true }), 'working');
     assert.equal(effectiveHerdrStatus({ status: 'working', liveWorking: false }), 'working');
+    // Protocol-first Agy lifecycle hook priority matrix
+    assert.equal(effectiveHerdrStatus({ status: 'idle', liveWorking: false, hookStatus: 'working' }), 'working');
+    assert.equal(effectiveHerdrStatus({ status: 'done', liveWorking: false, hookStatus: 'working' }), 'working');
+    assert.equal(effectiveHerdrStatus({ status: 'idle', liveWorking: false, hookStatus: 'blocked' }), 'blocked');
+    assert.equal(effectiveHerdrStatus({ status: 'blocked', liveWorking: false, hookStatus: 'working' }), 'blocked');
+    assert.equal(effectiveHerdrStatus({ status: 'waiting_approval', liveWorking: false, hookStatus: 'working' }), 'waiting_approval');
+    assert.equal(effectiveHerdrStatus({ status: 'working', liveWorking: true, hookStatus: 'done' }), 'done');
+    assert.equal(effectiveHerdrStatus({ status: 'idle', liveWorking: false, hookStatus: 'done', hookStatusUpdatedAt: 100_000 }, 130_000), 'done');
+    assert.equal(effectiveHerdrStatus({ status: 'idle', liveWorking: false, hookStatus: 'done', hookStatusUpdatedAt: 100_000 }, 300_000), 'idle');
+    assert.equal(effectiveHerdrStatus({ status: 'working', liveWorking: true, hookStatus: 'idle' }), 'idle');
+    assert.equal(effectiveHerdrStatus({ status: 'working', liveWorking: false, hookStatus: 'error' }), 'error');
+
+    // applyAgyHookStates binds only agy sessions and respects conversationId isolation
+    const mockSessions: HerdrSession[] = [
+      {
+        id: 'herdr:w36:p3', paneId: 'w36:p3', workspaceId: 'w36', workspace: 'TermBridge',
+        name: 'GhostTab', command: 'agy', agent: 'agy', agentSessionId: 'conv-parent',
+        status: 'idle', cols: 80, rows: 24, createdAt: 1, revision: 1, viewers: [], watching: false,
+      },
+      {
+        id: 'herdr:w36:p8', paneId: 'w36:p8', workspaceId: 'w36', workspace: 'TermBridge',
+        name: 'motif-auditor', command: 'codex', agent: 'codex',
+        status: 'idle', cols: 80, rows: 24, createdAt: 1, revision: 1, viewers: [], watching: false,
+      },
+    ];
+    const mockRecords = [{
+      version: 1 as const, agent: 'agy' as const, conversationId: 'conv-parent', paneId: 'w36:p3',
+      agentPid: process.pid, event: 'PreInvocation', state: 'working' as const, updatedAt: 123_456,
+    }];
+    applyAgyHookStates(mockSessions, {
+      load: () => mockRecords,
+      resolve: (q, recs) => (recs ?? mockRecords).find((r) => q.conversationId ? r.conversationId === q.conversationId : r.paneId === q.paneId),
+    });
+    assert.equal(mockSessions[0]?.hookStatus, 'working');
+    assert.equal(effectiveHerdrStatus(mockSessions[0]!), 'working');
+    assert.equal(mockSessions[1]?.hookStatus, undefined);
     assert.equal(
       extractPanePreview(`
   正在处理请求。

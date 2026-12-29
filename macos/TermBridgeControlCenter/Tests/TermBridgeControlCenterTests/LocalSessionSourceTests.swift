@@ -43,9 +43,38 @@ private final class LocalSourceFixture: @unchecked Sendable {
         defer { model.disconnectTerminals() }
         try await until { model.state == .ready }
         XCTAssertEqual(model.agents.map(\.sessionId), ["herdr:live:p7"])
+        XCTAssertEqual(model.agents.first?.status, "working")
         XCTAssertEqual(model.agents.first?.preview, "Edited 4 files")
         XCTAssertEqual(model.agents.first?.cwd, "/tmp/demo")
         XCTAssertEqual(model.agents.first?.statusChangedAt, TimeInterval(nowMs))
+    }
+
+    func testContextStaysFreshAcrossHeartbeatAndPromotesActiveStatusWithoutDowngradingLiveWork() async throws {
+        let context = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: context) }
+        let ninetySecondsAgoMs = Int64((Date().timeIntervalSince1970 - 90) * 1000)
+        let json = """
+        {"generatedAt":\(ninetySecondsAgoMs),"records":[
+          {"sessionId":"herdr:w36:p3","source":"herdr","name":"GhostTab","agent":"agy","status":"working","statusApp":"agy","preview":"Running verification","cwd":"/tmp/demo","lastSeenAt":\(ninetySecondsAgoMs),"statusChangedAt":\(ninetySecondsAgoMs),"present":true},
+          {"sessionId":"herdr:w36:p5","source":"herdr","name":"CineForge","agent":"agy","status":"idle","preview":"Old preview","cwd":"/tmp/cine","lastSeenAt":\(ninetySecondsAgoMs),"statusChangedAt":\(ninetySecondsAgoMs),"present":true}
+        ]}
+        """
+        try Data(json.utf8).write(to: context)
+        let snapshotData = Data(#"""
+        {"result":{"snapshot":{"panes":[
+          {"pane_id":"w36:p3","agent":"agy","agent_status":"idle","label":"GhostTab","terminal_id":"t3"},
+          {"pane_id":"w36:p5","agent":"agy","agent_status":"working","label":"CineForge","terminal_id":"t5"}
+        ]}}}
+        """#.utf8)
+        let model = ControlCenterModel(contextURL: context, profiles: [], startServices: false, loadLocalAgents: {
+            try HerdrTerminalIdentity.agents(snapshot: snapshotData)
+        })
+        defer { model.disconnectTerminals() }
+        try await until { model.state == .ready }
+        let byId = Dictionary(uniqueKeysWithValues: model.agents.map { ($0.sessionId, $0) })
+        XCTAssertEqual(byId["herdr:w36:p3"]?.status, "working", "Host protocol/hook working status must promote raw Herdr idle")
+        XCTAssertEqual(byId["herdr:w36:p3"]?.preview, "Running verification")
+        XCTAssertEqual(byId["herdr:w36:p5"]?.status, "working", "Lagging idle cache must never downgrade live Herdr working")
     }
 
     func testLateLocalResultDoesNotReplaceRemoteHostOrReviveShutdown() async throws {

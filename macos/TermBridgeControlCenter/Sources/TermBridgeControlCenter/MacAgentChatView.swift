@@ -125,8 +125,13 @@ final class MacAgentChatView: NSView, NSTextViewDelegate, WKNavigationDelegate {
     private let attachButton = NSButton()
     private let sendButton = NSButton()
     private let slashButton = NSButton()
+    private let changesButton = NSButton()
+    private let terminalButton = NSButton()
+    private let emptyTerminalButton = NSButton()
     /// Native terminal owns the real provider's command catalogue and picker.
     var onNativeCommands: ((String) -> Void)?
+    var onSwitchToTerminal: (() -> Void)? { didSet { refresh() } }
+    var onOpenChanges: (() -> Void)? { didSet { refresh() } }
     private let thumbnails: NSStackView = {
         let stack = NSStackView(); stack.spacing = 6; stack.orientation = .horizontal; return stack
     }()
@@ -161,8 +166,8 @@ final class MacAgentChatView: NSView, NSTextViewDelegate, WKNavigationDelegate {
         let config = WKWebViewConfiguration()
         config.websiteDataStore = .nonPersistent()
         config.userContentController.add(handler, name: "agentChat")
-        web = WKWebView(frame: .zero, configuration: config)
-        super.init(frame: .zero)
+        web = WKWebView(frame: NSRect(x: 0, y: 0, width: 960, height: 520), configuration: config)
+        super.init(frame: NSRect(x: 0, y: 0, width: 960, height: 640))
         wantsLayer = true
         handler.receive = { [weak self] in self?.receive($0) }
         web.navigationDelegate = self
@@ -195,7 +200,7 @@ final class MacAgentChatView: NSView, NSTextViewDelegate, WKNavigationDelegate {
         // One surface for text, attachments and actions, in the window's own
         // appearance rather than a fixed dark box.
         card.wantsLayer = true
-        card.layer?.cornerRadius = 11
+        card.layer?.cornerRadius = 13
         card.layer?.borderWidth = 1
         card.layer?.backgroundColor = NSColor.textBackgroundColor.cgColor
         card.layer?.borderColor = NSColor.separatorColor.cgColor
@@ -221,10 +226,10 @@ final class MacAgentChatView: NSView, NSTextViewDelegate, WKNavigationDelegate {
             button.action = action
         }
         sendButton.wantsLayer = true
-        sendButton.layer?.cornerRadius = 17
+        sendButton.layer?.cornerRadius = 15
         sendButton.contentTintColor = .white
         sendButton.image = NSImage(systemSymbolName: "arrow.up", accessibilityDescription: "发送")?
-            .withSymbolConfiguration(.init(pointSize: 21, weight: .semibold))
+            .withSymbolConfiguration(.init(pointSize: 15, weight: .semibold))
         attachButton.image = attachButton.image?.withSymbolConfiguration(.init(pointSize: 18, weight: .regular))
         sendButton.setAccessibilityIdentifier("agent-chat-send")
         attachButton.setAccessibilityIdentifier("agent-chat-attach")
@@ -236,12 +241,55 @@ final class MacAgentChatView: NSView, NSTextViewDelegate, WKNavigationDelegate {
         slashButton.action = #selector(openNativeCommands)
         slashButton.toolTip = "在此会话的原生终端搜索、选择 Claude/Codex 命令；不自动执行"
         slashButton.setAccessibilityIdentifier("agent-chat-slash")
-        let tools = NSStackView(views: [attachButton, slashButton, NSView(), sendButton])
+
+        let accessorySymbol = NSImage.SymbolConfiguration(pointSize: 12, weight: .medium)
+        changesButton.title = "改动"
+        changesButton.image = NSImage(systemSymbolName: "plusminus.circle", accessibilityDescription: "查看改动")?
+            .withSymbolConfiguration(accessorySymbol)
+        changesButton.imagePosition = .imageLeading
+        changesButton.bezelStyle = .accessoryBarAction
+        changesButton.isBordered = false
+        changesButton.font = .systemFont(ofSize: 12, weight: .medium)
+        changesButton.contentTintColor = .secondaryLabelColor
+        changesButton.target = self
+        changesButton.action = #selector(openChangesAction)
+        changesButton.toolTip = "查看这次对话改动的仓库与文件 · ⇧⌘G"
+        changesButton.setAccessibilityLabel("查看改动")
+        changesButton.setAccessibilityIdentifier("agent-chat-changes")
+
+        terminalButton.title = "终端"
+        terminalButton.image = NSImage(systemSymbolName: "terminal", accessibilityDescription: "切换到终端视图")?
+            .withSymbolConfiguration(accessorySymbol)
+        terminalButton.imagePosition = .imageLeading
+        terminalButton.bezelStyle = .accessoryBarAction
+        terminalButton.isBordered = false
+        terminalButton.font = .systemFont(ofSize: 12, weight: .medium)
+        terminalButton.wantsLayer = true
+        terminalButton.layer?.cornerRadius = 7
+        terminalButton.target = self
+        terminalButton.action = #selector(switchToTerminalAction)
+        terminalButton.toolTip = "切换到终端视图 · ⇧⌘T"
+        terminalButton.setAccessibilityLabel("切换到终端视图")
+        terminalButton.setAccessibilityIdentifier("agent-chat-switch-terminal")
+
+        emptyTerminalButton.title = "在终端中查看"
+        emptyTerminalButton.image = NSImage(systemSymbolName: "terminal", accessibilityDescription: "在终端中查看")?
+            .withSymbolConfiguration(accessorySymbol)
+        emptyTerminalButton.imagePosition = .imageLeading
+        emptyTerminalButton.bezelStyle = .rounded
+        emptyTerminalButton.controlSize = .regular
+        emptyTerminalButton.target = self
+        emptyTerminalButton.action = #selector(switchToTerminalAction)
+        emptyTerminalButton.toolTip = "切换到此会话的实时终端画面 · ⇧⌘T"
+        emptyTerminalButton.setAccessibilityIdentifier("agent-chat-empty-switch-terminal")
+        emptyTerminalButton.isHidden = true
+
+        let tools = NSStackView(views: [attachButton, slashButton, NSView(), changesButton, terminalButton, sendButton])
         tools.spacing = 6
         tools.orientation = .horizontal
         tools.setHuggingPriority(.defaultLow, for: .horizontal)
 
-        for view in [web, notice, card] {
+        for view in [web, emptyTerminalButton, notice, card] {
             view.translatesAutoresizingMaskIntoConstraints = false; addSubview(view)
         }
         for view in [thumbnails, scroll, tools] {
@@ -271,12 +319,16 @@ final class MacAgentChatView: NSView, NSTextViewDelegate, WKNavigationDelegate {
             tools.topAnchor.constraint(equalTo: scroll.bottomAnchor, constant: 2),
             tools.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 8),
             tools.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -8),
-            tools.bottomAnchor.constraint(equalTo: card.bottomAnchor, constant: -6),
-            tools.heightAnchor.constraint(equalToConstant: 34),
-            sendButton.widthAnchor.constraint(equalToConstant: 34),
-            sendButton.heightAnchor.constraint(equalToConstant: 34),
+            tools.bottomAnchor.constraint(equalTo: card.bottomAnchor, constant: -8),
+            tools.heightAnchor.constraint(equalToConstant: 32),
+            sendButton.widthAnchor.constraint(equalToConstant: 30),
+            sendButton.heightAnchor.constraint(equalToConstant: 30),
+            terminalButton.heightAnchor.constraint(equalToConstant: 26),
+            terminalButton.widthAnchor.constraint(greaterThanOrEqualToConstant: 58),
             attachButton.widthAnchor.constraint(equalToConstant: 32),
             attachButton.heightAnchor.constraint(equalToConstant: 32),
+            emptyTerminalButton.centerXAnchor.constraint(equalTo: web.centerXAnchor),
+            emptyTerminalButton.centerYAnchor.constraint(equalTo: web.centerYAnchor, constant: 34),
         ])
 
         composer.onImages = { [weak self] in self?.attach($0) }
@@ -339,6 +391,8 @@ final class MacAgentChatView: NSView, NSTextViewDelegate, WKNavigationDelegate {
         effectiveAppearance.performAsCurrentDrawingAppearance {
             card.layer?.backgroundColor = NSColor.textBackgroundColor.cgColor
             card.layer?.borderColor = NSColor.separatorColor.cgColor
+            terminalButton.layer?.backgroundColor = NSColor.labelColor.withAlphaComponent(dark ? 0.09 : 0.055).cgColor
+            terminalButton.contentTintColor = NSColor.labelColor.withAlphaComponent(0.82)
             sendButton.layer?.backgroundColor = NSColor.controlAccentColor.withAlphaComponent(sendButton.isEnabled ? 1 : 0.45).cgColor
         }
     }
@@ -404,6 +458,14 @@ final class MacAgentChatView: NSView, NSTextViewDelegate, WKNavigationDelegate {
         onNativeCommands?(Self.nativeSlashQuery(composer.string) ?? "/")
     }
 
+    @objc private func switchToTerminalAction() {
+        onSwitchToTerminal?()
+    }
+
+    @objc private func openChangesAction() {
+        onOpenChanges?()
+    }
+
     /// The height the card has settled on, for a layout fixture to assert.
     var composerHeightForTesting: CGFloat { composerHeight.constant }
 
@@ -454,6 +516,9 @@ final class MacAgentChatView: NSView, NSTextViewDelegate, WKNavigationDelegate {
         showNotice(problem)
         attachButton.isEnabled = attachments.items.count < 6
         sendButton.isEnabled = canSubmit
+        changesButton.isHidden = (onOpenChanges == nil)
+        terminalButton.isHidden = (onSwitchToTerminal == nil)
+        emptyTerminalButton.isHidden = !(session.isTranscriptEmpty && onSwitchToTerminal != nil)
         applyAppearance()
         slashButton.isEnabled = onNativeCommands != nil && session.capabilities.terminal
         // The receipt for a send belongs to the message it is about; it is

@@ -12,7 +12,7 @@ struct AgentRecord: Decodable, Identifiable, Equatable, Sendable {
     let workspace: String?
     let paneId: String?
     let agent: String?
-    let status: String
+    var status: String
     var preview: String?
     let lastSeenAt: TimeInterval
     var statusChangedAt: TimeInterval
@@ -73,12 +73,26 @@ struct AgentRecord: Decodable, Identifiable, Equatable, Sendable {
     var summary: String { nonempty(preview) ?? nonempty(statusTitle) ?? compactPath ?? "No recent summary" }
     var needsAttention: Bool { Self.attentionStatuses.contains(status.lowercased()) }
     var isWorking: Bool { Self.workingStatuses.contains(status.lowercased()) }
+    var supportsStructuredChat: Bool {
+        guard let trimmed = nonempty(agent)?.lowercased() else {
+            return source == "herdr" || source == "rex" || sessionId.hasPrefix("herdr:") || sessionId.hasPrefix("rex:")
+        }
+        return trimmed == "codex" || trimmed == "claude"
+    }
 
-    /// Enriches a live Herdr row with non-authoritative metadata scraped by the local Host
-    /// (`preview`, `cwd`, `statusChangedAt`, OSC status/progress) while preserving live identity
-    /// and liveness from Herdr itself.
+    /// Enriches a live Herdr row with fresh Host-resolved metadata (`preview`, `cwd`,
+    /// `statusChangedAt`, OSC/hook status & progress) while preserving live identity
+    /// and liveness from Herdr itself. Higher-urgency Host statuses (`working`, `blocked`,
+    /// `waiting_approval`, `error`, `done`) promote weaker Herdr screen-heuristic fallbacks
+    /// (`idle`, `unknown`) without letting a lagging idle cache downgrade live activity.
     func enriched(with cached: AgentRecord) -> AgentRecord {
         var merged = self
+        if cached.present && Self.priority(cached.status) < Self.priority(merged.status) {
+            merged.status = cached.status
+            if cached.statusChangedAt > merged.statusChangedAt {
+                merged.statusChangedAt = cached.statusChangedAt
+            }
+        }
         if nonempty(merged.preview) == nil { merged.preview = nonempty(cached.preview) }
         if nonempty(merged.cwd) == nil { merged.cwd = nonempty(cached.cwd) }
         if merged.statusChangedAt <= 0 && cached.statusChangedAt > 0 {

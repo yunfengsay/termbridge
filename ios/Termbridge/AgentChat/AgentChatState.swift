@@ -14,8 +14,11 @@ enum SessionUIPreference: String, CaseIterable, Identifiable {
   static func load(from defaults: UserDefaults = .standard) -> Self {
     Self(rawValue: defaults.string(forKey: defaultsKey) ?? "") ?? .auto
   }
-  func startsInChat(sessionID: String?, source: String) -> Bool {
+  func startsInChat(sessionID: String?, source: String, agent: String? = nil) -> Bool {
     guard let sessionID else { return false }
+    if let trimmed = agent?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !trimmed.isEmpty {
+      guard trimmed == "codex" || trimmed == "claude" else { return false }
+    }
     return self == .chat || (self == .auto && (source == "herdr" || source == "rex" || sessionID.hasPrefix("herdr:") || sessionID.hasPrefix("rex:")))
   }
 }
