@@ -174,6 +174,8 @@ export function createTranscriptView(options: TranscriptViewOptions): Transcript
   let lastEarlierHidden = true;
   let lastEarlierDisabled = false;
   let lastEarlierText = '加载更早的对话';
+  let inFlightEarlierCursor: number | undefined;
+  let inFlightEarlierAt = 0;
 
   function anchor(): { id: string; top: number } | undefined {
     const top = options.root.getBoundingClientRect?.().top;
@@ -292,22 +294,38 @@ export function createTranscriptView(options: TranscriptViewOptions): Transcript
     }
   }
 
-  earlier.addEventListener?.('click', () => {
+  function requestEarlier(manual: boolean): void {
     if (earlierCursor === undefined || merger.list.length >= maxWindow) return;
+    const now = Date.now();
+    if (inFlightEarlierCursor === earlierCursor && now - inFlightEarlierAt < (manual ? 2_500 : 15_000)) {
+      return;
+    }
+    inFlightEarlierCursor = earlierCursor;
+    inFlightEarlierAt = now;
     options.onLoadEarlier?.(earlierCursor);
+    updateEarlier();
+  }
+
+  earlier.addEventListener?.('click', () => {
+    requestEarlier(true);
   });
 
   function updateEarlier(): void {
     // Offered where it is needed — at the top of the history the reader has
     // scrolled to — instead of occupying the first screen before they have read
-    // anything. Nothing here fetches on its own.
+    // anything.
     const atTop = (options.root.scrollTop ?? 0) <= TOP_SLACK_PX;
     // Waiting for the reader to scroll up is only safe where something else can
     // reach history. Where nothing can, being at the top is the ask.
     const wanted = shellHasHistoryMenu ? askedForHistory && atTop : atTop;
     const nextHidden = earlierCursor === undefined || !wanted;
     const nextDisabled = merger.list.length >= maxWindow;
-    const nextText = nextDisabled ? `已显示 ${maxWindow} 条记录，更早内容请在终端查看` : '加载更早的对话';
+    const loading = inFlightEarlierCursor !== undefined && inFlightEarlierCursor === earlierCursor;
+    const nextText = nextDisabled
+      ? `已显示 ${maxWindow} 条记录，更早内容请在终端查看`
+      : loading
+        ? '正在加载更早对话…'
+        : '加载更早的对话';
     if (nextHidden !== lastEarlierHidden) {
       earlier.hidden = nextHidden;
       lastEarlierHidden = nextHidden;
@@ -349,8 +367,12 @@ export function createTranscriptView(options: TranscriptViewOptions): Transcript
     const wasFollowing = followBottom;
     followBottom = isNearBottom(options.root);
     // Scrolling up off the end is the reader going back through the
-    // conversation; that is when the inline control becomes useful.
+    // conversation; arriving near the top automatically loads earlier turns.
     if (wasFollowing && !followBottom) askedForHistory = true;
+    const scrollable = (options.root.scrollHeight ?? 0) > (options.root.clientHeight ?? 0) + TOP_SLACK_PX;
+    if (askedForHistory && scrollable && (options.root.scrollTop ?? 0) <= 64) {
+      requestEarlier(false);
+    }
     updateEarlier();
   }, { passive: true });
 
@@ -383,6 +405,8 @@ export function createTranscriptView(options: TranscriptViewOptions): Transcript
         rendered = [];
       }
       windowLimit = options.windowLimit ?? DEFAULT_WINDOW;
+      inFlightEarlierCursor = undefined;
+      inFlightEarlierAt = 0;
       // A shell that serializes an absent field as JSON null must not be read as
       // "there is more history"; only a real offset offers the earlier page.
       earlierCursor = offsetOrNone(input.earlierCursor);
@@ -404,6 +428,8 @@ export function createTranscriptView(options: TranscriptViewOptions): Transcript
     },
     prepend(input) {
       if (input.generation !== generation) return;
+      inFlightEarlierCursor = undefined;
+      inFlightEarlierAt = 0;
       earlierCursor = input.atHead ? undefined : offsetOrNone(input.cursor);
       const saved = anchor();
       const merged = mergeAgentChatMessages(input.messages, merger.list);
@@ -419,6 +445,8 @@ export function createTranscriptView(options: TranscriptViewOptions): Transcript
     clear() {
       generation = -1;
       earlierCursor = undefined;
+      inFlightEarlierCursor = undefined;
+      inFlightEarlierAt = 0;
       pendingSend = undefined;
       replaceAgentChatList(merger, []);
       rows = [];

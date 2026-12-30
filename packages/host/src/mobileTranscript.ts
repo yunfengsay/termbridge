@@ -30,6 +30,7 @@ export interface MobileTranscriptLine {
 export interface MobileTranscriptSnapshot {
   revision: number;
   lines: MobileTranscriptLine[];
+  hasMore?: boolean;
 }
 
 export interface MobileTranscriptPatch {

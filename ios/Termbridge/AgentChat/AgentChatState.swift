@@ -14,6 +14,9 @@ enum SessionUIPreference: String, CaseIterable, Identifiable {
   static func load(from defaults: UserDefaults = .standard) -> Self {
     Self(rawValue: defaults.string(forKey: defaultsKey) ?? "") ?? .auto
   }
+  static func save(_ preference: Self, to defaults: UserDefaults = .standard) {
+    defaults.set(preference.rawValue, forKey: defaultsKey)
+  }
   func startsInChat(sessionID: String?, source: String, agent: String? = nil) -> Bool {
     guard let sessionID else { return false }
     if let trimmed = agent?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !trimmed.isEmpty {
@@ -72,6 +75,30 @@ struct AgentChatComposerState: Equatable {
     state = .uncertain
     detail = reason
     restoreDraft()
+  }
+
+  mutating func clearNotice() {
+    guard !pending else { return }
+    state = nil
+    detail = nil
+    submittedText = nil
+    requestID = nil
+    observedMessageID = nil
+  }
+
+  /// Auto-clears stale `.uncertain` state when a fresh snapshot or append already contains
+  /// the prompt the user sent (e.g. after returning from background or another view).
+  mutating func reconcileObservedUserTexts(_ texts: [String]) {
+    guard state == .uncertain,
+      let target = submittedText?.trimmingCharacters(in: .whitespacesAndNewlines),
+      !target.isEmpty
+    else { return }
+    let matched = texts.contains {
+      $0.trimmingCharacters(in: .whitespacesAndNewlines) == target
+    }
+    guard matched else { return }
+    if restoredDraft && draft == submittedText { draft = "" }
+    clearNotice()
   }
 
   /// Called ONLY when the local transport failed before delivering bytes to the wire

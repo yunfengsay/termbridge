@@ -29,14 +29,14 @@ declare global {
       onTitle(title: string): void;
       onCopy(text: string): void;
       onBell(): void;
-      onTranscriptResync(revision: number): void;
+      onTranscriptResync(revision: number, lines?: number): void;
       onOpenLink(url: string): void;
       onOpenFile(path: string): void;
       onInputMode(bracketedPaste: boolean): void;
     };
     Termbridge?: {
       writeBase64(base64: string): void;
-      applyMobileSnapshot(revision: number, payloadBase64: string): void;
+      applyMobileSnapshot(revision: number, payloadBase64: string, hasMore?: boolean): void;
       applyMobilePatch(baseRevision: number, revision: number, payloadBase64: string): void;
       setTheme(theme: TerminalThemeConfig): void;
       focus(): void;
@@ -116,10 +116,19 @@ if (!wheelTarget) throw new Error('terminal wheel target is missing');
 let scrollCoordinates = { clientX: 0, clientY: 0 };
 const structuredTranscript = createMobileTranscriptController(host, transcript, (revision) => {
   window.TermbridgeNative?.onTranscriptResync(revision ?? -1);
-}, openExternalLink, openFileLink);
+}, openExternalLink, openFileLink, (targetLines) => {
+  window.TermbridgeNative?.onTranscriptResync(-1, targetLines);
+});
 const kineticScroller = createKineticScroller((deltaY) => {
-  if (structuredTranscript.active) transcript.scrollTop += deltaY;
-  else dispatchWheelDelta(wheelTarget, { ...scrollCoordinates, deltaY });
+  if (structuredTranscript.active) {
+    const prevTop = transcript.scrollTop;
+    transcript.scrollTop += deltaY;
+    if (deltaY < 0 && (transcript.scrollTop <= 64 || prevTop <= 4)) {
+      structuredTranscript.maybeLoadEarlier(prevTop <= 4 && deltaY < -2);
+    }
+  } else {
+    dispatchWheelDelta(wheelTarget, { ...scrollCoordinates, deltaY });
+  }
 });
 
 terminal.onData((data) => window.TermbridgeNative?.onData(data));
@@ -298,8 +307,8 @@ window.Termbridge = {
     for (let index = 0; index < binary.length; index += 1) bytes[index] = binary.charCodeAt(index);
     terminal.write(bytes);
   },
-  applyMobileSnapshot(revision, payloadBase64): void {
-    structuredTranscript.applySnapshot(revision, payloadBase64);
+  applyMobileSnapshot(revision, payloadBase64, hasMore): void {
+    structuredTranscript.applySnapshot(revision, payloadBase64, hasMore);
     if (!activeTheme.isDark) harmonizeTranscriptColors();
   },
   applyMobilePatch(baseRevision, revision, payloadBase64): void {

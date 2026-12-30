@@ -80,7 +80,15 @@ final class AgentChatViewModel: ObservableObject {
       && outgoingText.utf16.count <= 16_000
   }
   var liveBannerStatus: String? {
-    if status.isEmpty || status == "可以继续对话" { return nil }
+    let quiet: Set<String> = [
+      "",
+      "可以继续对话",
+      "Agent 正在处理",
+      "正在连接…",
+      "正在验证连接…",
+      "正在读取对话…",
+    ]
+    if quiet.contains(status) { return nil }
     return status
   }
 
@@ -89,15 +97,16 @@ final class AgentChatViewModel: ObservableObject {
   }
 
   var receiptLabel: String? {
-    if queuedDraftText != nil { return "正在连接，就绪后自动发送…" }
+    if queuedDraftText != nil { return "重连后将自动发送" }
     switch composer.state {
-    case .accepted: return "正在发送…"
-    case .delivered: return "已送达，等待 Agent 确认"
-    case .observed: return nil
-    case .uncertain: return "结果未知，请在终端确认后再决定是否发送"
-    case .failed: return "发送失败，可以重试"
-    case nil: return nil
+    case .accepted, .delivered, .observed, nil: return nil
+    case .uncertain: return "上次发送未收到确认，可先检查内容"
+    case .failed: return "发送失败，点发送重试"
     }
+  }
+
+  func dismissNotice() {
+    composer.clearNotice()
   }
 
   func setTheme(isDark: Bool) {
@@ -581,6 +590,21 @@ final class AgentChatViewModel: ObservableObject {
         earlierRequestID = nil; earlierTimeout?.cancel()
       } else if snapshot == nil { return }
       capabilities = AgentChatCapabilities(map: message.fields["capabilities"]?.mapValue)
+      if let rawMessages = message.fields["messages"]?.arrayValue {
+        let userTexts: [String] = rawMessages.compactMap { item in
+          guard let map = item.mapValue, map["role"]?.stringValue == "user",
+            let blocks = map["blocks"]?.arrayValue
+          else { return nil }
+          let joined = blocks.compactMap { block -> String? in
+            guard let b = block.mapValue, b["type"]?.stringValue == "text" else { return nil }
+            return b["text"]?.stringValue
+          }.joined(separator: "\n")
+          return joined.isEmpty ? nil : joined
+        }
+        if !userTexts.isEmpty {
+          composer.reconcileObservedUserTexts(userTexts)
+        }
+      }
       status = message.string("status") == "working" ? "Agent 正在处理" : "可以继续对话"
       if message.string("status") == "unavailable" {
         setUnavailable(message.string("error") ?? capabilities.degraded ?? "对话模式不可用")

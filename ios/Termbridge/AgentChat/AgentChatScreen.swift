@@ -20,7 +20,7 @@ struct SessionScreen: View {
       ShareHandoffStore.shared.peekForSession($0).contains(where: { !$0.files.isEmpty })
     } ?? false
     let initialChat = !pendingHasFiles
-      && preference.startsInChat(sessionID: route.sessionID, source: route.source)
+      && preference.startsInChat(sessionID: route.sessionID, source: route.source, agent: route.agent)
     _chatMode = State(initialValue: initialChat)
     _autoFallback = State(initialValue: !pendingHasFiles && preference == .auto)
     let settings = SettingsStore.profile(id: route.profileID)
@@ -32,6 +32,7 @@ struct SessionScreen: View {
     Group {
       if chatMode {
         AgentChatScreen(model: chat, title: route.displayName) {
+          SessionUIPreference.save(.terminal)
           chatMode = false
           autoFallback = false
         }
@@ -39,6 +40,7 @@ struct SessionScreen: View {
         TerminalScreen(
           model: terminal,
           switchToChat: route.sessionID != nil ? {
+            SessionUIPreference.save(.chat)
             chatMode = true
             autoFallback = false
           } : nil,
@@ -103,11 +105,11 @@ struct AgentChatScreen: View {
 
   private var isDark: Bool { theme.isDark }
 
-  private var surfaceColor: Color { theme.appBackground }
+  private var surfaceColor: Color { theme.agentChatBackground }
 
   private var statusPillText: String? {
-    if let label = model.receiptLabel { return label }
     if model.outgoingText.utf16.count > 16_000 { return "消息不能超过 16,000 个字符" }
+    if let label = model.receiptLabel { return label }
     if let degraded = model.capabilities.degraded, !degraded.isEmpty { return degraded }
     return model.liveBannerStatus
   }
@@ -116,6 +118,10 @@ struct AgentChatScreen: View {
     model.composer.state == .uncertain
       || model.composer.state == .failed
       || model.outgoingText.utf16.count > 16_000
+  }
+
+  private var statusPillDismissible: Bool {
+    model.composer.state == .uncertain || model.composer.state == .failed
   }
 
   var body: some View {
@@ -162,7 +168,7 @@ struct AgentChatScreen: View {
     }
     .navigationTitle(title)
     .navigationBarTitleDisplayMode(.inline)
-    .toolbarBackground(theme.appChrome, for: .navigationBar)
+    .toolbarBackground(surfaceColor, for: .navigationBar)
     .toolbarBackground(.visible, for: .navigationBar)
     .toolbarColorScheme(theme.colorScheme, for: .navigationBar)
     .toolbar {
@@ -187,11 +193,6 @@ struct AgentChatScreen: View {
           Divider()
           Button("显示键盘", systemImage: "keyboard") { focusTrigger += 1 }
           Button("重新连接", systemImage: "arrow.clockwise", action: model.reconnect)
-          Divider()
-          Label(
-            model.capabilities.attachments ? "停止与审批请在终端操作" : "附件、停止与审批请在终端操作",
-            systemImage: "info.circle"
-          )
         } label: {
           Image(systemName: "ellipsis.circle")
         }
@@ -254,32 +255,29 @@ struct AgentChatScreen: View {
   private var floatingComposer: some View {
     VStack(alignment: .leading, spacing: 8) {
       if let pill = statusPillText {
-        HStack(spacing: 6) {
-          if model.isWorking && model.receiptLabel == nil {
-            ProgressView()
-              .controlSize(.mini)
-              .tint(Color.accentColor)
-          }
+        HStack(spacing: 8) {
           Text(pill)
-            .font(.caption.weight(.medium))
+            .font(.caption)
             .foregroundStyle(statusPillIsWarning ? Color.orange : Color.secondary)
             .lineLimit(2)
+          if statusPillDismissible {
+            Spacer(minLength: 4)
+            Button {
+              model.dismissNotice()
+            } label: {
+              Image(systemName: "xmark")
+                .font(.system(size: 10, weight: .semibold))
+                .foregroundStyle(.secondary)
+                .frame(width: 22, height: 22)
+            }
+            .accessibilityLabel("关闭提示")
+          }
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 6)
-        .modifier(AgentChatGlassSurfaceModifier(cornerRadius: 14, isDark: isDark))
+        .modifier(AgentChatCodexComposerModifier(cornerRadius: 14, isDark: isDark))
         .accessibilityIdentifier("agent-chat-receipt")
         .transition(.opacity.combined(with: .move(edge: .bottom)))
-      }
-
-      if let detail = model.composer.detail, model.composer.state == .failed || model.composer.state == .uncertain {
-        Text(detail)
-          .font(.caption2)
-          .foregroundStyle(.secondary)
-          .lineLimit(3)
-          .padding(.horizontal, 12)
-          .padding(.vertical, 5)
-          .modifier(AgentChatGlassSurfaceModifier(cornerRadius: 12, isDark: isDark))
       }
 
       if !model.sharedLinks.isEmpty || !model.attachmentQueue.items.isEmpty {
@@ -341,27 +339,31 @@ struct AgentChatScreen: View {
         } label: {
           Image(systemName: "arrow.up")
             .font(.system(size: 15, weight: .semibold))
-            .foregroundStyle(model.canSend ? Color.white : Color.secondary.opacity(0.65))
-            .frame(width: 34, height: 34)
+            .foregroundStyle(
+              model.canSend
+                ? (isDark ? Color.black : Color.white)
+                : Color.secondary.opacity(0.6)
+            )
+            .frame(width: 32, height: 32)
             .background(
               Circle().fill(
                 model.canSend
-                  ? Color.accentColor
-                  : Color.primary.opacity(isDark ? 0.12 : 0.08)
+                  ? (isDark ? Color.white : Color.black)
+                  : Color.primary.opacity(isDark ? 0.10 : 0.08)
               )
             )
             .scaleEffect(model.canSend ? 1.0 : 0.94)
-            .animation(.easeOut(duration: 0.16), value: model.canSend)
+            .animation(.easeOut(duration: 0.15), value: model.canSend)
         }
-        .padding(.trailing, 6)
-        .padding(.bottom, 5)
+        .padding(.trailing, 7)
+        .padding(.bottom, 6)
         .accessibilityLabel(model.composer.canRetry ? "重试发送" : "发送")
         .accessibilityIdentifier("agent-chat-send")
         .disabled(!model.canSend)
       }
-      .modifier(AgentChatGlassSurfaceModifier(cornerRadius: 24, isDark: isDark))
+      .modifier(AgentChatCodexComposerModifier(cornerRadius: 24, isDark: isDark))
     }
-    .padding(.horizontal, 12)
+    .padding(.horizontal, 14)
     .padding(.top, 4)
     .padding(.bottom, 8)
     .animation(.easeOut(duration: 0.18), value: statusPillText != nil)
@@ -443,7 +445,7 @@ struct AgentChatScreen: View {
     .padding(.leading, 8)
     .padding(.trailing, 4)
     .padding(.vertical, 6)
-    .modifier(AgentChatGlassSurfaceModifier(cornerRadius: 14, isDark: isDark))
+    .modifier(AgentChatCodexComposerModifier(cornerRadius: 14, isDark: isDark))
   }
 }
 
@@ -454,33 +456,21 @@ private struct AgentChatComposerHeightKey: PreferenceKey {
   }
 }
 
-/// Native iOS 26+ Liquid Glass surface with restrained specular rim and layered depth,
-/// falling back cleanly to `.ultraThinMaterial` on iOS 17–25.
-private struct AgentChatGlassSurfaceModifier: ViewModifier {
+/// Restrained Codex-style neutral composer surface: quiet fill, hairline border,
+/// and subtle elevation with zero harsh specular glare.
+private struct AgentChatCodexComposerModifier: ViewModifier {
   let cornerRadius: CGFloat
   let isDark: Bool
 
   func body(content: Content) -> some View {
     let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-    let rim = LinearGradient(
-      colors: isDark
-        ? [Color.white.opacity(0.22), Color.white.opacity(0.06)]
-        : [Color.white.opacity(0.92), Color.black.opacity(0.08)],
-      startPoint: .top,
-      endPoint: .bottom
-    )
-    if #available(iOS 26.0, *) {
-      content
-        .glassEffect(.regular, in: shape)
-        .overlay(shape.strokeBorder(rim, lineWidth: 0.5))
-        .shadow(color: Color.black.opacity(isDark ? 0.28 : 0.06), radius: 3, x: 0, y: 1.5)
-        .shadow(color: Color.black.opacity(isDark ? 0.30 : 0.08), radius: 14, x: 0, y: 6)
-    } else {
-      content
-        .background(.ultraThinMaterial, in: shape)
-        .overlay(shape.strokeBorder(rim, lineWidth: 0.5))
-        .shadow(color: Color.black.opacity(isDark ? 0.28 : 0.06), radius: 3, x: 0, y: 1.5)
-        .shadow(color: Color.black.opacity(isDark ? 0.30 : 0.08), radius: 14, x: 0, y: 6)
-    }
+    let fill = isDark
+      ? Color(red: 0.145, green: 0.145, blue: 0.153)
+      : Color(red: 0.957, green: 0.957, blue: 0.961)
+    let stroke = isDark ? Color.white.opacity(0.085) : Color.black.opacity(0.075)
+    content
+      .background(fill, in: shape)
+      .overlay(shape.strokeBorder(stroke, lineWidth: 0.5))
+      .shadow(color: Color.black.opacity(isDark ? 0.24 : 0.05), radius: 10, x: 0, y: 4)
   }
 }

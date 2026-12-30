@@ -35,6 +35,15 @@
       }
       #mobile-transcript ::selection { background: var(--tb-selection); }
       #mobile-transcript .transcript-line { min-height: 1.45em; white-space: pre-wrap; }
+      #mobile-transcript[data-loading-earlier="1"]::before {
+        content: "正在加载更早输出…";
+        display: block;
+        text-align: center;
+        padding: 4px 0 10px;
+        font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", sans-serif;
+        font-size: 12px;
+        opacity: 0.52;
+      }
       #mobile-transcript a { color: inherit; text-decoration: underline; text-underline-offset: 0.12em; }
       #terminal.mobile-reading .xterm { visibility: hidden; pointer-events: none; }
       #terminal.mobile-reading #mobile-transcript { display: block; }

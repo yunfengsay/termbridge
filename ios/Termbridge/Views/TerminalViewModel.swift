@@ -76,7 +76,9 @@ final class TerminalViewModel: ObservableObject {
       guard !title.isEmpty else { return }
       self?.title = String(title.prefix(80))
     }
-    terminal.onTranscriptResync = { [weak self] revision in self?.requestTranscriptResync(revision) }
+    terminal.onTranscriptResync = { [weak self] revision, lines in
+      self?.requestTranscriptResync(revision, lines: lines)
+    }
     terminal.onOpenFile = { [weak self] rawPath in
       guard let self, let sessionID = self.sessionID, let target = ArtifactTarget.parse(rawPath) else {
         return
@@ -521,13 +523,14 @@ final class TerminalViewModel: ObservableObject {
     reviewMode = message.string("mode")
   }
 
-  private func requestTranscriptResync(_ revision: Int?) {
+  private func requestTranscriptResync(_ revision: Int?, lines: Int? = nil) {
     guard let sid else { return }
     var fields: [String: MessagePackValue] = [
       "t": .string("terminal_mobile_resync"),
       "sid": .int(Int64(sid)),
     ]
     if let revision { fields["revision"] = .int(Int64(revision)) }
+    if let lines { fields["lines"] = .int(Int64(lines)) }
     client?.sendControl(fields)
   }
 
@@ -656,7 +659,11 @@ extension TerminalViewModel: TermbridgeClientListener {
       guard message.int("sid") == sid, let revision = message.int("revision"),
         let payload = message.data("payload") else { return }
       hasReceivedOutput = true
-      terminal.applyMobileSnapshot(revision: revision, payload: payload)
+      terminal.applyMobileSnapshot(
+        revision: revision,
+        payload: payload,
+        hasMore: message.bool("hasMore")
+      )
     case "terminal_mobile_patch":
       guard message.int("sid") == sid, let baseRevision = message.int("baseRevision"),
         let revision = message.int("revision"), let payload = message.data("payload") else { return }

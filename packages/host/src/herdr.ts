@@ -38,6 +38,8 @@ const POLL_INTERVAL_MS = 1_000;
 const ACTIVE_POLL_INTERVAL_MS = 250;
 const INPUT_ECHO_DELAY_MS = 45;
 const ACTIVE_INPUT_WINDOW_MS = 5_000;
+const DEFAULT_MOBILE_SCROLLBACK_LINES = 350;
+const MAX_MOBILE_SCROLLBACK_LINES = 2_000;
 const REDRAW = '\x1b[2J\x1b[H';
 const MOBILE_REDRAW = '\x1b[3J\x1b[2J\x1b[H';
 const ANSI_ESCAPE = /\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07]*(?:\x07|\x1b\\))/g;
@@ -172,6 +174,7 @@ export interface HerdrViewer extends Viewer {
   presentation: HerdrPresentation;
   mobilePatches?: boolean;
   mobileSnapshot?: MobileTranscriptSnapshot;
+  mobileLines?: number;
 }
 
 export interface HerdrScreens {
@@ -1223,6 +1226,9 @@ export class HerdrBridge {
     if (presentation === 'mobile' && mobilePatches && mobile) {
       viewer.mobilePatches = true;
       viewer.mobileSnapshot = mobile.transcript;
+      if ((session.scrollMaxOffset ?? 0) > 0) {
+        viewer.mobileLines = DEFAULT_MOBILE_SCROLLBACK_LINES;
+      }
     }
     session.viewers.push(viewer);
     this.startWatching(session);
@@ -1236,12 +1242,17 @@ export class HerdrBridge {
     session: HerdrSession,
     clientId: number,
     sid: number,
+    requestedLines?: number,
   ): Promise<MobileTranscriptSnapshot | undefined> {
     const viewer = session.viewers.find((candidate) =>
       candidate.clientId === clientId && candidate.sid === sid && candidate.mobilePatches,
     );
     if (!viewer) return undefined;
-    const mobile = await this.readMobilePresentation(session);
+    if (typeof requestedLines === 'number' && Number.isFinite(requestedLines)) {
+      const clamped = Math.max(100, Math.min(MAX_MOBILE_SCROLLBACK_LINES, Math.floor(requestedLines)));
+      viewer.mobileLines = Math.max(viewer.mobileLines ?? 0, clamped);
+    }
+    const mobile = await this.readMobilePresentation(session, viewer.mobileLines);
     viewer.mobileSnapshot = mobile.transcript;
     return mobile.transcript;
   }
@@ -1678,19 +1689,36 @@ export class HerdrBridge {
     return Buffer.from(REDRAW + text, 'utf8');
   }
 
-  private async readMobilePresentation(session: HerdrSession): Promise<{
+  private async readMobilePresentation(
+    session: HerdrSession,
+    requestedLines?: number,
+  ): Promise<{
     screen: Buffer;
     transcript: MobileTranscriptSnapshot;
   }> {
-    const response = await this.request('pane.read', {
-      pane_id: session.paneId,
-      // Do not recover history by scrolling the desktop. Full conversation
-      // history belongs to the provider-record-backed Agent Chat view.
-      source: 'visible',
-      format: 'ansi',
-      strip_ansi: false,
-    });
-    const read = response.result?.read as { text?: string; revision?: number } | undefined;
+    const hasScrollback = (session.scrollMaxOffset ?? 0) > 0;
+    const useRecent = requestedLines !== undefined || hasScrollback;
+    const targetLines = useRecent
+      ? Math.max(80, Math.min(MAX_MOBILE_SCROLLBACK_LINES, Math.floor(requestedLines ?? DEFAULT_MOBILE_SCROLLBACK_LINES)))
+      : undefined;
+    const params: Record<string, unknown> = useRecent
+      ? {
+          pane_id: session.paneId,
+          source: 'recent',
+          format: 'ansi',
+          strip_ansi: false,
+          lines: targetLines,
+        }
+      : {
+          pane_id: session.paneId,
+          // Keep passive alternate-screen observation free of implicit desktop scrolling;
+          // explicit user scroll-up passes `requestedLines` to load deeper history on demand.
+          source: 'visible',
+          format: 'ansi',
+          strip_ansi: false,
+        };
+    const response = await this.request('pane.read', params);
+    const read = response.result?.read as { text?: string; revision?: number; truncated?: boolean } | undefined;
     if (!read) throw new Error(`Herdr returned no mobile transcript for ${session.paneId}`);
     const revision = typeof read.revision === 'number' ? read.revision : session.revision;
     session.revision = Math.max(session.revision, revision);
@@ -1698,16 +1726,28 @@ export class HerdrBridge {
     session.liveWorking = detectPaneWorkingStatus(text);
     session.lastScreenCheckAt = Date.now();
     const links = await this.resolveTranscriptLinks(session);
+    const rawLineCount = text ? text.split('\n').length : 0;
+    const totalAvailable = (session.scrollMaxOffset ?? 0) + (session.rows || 24);
+    const hasMore = useRecent
+      ? (read.truncated === true || (hasScrollback && (targetLines ?? 0) < totalAvailable && rawLineCount >= Math.min(targetLines ?? 0, 80)))
+      : (rawLineCount >= Math.max(10, (session.rows || 24) - 6));
     return {
       screen: renderMobilePaneText(text),
-      transcript: { revision, lines: parseMobileTranscript(text, links) },
+      transcript: { revision, lines: parseMobileTranscript(text, links), hasMore },
     };
   }
 
   private async readScreens(session: HerdrSession, terminal?: Buffer): Promise<HerdrScreens> {
     const screens: HerdrScreens = { terminal: terminal || await this.readScreen(session) };
-    if (session.viewers.some((viewer) => viewer.presentation === 'mobile')) {
-      const mobile = await this.readMobilePresentation(session);
+    const mobileViewers = session.viewers.filter((viewer) => viewer.presentation === 'mobile');
+    if (mobileViewers.length > 0) {
+      let maxRequested: number | undefined;
+      for (const viewer of mobileViewers) {
+        if (typeof viewer.mobileLines === 'number') {
+          maxRequested = maxRequested === undefined ? viewer.mobileLines : Math.max(maxRequested, viewer.mobileLines);
+        }
+      }
+      const mobile = await this.readMobilePresentation(session, maxRequested);
       screens.mobile = mobile.screen;
       screens.mobileTranscript = mobile.transcript;
     }

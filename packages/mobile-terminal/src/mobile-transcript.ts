@@ -28,8 +28,9 @@ type PatchPayload = TranscriptPatch<TranscriptLine>;
 
 export interface MobileTranscriptController {
   readonly active: boolean;
-  applySnapshot(revision: number, payloadBase64: string): void;
+  applySnapshot(revision: number, payloadBase64: string, hasMore?: boolean): void;
   applyPatch(baseRevision: number, revision: number, payloadBase64: string): void;
+  maybeLoadEarlier(overscrollUp?: boolean): void;
   reset(): void;
 }
 
@@ -40,10 +41,16 @@ export function createMobileTranscriptController(
   requestResync: (revision: number | undefined) => void,
   openExternalLink?: (href: string) => void,
   openFileLink?: (file: string) => void,
+  onLoadEarlier?: (targetLines: number) => void,
 ): MobileTranscriptController {
   let revision: number | undefined;
   let nodes: HTMLElement[] = [];
   let resyncRequested = false;
+  let hasMore = false;
+  let loadingMore = false;
+  let exhausted = false;
+  let lastRequestedTarget = 0;
+  let lastLoadAt = 0;
 
   const failClosed = (): void => {
     if (resyncRequested) return;
@@ -51,21 +58,60 @@ export function createMobileTranscriptController(
     requestResync(revision);
   };
 
+  const setLoadingState = (loading: boolean): void => {
+    loadingMore = loading;
+    if (loading) transcript.dataset.loadingEarlier = '1';
+    else delete transcript.dataset.loadingEarlier;
+  };
+
+  const triggerLoadEarlier = (force = false): void => {
+    if (!onLoadEarlier || revision === undefined || loadingMore || exhausted) return;
+    if (!force && !hasMore) return;
+    const now = Date.now();
+    if (now - lastLoadAt < 700) return;
+    const nextTarget = Math.min(2_000, Math.max(nodes.length + 450, lastRequestedTarget + 450, 600));
+    if (lastRequestedTarget >= 2_000 && nextTarget <= lastRequestedTarget) {
+      exhausted = true;
+      return;
+    }
+    lastRequestedTarget = nextTarget;
+    lastLoadAt = now;
+    setLoadingState(true);
+    onLoadEarlier(nextTarget);
+  };
+
+  transcript.addEventListener?.('scroll', () => {
+    if (revision === undefined) return;
+    if (transcript.scrollTop <= 64 && transcript.scrollHeight > transcript.clientHeight + 24) {
+      triggerLoadEarlier(false);
+    }
+  }, { passive: true });
+
   return {
     get active(): boolean { return revision !== undefined; },
 
-    applySnapshot(nextRevision, payloadBase64): void {
+    applySnapshot(nextRevision, payloadBase64, nextHasMore): void {
       const payload = decodePayload<SnapshotPayload>(payloadBase64);
       if (!validRevision(nextRevision) || !payload || !validLines(payload.lines)) {
         failClosed();
         return;
       }
+      const previousCount = nodes.length;
+      const wasLoadingMore = loadingMore;
       const linkedLines = linkWrappedUnderlinedFilePaths(payload.lines);
       const candidates = linkedLines.map((line) => createLineNode(line, openExternalLink, openFileLink));
       activateTranscriptSnapshot(host, transcript, candidates);
       nodes = Array.from(transcript.children) as HTMLElement[];
       revision = nextRevision;
       resyncRequested = false;
+      setLoadingState(false);
+      if (nextHasMore !== undefined) hasMore = nextHasMore;
+      if (wasLoadingMore) {
+        if (nodes.length <= previousCount || nextHasMore === false) exhausted = true;
+        else exhausted = false;
+      } else if (nodes.length > previousCount) {
+        exhausted = false;
+      }
     },
 
     applyPatch(baseRevision, nextRevision, payloadBase64): void {
@@ -100,10 +146,22 @@ export function createMobileTranscriptController(
       revision = update.revision;
     },
 
+    maybeLoadEarlier(overscrollUp = false): void {
+      if (revision === undefined) return;
+      if (transcript.scrollTop <= 64 || overscrollUp) {
+        triggerLoadEarlier(overscrollUp);
+      }
+    },
+
     reset(): void {
       revision = undefined;
       nodes = [];
       resyncRequested = false;
+      hasMore = false;
+      exhausted = false;
+      lastRequestedTarget = 0;
+      lastLoadAt = 0;
+      setLoadingState(false);
       transcript.replaceChildren();
       host.classList.remove('mobile-reading');
     },

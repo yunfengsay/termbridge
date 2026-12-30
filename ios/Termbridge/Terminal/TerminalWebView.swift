@@ -10,7 +10,7 @@ final class TerminalController: NSObject, WKScriptMessageHandler, WKNavigationDe
   var onBinaryInput: ((Data) -> Void)?
   var onResize: ((Int, Int) -> Void)?
   var onTitle: ((String) -> Void)?
-  var onTranscriptResync: ((Int?) -> Void)?
+  var onTranscriptResync: ((Int?, Int?) -> Void)?
   var onOpenFile: ((String) -> Void)?
   var onOpenRemoteURL: ((URL) -> Void)?
   private(set) var bracketedPasteMode = false
@@ -72,9 +72,10 @@ final class TerminalController: NSObject, WKScriptMessageHandler, WKNavigationDe
     }
   }
 
-  func applyMobileSnapshot(revision: Int, payload: Data) {
+  func applyMobileSnapshot(revision: Int, payload: Data, hasMore: Bool? = nil) {
     let encoded = payload.base64EncodedString()
-    webView?.evaluateJavaScript("window.Termbridge?.applyMobileSnapshot(\(revision),'\(encoded)')")
+    let hasMoreArg = hasMore.map { $0 ? "true" : "false" } ?? "undefined"
+    webView?.evaluateJavaScript("window.Termbridge?.applyMobileSnapshot(\(revision),'\(encoded)',\(hasMoreArg))")
   }
 
   func applyMobilePatch(baseRevision: Int, revision: Int, payload: Data) {
@@ -144,7 +145,11 @@ final class TerminalController: NSObject, WKScriptMessageHandler, WKNavigationDe
       UINotificationFeedbackGenerator().notificationOccurred(.warning)
     case "transcriptResync":
       let revision = body["revision"] as? Int
-      onTranscriptResync?(revision.flatMap { $0 >= 0 ? $0 : nil })
+      let lines = body["lines"] as? Int
+      onTranscriptResync?(
+        revision.flatMap { $0 >= 0 ? $0 : nil },
+        lines.flatMap { $0 >= 50 ? $0 : nil }
+      )
     case "openLink":
       if let value = body["url"] as? String, let url = safeExternalURL(value) {
         if RemoteBrowserPolicy.shouldIntercept(url), let onOpenRemoteURL {
@@ -298,7 +303,7 @@ struct TerminalWebView: UIViewRepresentable {
       onTitle: (title) => window.webkit.messageHandlers.termbridge.postMessage({type: 'title', title}),
       onCopy: (text) => window.webkit.messageHandlers.termbridge.postMessage({type: 'copy', text}),
       onBell: () => window.webkit.messageHandlers.termbridge.postMessage({type: 'bell'}),
-      onTranscriptResync: (revision) => window.webkit.messageHandlers.termbridge.postMessage({type: 'transcriptResync', revision}),
+      onTranscriptResync: (revision, lines) => window.webkit.messageHandlers.termbridge.postMessage(lines != null ? {type: 'transcriptResync', revision, lines} : {type: 'transcriptResync', revision}),
       onOpenLink: (url) => window.webkit.messageHandlers.termbridge.postMessage({type: 'openLink', url}),
       onOpenFile: (path) => window.webkit.messageHandlers.termbridge.postMessage({type: 'openFile', path})
     };

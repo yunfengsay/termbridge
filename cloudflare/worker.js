@@ -7449,7 +7449,8 @@ var ControlMessageSchema = z.discriminatedUnion("t", [
     t: z.literal("terminal_mobile_snapshot"),
     sid: z.number().int().min(0).max(65535),
     revision: z.number().int().nonnegative(),
-    payload: z.instanceof(Uint8Array)
+    payload: z.instanceof(Uint8Array),
+    hasMore: z.boolean().optional()
   }),
   z.object({
     t: z.literal("terminal_mobile_patch"),
@@ -7461,7 +7462,8 @@ var ControlMessageSchema = z.discriminatedUnion("t", [
   z.object({
     t: z.literal("terminal_mobile_resync"),
     sid: z.number().int().min(0).max(65535),
-    revision: z.number().int().nonnegative().optional()
+    revision: z.number().int().nonnegative().optional(),
+    lines: z.number().int().min(50).max(2e3).optional()
   }),
   // A native client can receive/convert an image, video, or file, then place it on the host so
   // the terminal agent gets a local path instead of raw media bytes in its TTY.

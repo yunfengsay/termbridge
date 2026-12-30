@@ -18,8 +18,8 @@ final class AgentChatWebController: NSObject, WKScriptMessageHandler, WKNavigati
     currentTheme = theme
     DispatchQueue.main.async { [weak self] in
       guard let self, let webView = self.webView else { return }
-      webView.backgroundColor = theme.uiAppBackgroundColor
-      webView.scrollView.backgroundColor = theme.uiAppBackgroundColor
+      webView.backgroundColor = theme.uiAgentChatBackgroundColor
+      webView.scrollView.backgroundColor = theme.uiAgentChatBackgroundColor
       if self.ready {
         self.pushThemeCSSVariables()
       }
@@ -107,8 +107,8 @@ struct AgentChatWebView: UIViewRepresentable {
     configuration.userContentController.add(controller, name: "agentChat")
     let view = WKWebView(frame: .zero, configuration: configuration)
     view.isOpaque = false
-    view.backgroundColor = theme.uiAppBackgroundColor
-    view.scrollView.backgroundColor = theme.uiAppBackgroundColor
+    view.backgroundColor = theme.uiAgentChatBackgroundColor
+    view.scrollView.backgroundColor = theme.uiAgentChatBackgroundColor
     view.scrollView.showsHorizontalScrollIndicator = false
     view.scrollView.keyboardDismissMode = .interactive
     view.navigationDelegate = controller

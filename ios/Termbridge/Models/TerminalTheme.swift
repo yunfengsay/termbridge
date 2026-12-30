@@ -302,21 +302,70 @@ struct ResolvedTerminalTheme: Equatable, Sendable {
     return String(data: data, encoding: .utf8)
   }
 
+  /// Codex-inspired neutral AgentChat palette: respects light/dark & warm paper
+  /// while eliminating cold blue-slate user boxes and noisy borders.
+  var agentChatBackgroundRGB: TerminalRGB {
+    switch preset {
+    case .paperWarm: return appBackgroundRGB
+    case .frostedLight, .auto: return isDark ? TerminalRGB(hex: 0x171718) : TerminalRGB(hex: 0xFFFFFF)
+    case .mistDark: return TerminalRGB(hex: 0x171718)
+    case .obsidian: return TerminalRGB(hex: 0x111113)
+    }
+  }
+
   /// CSS custom-property dictionary applied directly onto `AgentChatWebView`'s `:root`.
   func agentChatCSSVariables() -> [String: String] {
-    [
-      "--tb-bg": appBackgroundRGB.hexString,
-      "--tb-surface": chatSurfaceRGBA,
-      "--tb-surface-hover": chatSurfaceRGBA,
-      "--tb-surface-subtle": surfaceTintRGBA,
-      "--tb-border": chatBorderRGBA,
-      "--tb-text": foreground.hexString,
-      "--tb-muted": mutedInkHex,
-      "--tb-user": chatUserBubbleRGBA,
-      "--tb-user-border": chatUserBorderRGBA,
-      "--tb-code-bg": chatCodeBgRGBA,
-      "--tb-accent": cursor.hexString,
-    ]
+    let bgHex = agentChatBackgroundRGB.hexString
+    switch preset {
+    case .paperWarm:
+      return [
+        "--tb-bg": bgHex,
+        "--tb-surface": "#EFE8DA",
+        "--tb-surface-hover": "rgba(28, 25, 23, 0.05)",
+        "--tb-surface-subtle": "#EFE8DA",
+        "--tb-border": "rgba(28, 25, 23, 0.10)",
+        "--tb-text": "#1C1917",
+        "--tb-muted": "rgba(28, 25, 23, 0.56)",
+        "--tb-muted-soft": "rgba(28, 25, 23, 0.40)",
+        "--tb-user": "#EAE2D3",
+        "--tb-code-bg": "rgba(28, 25, 23, 0.06)",
+        "--tb-code-block": "#EFE8DA",
+        "--tb-accent": "#1C1917",
+        "--tb-link": "#1D5FD6",
+      ]
+    case .frostedLight, .auto where !isDark:
+      return [
+        "--tb-bg": bgHex,
+        "--tb-surface": "#F7F7F8",
+        "--tb-surface-hover": "rgba(0, 0, 0, 0.045)",
+        "--tb-surface-subtle": "#F7F7F8",
+        "--tb-border": "rgba(0, 0, 0, 0.08)",
+        "--tb-text": "#171717",
+        "--tb-muted": "rgba(23, 23, 23, 0.56)",
+        "--tb-muted-soft": "rgba(23, 23, 23, 0.40)",
+        "--tb-user": "#F3F3F3",
+        "--tb-code-bg": "rgba(0, 0, 0, 0.05)",
+        "--tb-code-block": "#F7F7F8",
+        "--tb-accent": "#171717",
+        "--tb-link": "#1D5FD6",
+      ]
+    default:
+      return [
+        "--tb-bg": bgHex,
+        "--tb-surface": "#202022",
+        "--tb-surface-hover": "rgba(255, 255, 255, 0.055)",
+        "--tb-surface-subtle": "rgba(255, 255, 255, 0.032)",
+        "--tb-border": "rgba(255, 255, 255, 0.085)",
+        "--tb-text": "#ECECEF",
+        "--tb-muted": "rgba(236, 236, 239, 0.52)",
+        "--tb-muted-soft": "rgba(236, 236, 239, 0.36)",
+        "--tb-user": "#262628",
+        "--tb-code-bg": "rgba(255, 255, 255, 0.07)",
+        "--tb-code-block": "#1E1E20",
+        "--tb-accent": "#ECECEF",
+        "--tb-link": "#7AB3FF",
+      ]
+    }
   }
 
   func agentChatCSSVariablesJSON() -> String? {
@@ -329,6 +378,7 @@ struct ResolvedTerminalTheme: Equatable, Sendable {
   var terminalColor: Color { background.color }
   var chromeColor: Color { chrome.color }
   var appBackground: Color { appBackgroundRGB.color }
+  var agentChatBackground: Color { agentChatBackgroundRGB.color }
   var appSurface: Color { appSurfaceRGB.color }
   var appChrome: Color { appChromeRGB.color }
   var appAccent: Color { cursor.color }
@@ -395,6 +445,7 @@ struct ResolvedTerminalTheme: Equatable, Sendable {
   #if canImport(UIKit)
   var uiBackgroundColor: UIColor { background.uiColor }
   var uiAppBackgroundColor: UIColor { appBackgroundRGB.uiColor }
+  var uiAgentChatBackgroundColor: UIColor { agentChatBackgroundRGB.uiColor }
   var uiTextColor: UIColor { foreground.uiColor }
   var uiPlaceholderColor: UIColor {
     foreground.uiColor.withAlphaComponent(isDark ? 0.45 : 0.44)

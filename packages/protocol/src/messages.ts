@@ -1224,6 +1224,7 @@ export const ControlMessageSchema = z.discriminatedUnion('t', [
     sid: z.number().int().min(0).max(0xffff),
     revision: z.number().int().nonnegative(),
     payload: z.instanceof(Uint8Array),
+    hasMore: z.boolean().optional(),
   }),
   z.object({
     t: z.literal('terminal_mobile_patch'),
@@ -1236,6 +1237,7 @@ export const ControlMessageSchema = z.discriminatedUnion('t', [
     t: z.literal('terminal_mobile_resync'),
     sid: z.number().int().min(0).max(0xffff),
     revision: z.number().int().nonnegative().optional(),
+    lines: z.number().int().min(50).max(2000).optional(),
   }),
 
   // A native client can receive/convert an image, video, or file, then place it on the host so

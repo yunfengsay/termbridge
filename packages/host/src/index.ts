@@ -500,6 +500,7 @@ function sendMobileTranscriptSnapshot(clientId: number, sid: number, snapshot: M
     sid,
     revision: snapshot.revision,
     payload: Buffer.from(JSON.stringify({ lines: snapshot.lines }), 'utf8'),
+    ...(snapshot.hasMore !== undefined ? { hasMore: snapshot.hasMore } : {}),
   }));
 }
 
@@ -2645,7 +2646,7 @@ async function handleClientControl(clientId: number, msg: ControlMessage): Promi
     case 'terminal_mobile_resync': {
       const externalHerdr = herdrSessionForSid(clientId, msg.sid);
       if (externalHerdr) {
-        const snapshot = await herdr.resyncMobileViewer(externalHerdr, clientId, msg.sid);
+        const snapshot = await herdr.resyncMobileViewer(externalHerdr, clientId, msg.sid, msg.lines);
         if (snapshot) sendMobileTranscriptSnapshot(clientId, msg.sid, snapshot);
         break;
       }
