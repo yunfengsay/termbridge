@@ -200,6 +200,7 @@ function stop(reason = '连接已结束') {
   if (videoMoveRaf) { cancelAnimationFrame(videoMoveRaf); videoMoveRaf = 0; }
   clearTimeout(hold); fingers.clear(); gesture = undefined;
   attention = undefined; $('highlight').hidden = true; $('access-banner').hidden = true;
+  if ($('system-dialog-banner')) $('system-dialog-banner').hidden = true;
   if (session) {
     native({ t: 'desktop_auth', requestId: session.handshake?.open.id, state: 'closed' });
     session.closed = true; session.requests?.close(); session.videoPlayer?.close();
@@ -274,12 +275,26 @@ function awaitFirstFrame(session) {
     status(attention?.title || '已连接');
   }, 250);
 }
+function syncSystemDialogBanner() {
+  const banner = $('system-dialog-banner');
+  if (!banner) return;
+  const visible = Boolean(
+    active
+    && !active.closed
+    && backend !== 'system'
+    && !active.accessibilityMissing
+    && active.systemDialogActive
+    && !active.systemDialogDismissed
+  );
+  banner.hidden = !visible;
+}
 function setAccessibilityBanner(missing, message) {
   if (active) active.accessibilityMissing = missing;
   const banner = $('access-banner');
   if (banner) banner.hidden = !missing;
   if (missing && message && $('access-text')) $('access-text').textContent = message;
   else if (missing && $('access-text')) $('access-text').textContent = '仅查看：被控 Mac 需允许「辅助功能」才能点击操作';
+  syncSystemDialogBanner();
 }
 function startVideoPlayer(session, codecName) {
   session.videoMode = true;
@@ -340,6 +355,20 @@ function event(message) {
     setAccessibilityBanner(missing);
     if (!missing && active?.videoMode && active.frameReady) {
       status(attention?.title || `已连接 · ${(active.videoCodec || 'HEVC').toUpperCase()}`);
+    }
+  } else if (message.event === 'system_dialog') {
+    if (active) {
+      const shown = message.active === 1 || message.active === true;
+      if (!shown) {
+        active.systemDialogActive = false;
+        active.systemDialogDismissed = false;
+      } else {
+        if (!active.systemDialogActive || message.clicked === 1 || message.clicked === true) {
+          active.systemDialogDismissed = false;
+        }
+        active.systemDialogActive = true;
+      }
+      syncSystemDialogBanner();
     }
   } else if (message.event === 'display') {
     attention = undefined; $('highlight').hidden = true;
@@ -561,6 +590,18 @@ $('switch-system').onclick = () => {
   preferredBackend = 'system';
   native({ t: 'desktop_reconnect' });
 };
+if ($('system-dialog-switch')) {
+  $('system-dialog-switch').onclick = () => {
+    preferredBackend = 'system';
+    native({ t: 'desktop_reconnect' });
+  };
+}
+if ($('system-dialog-dismiss')) {
+  $('system-dialog-dismiss').onclick = () => {
+    if (active) active.systemDialogDismissed = true;
+    syncSystemDialogBanner();
+  };
+}
 window.addEventListener('resize', layout);
 window.addEventListener('orientationchange', () => setTimeout(layout, 80));
 window.addEventListener('blur', release);

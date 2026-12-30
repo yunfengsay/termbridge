@@ -96,12 +96,58 @@ final class DesktopStreamDelegate: NSObject, SCStreamDelegate {
     func stream(_ stream: SCStream, didStopWithError error: Error) { stopped() }
 }
 
+enum ProtectedSystemDialogDetector {
+    /// macOS system agents that render TCC privacy / security alerts where synthetic CGEvent clicks are blocked by SIP.
+    static let protectedOwners: Set<String> = [
+        "UserNotificationCenter",
+        "CoreServicesUIAgent",
+        "SecurityAgent",
+        "LocalAuthenticationUIAgent",
+        "AuthorizationHost",
+    ]
+
+    static func windows(in displayBounds: CGRect) -> [(owner: String, rect: CGRect)] {
+        guard let raw = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
+            return []
+        }
+        var found: [(owner: String, rect: CGRect)] = []
+        for win in raw {
+            guard let owner = win[kCGWindowOwnerName as String] as? String,
+                  protectedOwners.contains(owner) else { continue }
+            let layer = win[kCGWindowLayer as String] as? Int ?? 0
+            let alpha = win[kCGWindowAlpha as String] as? Double ?? 0
+            guard layer >= 8, alpha > 0.01,
+                  let dict = win[kCGWindowBounds as String] as? [String: Any],
+                  let rect = CGRect(dictionaryRepresentation: dict as CFDictionary),
+                  rect.width >= 160, rect.height >= 80,
+                  rect.intersects(displayBounds) else { continue }
+            found.append((owner: owner, rect: rect))
+        }
+        return found
+    }
+
+    static func detect(in displayBounds: CGRect) -> (active: Bool, owner: String?) {
+        guard let first = windows(in: displayBounds).first else { return (false, nil) }
+        return (true, first.owner)
+    }
+
+    static func hitOwner(at point: CGPoint, in displayBounds: CGRect) -> String? {
+        for item in windows(in: displayBounds) {
+            if item.rect.insetBy(dx: -8, dy: -8).contains(point) {
+                return item.owner
+            }
+        }
+        return nil
+    }
+}
+
 @MainActor final class DesktopCapture {
     private var stream: SCStream?
     private var jpegSink: DesktopFrameSink?
     private var videoSink: DesktopVideoSink?
     private var videoEncoder: HardwareVideoEncoder?
     private var delegate: DesktopStreamDelegate?
+    private var dialogMonitorTask: Task<Void, Never>?
     private var currentDisplay: SCDisplay?
     private var currentConfig: SCStreamConfiguration?
     private var currentMode = "jpeg"
@@ -228,6 +274,25 @@ final class DesktopStreamDelegate: NSObject, SCStreamDelegate {
         self.delegate = delegate
         do { try await next.startCapture() } catch { await stop(); throw error }
         guard generation == gen else { try? await next.stopCapture(); throw DesktopFailure("Desktop capture cancelled") }
+        let displayBounds = CGDisplayBounds(display.displayID)
+        let initialDialog = ProtectedSystemDialogDetector.detect(in: displayBounds)
+        dialogMonitorTask?.cancel()
+        dialogMonitorTask = Task { @MainActor [weak self] in
+            var lastActive = initialDialog.active
+            var lastOwner = initialDialog.owner
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 1_500_000_000)
+                guard !Task.isCancelled, let self, self.generation == gen, self.stream != nil else { break }
+                let state = ProtectedSystemDialogDetector.detect(in: displayBounds)
+                if state.active != lastActive || (state.active && state.owner != lastOwner) {
+                    lastActive = state.active
+                    lastOwner = state.owner
+                    var payload: [String: Any] = ["event": "system_dialog", "active": state.active ? 1 : 0]
+                    if let owner = state.owner { payload["owner"] = owner }
+                    emit(payload)
+                }
+            }
+        }
         var info: [String: Any] = [
             "generation": gen,
             "displayId": display.displayID,
@@ -236,7 +301,11 @@ final class DesktopStreamDelegate: NSObject, SCStreamDelegate {
             "mode": currentMode,
             "fps": fps,
             "displays": displays(),
+            "systemDialog": initialDialog.active ? 1 : 0,
         ]
+        if let owner = initialDialog.owner {
+            info["systemDialogOwner"] = owner
+        }
         if let activeCodecName {
             info["codec"] = activeCodecName
             info["bitrate"] = bitrate
@@ -288,6 +357,8 @@ final class DesktopStreamDelegate: NSObject, SCStreamDelegate {
 
     func stop(timeoutMs: UInt64? = nil) async {
         generation += 1
+        dialogMonitorTask?.cancel()
+        dialogMonitorTask = nil
         let old = stream
         jpegSink?.stop(); videoSink?.stop()
         stream = nil; jpegSink = nil; videoSink = nil; videoEncoder = nil

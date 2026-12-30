@@ -107,7 +107,16 @@ final class DesktopOutput: @unchecked Sendable {
                 }
                 let display = displayID ?? capture.geometry?.displayID ?? CGMainDisplayID()
                 guard capture.displays().contains(where: { ($0["id"] as? UInt32) == display }) else { throw DesktopFailure("Display is no longer available") }
-                try await input.pointer(message, geometry: DesktopGeometry(displayID: display, bounds: CGDisplayBounds(display)))
+                let geom = DesktopGeometry(displayID: display, bounds: CGDisplayBounds(display))
+                try await input.pointer(message, geometry: geom)
+                let action = message["action"] as? String ?? "move"
+                if action == "click" || action == "down",
+                   let nx = try? finiteNumber(message["x"], name: "x", range: 0...1),
+                   let ny = try? finiteNumber(message["y"], name: "y", range: 0...1),
+                   let pt = try? geom.point(x: nx, y: ny),
+                   let hitOwner = ProtectedSystemDialogDetector.hitOwner(at: pt, in: geom.bounds) {
+                    output.write(["event": "system_dialog", "active": 1, "owner": hitOwner, "clicked": 1])
+                }
                 data = ["state": "delivered"]
             case "key": try input.key(message); data = ["state": "delivered"]
             case "text":

@@ -75,6 +75,7 @@ type ActiveVideoState = {
   bitrate: number;
   displays?: unknown[];
   accessibility: boolean;
+  systemDialog?: { active: boolean; owner?: string };
 };
 
 /** Multi-viewer hardware video fan-out with clean input handover and bounded per-viewer queues. */
@@ -345,6 +346,13 @@ export class RemoteDesktopService {
               if (Array.isArray(live.displays)) {
                 this.json(session, { event: 'displays', displays: live.displays });
               }
+              if (live.systemDialog?.active) {
+                this.json(session, {
+                  event: 'system_dialog',
+                  active: 1,
+                  ...(live.systemDialog.owner ? { owner: live.systemDialog.owner } : {}),
+                });
+              }
               void this.native.request('keyframe');
               console.log(`[desktop] joined live video (${live.codec} ${live.width}x${live.height}@${live.fps}fps, viewers=${this.sessions.size})`);
               return;
@@ -451,14 +459,19 @@ export class RemoteDesktopService {
         const data = result.data as {
           width: number; height: number; generation: number; displayId: number;
           mode?: string; codec?: string; fps?: number; bitrate?: number; displays?: unknown[];
+          systemDialog?: number | boolean; systemDialogOwner?: string;
         };
         const activeVideo = data.mode === 'video' && (data.codec === 'hevc' || data.codec === 'h264');
+        const initialDialogActive = data.systemDialog === 1 || data.systemDialog === true;
+        const initialDialogOwner = typeof data.systemDialogOwner === 'string' && data.systemDialogOwner
+          ? data.systemDialogOwner.slice(0, 64)
+          : undefined;
         session.started = true;
         session.generation = data.generation;
         session.displayId = data.displayId;
         session.videoMode = activeVideo;
 
-        const { displays: inlineDisplays, ...displayInfo } = data;
+        const { displays: inlineDisplays, systemDialog: _sd, systemDialogOwner: _sdo, ...displayInfo } = data;
         let resolvedDisplays: unknown[] | undefined = Array.isArray(inlineDisplays) ? inlineDisplays : undefined;
 
         if (activeVideo) {
@@ -480,6 +493,9 @@ export class RemoteDesktopService {
             bitrate,
             displays: resolvedDisplays,
             accessibility: accessibilityGranted,
+            systemDialog: initialDialogActive
+              ? { active: true, ...(initialDialogOwner ? { owner: initialDialogOwner } : {}) }
+              : { active: false },
           };
         }
 
@@ -551,6 +567,13 @@ export class RemoteDesktopService {
             if (!this.isActive(session)) return;
             this.json(session, { event: 'displays', ...(displays.data as object) });
           }
+        }
+        if (initialDialogActive || command.op === 'display') {
+          this.json(session, {
+            event: 'system_dialog',
+            active: initialDialogActive ? 1 : 0,
+            ...(initialDialogActive && initialDialogOwner ? { owner: initialDialogOwner } : {}),
+          });
         }
         const attention = this.attentionFor(session);
         if (attention && attention.displayId === data.displayId) { attention.shown = true; this.json(session, { event: 'attention', ...attention }); }
@@ -770,6 +793,24 @@ export class RemoteDesktopService {
     if (event.event === 'error') {
       for (const s of nativeSessions) {
         if (event.generation === s.generation) this.drop(s.clientId, 'Desktop capture stopped');
+      }
+      return;
+    }
+    if (event.event === 'system_dialog') {
+      const active = event.active === 1 || event.active === true;
+      const owner = typeof event.owner === 'string' && event.owner ? event.owner.slice(0, 64) : undefined;
+      const clicked = event.clicked === 1 || event.clicked === true;
+      if (this.activeVideo) {
+        this.activeVideo.systemDialog = active ? { active: true, ...(owner ? { owner } : {}) } : { active: false };
+      }
+      const payload: Record<string, unknown> = {
+        event: 'system_dialog',
+        active: active ? 1 : 0,
+        ...(owner ? { owner } : {}),
+        ...(clicked ? { clicked: 1 } : {}),
+      };
+      for (const s of nativeSessions) {
+        if (s.started) this.json(s, payload);
       }
       return;
     }
